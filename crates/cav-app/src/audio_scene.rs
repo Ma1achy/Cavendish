@@ -8,13 +8,13 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender, SyncSender};
 
 use cav_audio::{
-    AcousticMaterial, AcousticWorld, AudioCapEval, AudioCaps, AudioDebugRayKind, AudioDebugSnapshot,
-    AudioObservation, AudioOutputMode, AudioQuality, AudioRenderer, AudioWireMessage, AudioWireStatus,
-    BodyOccluder, CONTROL_TICK_SAMPLES, ControlTick, DEFAULT_ECHO_TAPS, DEFAULT_TYRE_SPEED_EXPONENT,
-    DirectConfig, DirectModel, Directivity, EAR_BANDS, EarconEvent, GainLaw, Generator, INFRA_BANDS,
-    MAX_DYNAMIC_BODY_OCCLUDERS, MAX_SOURCES, QualityRung, RenderConfig, SampleClock, SampleRegistry,
-    SonificationBus, SonificationSettings, SoundSource, SourceAttachment, SourceId, StereoFrame,
-    TickSnapshot, TonePartial, VehicleEngineSpec, VehicleTyreSpec, WindNoiseSpec, decode_status,
+    AcousticMaterial, AcousticWorld, Audifier, AudioCapEval, AudioCaps, AudioDebugRayKind,
+    AudioDebugSnapshot, AudioObservation, AudioOutputMode, AudioQuality, AudioRenderer, AudioWireMessage,
+    AudioWireStatus, BodyOccluder, CONTROL_TICK_SAMPLES, ControlTick, DEFAULT_ECHO_TAPS,
+    DEFAULT_TYRE_SPEED_EXPONENT, DirectConfig, DirectModel, Directivity, EAR_BANDS, EarconKind, GainLaw,
+    Generator, INFRA_BANDS, MAX_DYNAMIC_BODY_OCCLUDERS, MAX_SOURCES, QualityRung, RenderConfig, SampleClock,
+    SampleRegistry, SonificationBus, SonificationSettings, SoundSource, SourceAttachment, SourceId,
+    StereoFrame, TickSnapshot, TonePartial, VehicleEngineSpec, VehicleTyreSpec, WindNoiseSpec, decode_status,
     encode_message, evaluate_audio_budget, listener_pose_from_camera_basis, material::MAX_SLAB_DENSITY_KG_M3,
 };
 use cav_core::maths::{Pose, Vec3};
@@ -103,8 +103,17 @@ pub enum AudioControlMessage {
     SetMasterGain(f64),
     /// Updates non-physical sonification settings on the dedicated [`SonificationBus`].
     SetSonification(SonificationSettings),
-    /// Triggers one discrete [`EarconEvent`] on the dedicated [`SonificationBus`].
-    TriggerEarcon(EarconEvent),
+    /// Triggers one discrete [`EarconKind`] immediately at the worker's live cursor.
+    TriggerEarconNow {
+        /// Earcon cue category.
+        kind: EarconKind,
+        /// Linear peak gain in `[0.0, 1.0]`.
+        gain: f64,
+        /// Equal-power stereo pan in `[-1.0, 1.0]`.
+        pan: f64,
+    },
+    /// Installs or clears a prepared [`Audifier`] on the dedicated [`SonificationBus`].
+    SetAudifier(Option<Box<Audifier>>),
 }
 
 /// Lock-free atomic progress counters written solely by [`AudioCallbackWorker`] and read by
@@ -524,6 +533,7 @@ pub fn build_scene_audio_overlay(
 pub struct LiveAudioFeed {
     tx: Sender<AudioControlMessage>,
     reclaim_rx: Receiver<Box<AudioRenderer>>,
+    reclaim_audifier_rx: Receiver<Box<Audifier>>,
     cursor: Arc<SharedAudioCursor>,
     ctrl: SceneAudioController,
     reclaimed_renderers: u64,
@@ -611,12 +621,15 @@ impl LiveAudioFeed {
         }
     }
 
-    /// Drains any retired [`AudioRenderer`]s returned by the audio callback so their delay-line
-    /// memory is freed on the UI thread.
+    /// Drains any retired [`AudioRenderer`] and [`Audifier`] allocations returned by the audio
+    /// callback so memory is freed on the UI thread.
     pub fn drain_reclaimed(&mut self) {
         while let Ok(retired) = self.reclaim_rx.try_recv() {
             drop(retired);
             self.reclaimed_renderers += 1;
+        }
+        while let Ok(retired_aud) = self.reclaim_audifier_rx.try_recv() {
+            drop(retired_aud);
         }
     }
 
@@ -625,9 +638,14 @@ impl LiveAudioFeed {
         let _ = self.tx.send(AudioControlMessage::SetSonification(settings));
     }
 
-    /// Triggers one discrete [`EarconEvent`] on the dedicated worker [`SonificationBus`].
-    pub fn trigger_earcon(&mut self, event: EarconEvent) {
-        let _ = self.tx.send(AudioControlMessage::TriggerEarcon(event));
+    /// Triggers one discrete [`EarconKind`] immediately at the worker's live sample cursor.
+    pub fn trigger_earcon_now(&mut self, kind: EarconKind, gain: f64, pan: f64) {
+        let _ = self.tx.send(AudioControlMessage::TriggerEarconNow { kind, gain, pan });
+    }
+
+    /// Installs or clears a prepared [`Audifier`] on the dedicated worker [`SonificationBus`].
+    pub fn set_audifier(&mut self, audifier: Option<Audifier>) {
+        let _ = self.tx.send(AudioControlMessage::SetAudifier(audifier.map(Box::new)));
     }
 
     /// Synchronises `spec` (`generation`) and `view` at `(playhead, playing, speed)`, rebuilding
@@ -679,6 +697,7 @@ impl LiveAudioFeed {
 pub struct WireAudioFeed {
     ctrl: SceneAudioController,
     cursor: AudioWireStatus,
+    pending_sonify_wire: Vec<Vec<u8>>,
 }
 
 impl WireAudioFeed {
@@ -707,6 +726,7 @@ impl WireAudioFeed {
                 init_rcfg.max_echo_taps,
             ),
             cursor: AudioWireStatus::default(),
+            pending_sonify_wire: Vec::new(),
         })
     }
 
@@ -789,8 +809,29 @@ impl WireAudioFeed {
         Ok(())
     }
 
-    /// Encodes all wire messages (`InstallScene` if sources changed, plus due lookahead
-    /// `Snapshot`s) ready to be transferred to the `AudioWorklet` via `postMessage`.
+    /// Queues a [`AudioWireMessage::SetSonification`] message for the worklet audio plane.
+    pub fn set_sonification(&mut self, settings: SonificationSettings) {
+        if let Ok(bytes) = encode_message(&AudioWireMessage::SetSonification(settings)) {
+            self.pending_sonify_wire.push(bytes);
+        }
+    }
+
+    /// Queues a [`AudioWireMessage::TriggerEarconNow`] message for the worklet audio plane.
+    pub fn trigger_earcon_now(&mut self, kind: EarconKind, gain: f64, pan: f64) {
+        if let Ok(bytes) = encode_message(&AudioWireMessage::TriggerEarconNow { kind, gain, pan }) {
+            self.pending_sonify_wire.push(bytes);
+        }
+    }
+
+    /// Queues a [`AudioWireMessage::SetAudifier`] message for the worklet audio plane.
+    pub fn set_audifier(&mut self, audifier: Option<Audifier>) {
+        if let Ok(bytes) = encode_message(&AudioWireMessage::SetAudifier(audifier.map(Box::new))) {
+            self.pending_sonify_wire.push(bytes);
+        }
+    }
+
+    /// Encodes all wire messages (`InstallScene` if sources changed, queued sonification messages,
+    /// plus due lookahead `Snapshot`s) ready to be transferred to the `AudioWorklet` via `postMessage`.
     pub fn collect_frame_messages(
         &mut self,
         spec: &SceneSpec,
@@ -801,6 +842,7 @@ impl WireAudioFeed {
         view: &ViewSpec,
     ) -> Vec<Vec<u8>> {
         let mut out = Vec::new();
+        out.append(&mut self.pending_sonify_wire);
         if let Some((epoch, mut rcfg)) = self.ctrl.sync_generation(spec, generation, view) {
             rcfg.threads = 1;
             let diffuse_order = self.ctrl.output_mode().diffuse_order_for(self.ctrl.rung());
@@ -830,6 +872,7 @@ impl WireAudioFeed {
 pub struct AudioCallbackWorker {
     rx: Receiver<AudioControlMessage>,
     reclaim_tx: SyncSender<Box<AudioRenderer>>,
+    reclaim_audifier_tx: SyncSender<Box<Audifier>>,
     renderer: Box<AudioRenderer>,
     sonify_bus: SonificationBus,
     epoch: u64,
@@ -861,6 +904,12 @@ impl AudioCallbackWorker {
         self.renderer.snapshots_pending()
     }
 
+    /// Number of queued/active earcons currently held on the worker's [`SonificationBus`].
+    #[must_use]
+    pub fn sonification_earcon_count(&self) -> usize {
+        self.sonify_bus.earcons().event_count()
+    }
+
     /// Pulls `frame_count` stereo frames from [`AudioRenderer`] after draining any non-blocking
     /// [`AudioControlMessage`]s.
     pub fn pull_frames(&mut self, frame_count: usize) -> (&[StereoFrame], f64) {
@@ -889,8 +938,13 @@ impl AudioCallbackWorker {
                 AudioControlMessage::SetSonification(settings) => {
                     let _ = self.sonify_bus.apply_settings(settings);
                 }
-                AudioControlMessage::TriggerEarcon(event) => {
-                    let _ = self.sonify_bus.trigger_earcon(event);
+                AudioControlMessage::TriggerEarconNow { kind, gain, pan } => {
+                    let _ = self.sonify_bus.trigger_earcon_now(kind, gain, pan);
+                }
+                AudioControlMessage::SetAudifier(audifier) => {
+                    if let Some(retired_aud) = self.sonify_bus.replace_audifier(audifier.map(|b| *b)) {
+                        let _ = self.reclaim_audifier_tx.try_send(Box::new(retired_aud));
+                    }
                 }
             }
         }
@@ -905,6 +959,7 @@ impl AudioCallbackWorker {
         if self.sonify_bus.is_active() {
             let sonify_buf = &mut self.sonify_scratch[..frame_count];
             self.sonify_bus.render_callback(sonify_buf);
+            self.sonify_bus.prune_completed_earcons();
             SonificationBus::mix_with_world_for_dac(world_buf, sonify_buf, out_buf);
         } else {
             out_buf.copy_from_slice(world_buf);
@@ -974,11 +1029,13 @@ pub fn new_live_audio_pair_with_mode(
 
     let (tx, rx) = mpsc::channel::<AudioControlMessage>();
     let (reclaim_tx, reclaim_rx) = mpsc::sync_channel::<Box<AudioRenderer>>(RECLAIM_RING_CAP);
+    let (reclaim_audifier_tx, reclaim_audifier_rx) = mpsc::sync_channel::<Box<Audifier>>(RECLAIM_RING_CAP);
     let cursor = Arc::new(SharedAudioCursor::default());
 
     let feed = LiveAudioFeed {
         tx,
         reclaim_rx,
+        reclaim_audifier_rx,
         cursor: Arc::clone(&cursor),
         ctrl: SceneAudioController::new(
             clock,
@@ -990,10 +1047,11 @@ pub fn new_live_audio_pair_with_mode(
         ),
         reclaimed_renderers: 0,
     };
-    let sonify_bus = SonificationBus::try_new(sample_rate_hz).map_err(|e| e.to_string())?;
+    let sonify_bus = SonificationBus::try_new_preallocated(sample_rate_hz).map_err(|e| e.to_string())?;
     let worker = AudioCallbackWorker {
         rx,
         reclaim_tx,
+        reclaim_audifier_tx,
         renderer,
         sonify_bus,
         epoch: 0,
@@ -1920,5 +1978,95 @@ mod tests {
             (tone_src.ear_power_watts()[0] - 0.25).abs() < 1.0e-12,
             "47 Hz Tone sits in 63 Hz audible band and must not be muted"
         );
+    }
+
+    #[test]
+    fn s31_12_live_worker_earcon_after_playback_prunes_and_transports_audifier() {
+        use cav_audio::{AudificationConfig, Audifier, EarconKind, SonificationSettings};
+
+        let (mut feed, mut worker) = new_live_audio_pair(48_000, 2).unwrap();
+        let settings = SonificationSettings {
+            enabled: true,
+            audification_enabled: true,
+            earcons_enabled: true,
+            compression: 1_000.0,
+            gain: 0.8,
+            pan: 0.0,
+        };
+        feed.set_sonification(settings);
+
+        // Pull > 20 000 silent frames first so worker cursor advances well past sample 0.
+        for _ in 0..20 {
+            let (frames, _) = worker.pull_frames(1_024);
+            assert!(frames.iter().all(|f| f.left == 0.0 && f.right == 0.0));
+        }
+
+        // Triggering a live earcon AFTER > 20 000 samples must anchor at worker cursor, emit non-zero
+        // audio immediately, and prune completed events once playback passes its duration.
+        feed.trigger_earcon_now(EarconKind::ShotTick, 0.8, 0.0);
+        let (active_frames, _) = worker.pull_frames(1_024);
+        assert!(
+            active_frames.iter().any(|f| f.left.abs() > 1.0e-6 || f.right.abs() > 1.0e-6),
+            "live earcon triggered after 20 480 samples must render non-zero audio"
+        );
+        for _ in 0..4 {
+            let _ = worker.pull_frames(1_024);
+        }
+        assert_eq!(
+            worker.sonification_earcon_count(),
+            0,
+            "completed earcons must be pruned on live AudioCallbackWorker"
+        );
+
+        // Installing an Audifier over LiveAudioFeed renders audified output and reclaims old buffers.
+        let readings: Vec<f64> =
+            (0..600).map(|k| 2.0 + cav_core::trig::sin_turns(0.2 * (k as f64) / 0.5)).collect();
+        let aud = Audifier::try_new(
+            &readings,
+            AudificationConfig {
+                reading_sample_rate_hz: 0.5,
+                compression: 1_000.0,
+                ..AudificationConfig::default()
+            },
+        )
+        .unwrap();
+        feed.set_audifier(Some(aud));
+        let (aud_frames, _) = worker.pull_frames(2_048);
+        assert!(aud_frames.iter().any(|f| f.left.abs() > 1.0e-4));
+
+        // Replacing and clearing audifier reclaims retired buffer on UI thread.
+        feed.set_audifier(None);
+        let _ = worker.pull_frames(256);
+        feed.drain_reclaimed();
+
+        // Also verify WorkletAudioEngine + WireAudioFeed transport for Audifier & live earcons.
+        let mut wire_feed = WireAudioFeed::try_new(48_000, QualityRung::R1).unwrap();
+        let mut worklet = cav_audio::WorkletAudioEngine::try_new(48_000).unwrap();
+        let pass = cav_sim::dev::pass();
+        let view = ViewSpec::home(&pass);
+        wire_feed.set_sonification(settings);
+        let aud2 = Audifier::try_new(
+            &readings,
+            AudificationConfig {
+                reading_sample_rate_hz: 0.5,
+                compression: 1_000.0,
+                ..AudificationConfig::default()
+            },
+        )
+        .unwrap();
+        wire_feed.set_audifier(Some(aud2));
+        for bytes in wire_feed.collect_frame_messages(&pass, 1, Time::ZERO, false, 1.0, &view) {
+            worklet.apply_wire_bytes(&bytes).unwrap();
+        }
+        assert!(worklet.sonification_bus().audifier().is_some());
+        for _ in 0..165 {
+            let _ = worklet.pull_frames(128);
+        }
+        wire_feed.trigger_earcon_now(EarconKind::ReadingUpdate, 0.8, 0.0);
+        for bytes in wire_feed.collect_frame_messages(&pass, 1, Time::ZERO, false, 1.0, &view) {
+            worklet.apply_wire_bytes(&bytes).unwrap();
+        }
+        let (w_frames, _) = worklet.pull_frames(1_024);
+        assert!(w_frames.iter().any(|f| f.left.abs() > 1.0e-4));
     }
 }

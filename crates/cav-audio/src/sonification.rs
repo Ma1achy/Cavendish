@@ -192,9 +192,12 @@ impl Audifier {
 
         let step =
             config.compression * config.reading_sample_rate_hz / f64::from(config.audio_sample_rate_hz);
+        if !step.is_finite() || step <= 0.0 {
+            return Err(AudioError::InvalidSonification { field: "compression", value: config.compression });
+        }
         let span = (readings.len() - 1) as f64;
         let raw_out_len = span / step;
-        if !raw_out_len.is_finite() || raw_out_len > (MAX_OFFLINE_FRAMES as f64) {
+        if !raw_out_len.is_finite() || raw_out_len < 0.0 || raw_out_len > (MAX_OFFLINE_FRAMES as f64) {
             return Err(AudioError::TooManyFrames {
                 requested_frames: MAX_OFFLINE_FRAMES.saturating_add(1),
                 max_frames: MAX_OFFLINE_FRAMES,
@@ -208,12 +211,18 @@ impl Audifier {
             });
         }
 
+        // Divide before summing so uniform huge readings (e.g. `[f64::MAX, f64::MAX]`) never
+        // overflow the accumulator to `f64::INFINITY` before dividing by `N`.
+        let n_f = readings.len() as f64;
         let mean = if config.remove_dc {
             let mut sum = 0.0;
             for &v in readings {
-                sum += v;
+                sum += v / n_f;
             }
-            sum / (readings.len() as f64)
+            if !sum.is_finite() {
+                return Err(AudioError::InvalidSonification { field: "readings", value: sum });
+            }
+            sum
         } else {
             0.0
         };
@@ -221,14 +230,22 @@ impl Audifier {
         let mut prepared = Vec::with_capacity(readings.len());
         let mut peak = 0.0_f64;
         for &v in readings {
-            let centered = v - mean;
-            let abs_c = centered.abs();
+            let centred = v - mean;
+            if !centred.is_finite() {
+                return Err(AudioError::InvalidSonification { field: "readings", value: centred });
+            }
+            let abs_c = centred.abs();
             if abs_c > peak {
                 peak = abs_c;
             }
-            prepared.push(centered);
+            prepared.push(centred);
+        }
+        if !peak.is_finite() {
+            return Err(AudioError::InvalidSonification { field: "readings", value: peak });
         }
 
+        // Ignore sub-1e-15 residuals so floating-point cancellation noise on flat constant readings
+        // is never amplified to full scale.
         if config.normalise_peak && peak > 1.0e-15 {
             let inv_peak = 1.0 / peak;
             for sample in &mut prepared {
@@ -241,6 +258,60 @@ impl Audifier {
         }
 
         Ok(Self { config, samples: prepared, output_len, inv_i0_beta: 1.0 / bessel_i0(SINC16_KAISER_BETA) })
+    }
+
+    /// Reconstructs an [`Audifier`] from pre-centred, pre-normalised `samples` transferred over the
+    /// worklet wire without re-running DC removal or peak normalisation.
+    ///
+    /// # Errors
+    /// Returns [`AudioError`] if `config` or `samples` violate bounds or contain non-finite values.
+    pub fn from_prepared(samples: Vec<f64>, config: AudificationConfig) -> Result<Self, AudioError> {
+        config.validate()?;
+        if samples.len() > MAX_AUDIFICATION_READINGS {
+            return Err(AudioError::SampleTableTooLong {
+                len: samples.len(),
+                max_len: MAX_AUDIFICATION_READINGS,
+            });
+        }
+        for &v in &samples {
+            if !v.is_finite() {
+                return Err(AudioError::InvalidSonification { field: "readings", value: v });
+            }
+        }
+        if samples.len() < 2 {
+            return Ok(Self {
+                config,
+                samples,
+                output_len: 0,
+                inv_i0_beta: 1.0 / bessel_i0(SINC16_KAISER_BETA),
+            });
+        }
+        let step =
+            config.compression * config.reading_sample_rate_hz / f64::from(config.audio_sample_rate_hz);
+        if !step.is_finite() || step <= 0.0 {
+            return Err(AudioError::InvalidSonification { field: "compression", value: config.compression });
+        }
+        let raw_out_len = ((samples.len() - 1) as f64) / step;
+        if !raw_out_len.is_finite() || raw_out_len < 0.0 || raw_out_len > (MAX_OFFLINE_FRAMES as f64) {
+            return Err(AudioError::TooManyFrames {
+                requested_frames: MAX_OFFLINE_FRAMES.saturating_add(1),
+                max_frames: MAX_OFFLINE_FRAMES,
+            });
+        }
+        let output_len = (portable_floor_i64(raw_out_len).max(0) as usize).saturating_add(1);
+        if output_len > MAX_OFFLINE_FRAMES {
+            return Err(AudioError::TooManyFrames {
+                requested_frames: output_len,
+                max_frames: MAX_OFFLINE_FRAMES,
+            });
+        }
+        Ok(Self { config, samples, output_len, inv_i0_beta: 1.0 / bessel_i0(SINC16_KAISER_BETA) })
+    }
+
+    /// Prepared DC-removed/normalised input buffer (used for lossless wire transfer).
+    #[must_use]
+    pub fn prepared_samples(&self) -> &[f64] {
+        &self.samples
     }
 
     /// Validated audification configuration.
@@ -271,8 +342,11 @@ impl Audifier {
             return Ok(());
         }
         let step = next.compression * next.reading_sample_rate_hz / f64::from(next.audio_sample_rate_hz);
+        if !step.is_finite() || step <= 0.0 {
+            return Err(AudioError::InvalidSonification { field: "compression", value: compression });
+        }
         let raw_out_len = ((self.samples.len() - 1) as f64) / step;
-        if !raw_out_len.is_finite() || raw_out_len > (MAX_OFFLINE_FRAMES as f64) {
+        if !raw_out_len.is_finite() || raw_out_len < 0.0 || raw_out_len > (MAX_OFFLINE_FRAMES as f64) {
             return Err(AudioError::TooManyFrames {
                 requested_frames: MAX_OFFLINE_FRAMES.saturating_add(1),
                 max_frames: MAX_OFFLINE_FRAMES,
@@ -329,7 +403,8 @@ impl Audifier {
             }
         };
 
-        (raw * env * self.config.gain).clamp(-1.0, 1.0)
+        let out = raw * env * self.config.gain;
+        if out.is_finite() { out.clamp(-1.0, 1.0) } else { 0.0 }
     }
 
     /// Evaluates one production audified sample at `sample_index`.
@@ -367,7 +442,7 @@ impl Audifier {
 
     fn interpolate_at(&self, pos: f64) -> f64 {
         let len = self.samples.len();
-        if len == 0 {
+        if len == 0 || !pos.is_finite() {
             return 0.0;
         }
         let last = (len - 1) as i64;
@@ -376,7 +451,7 @@ impl Audifier {
         let fr = clamped_pos - (i0 as f64);
         let read_clamped = |idx: i64| -> f64 { self.samples[idx.clamp(0, last) as usize] };
 
-        match self.config.interpolation {
+        let value = match self.config.interpolation {
             AudificationInterpolation::Cubic => {
                 let sm1 = read_clamped(i0 - 1);
                 let s0 = read_clamped(i0);
@@ -404,7 +479,8 @@ impl Audifier {
                 }
                 if w_sum.abs() > 1.0e-12 { sum / w_sum } else { sum }
             }
-        }
+        };
+        if value.is_finite() { value } else { 0.0 }
     }
 }
 
@@ -544,6 +620,29 @@ impl EarconSynth {
             return Err(AudioError::InvalidSampleRate { sample_rate_hz });
         }
         Ok(Self { sample_rate_hz, events: Vec::new(), envelope_mode: EarconEnvelopeMode::RaisedCosine })
+    }
+
+    /// Creates an empty [`EarconSynth`] with its [`MAX_EARCON_EVENTS`] buffer pre-allocated so
+    /// live audio callbacks never allocate when [`Self::trigger`] runs.
+    ///
+    /// # Errors
+    /// Returns [`AudioError::InvalidSampleRate`] if `sample_rate_hz == 0`.
+    pub fn with_preallocated_capacity(sample_rate_hz: u32) -> Result<Self, AudioError> {
+        if sample_rate_hz == 0 {
+            return Err(AudioError::InvalidSampleRate { sample_rate_hz });
+        }
+        Ok(Self {
+            sample_rate_hz,
+            events: Vec::with_capacity(MAX_EARCON_EVENTS),
+            envelope_mode: EarconEnvelopeMode::RaisedCosine,
+        })
+    }
+
+    /// Ensures capacity for [`MAX_EARCON_EVENTS`] without shrinking, for real-time callback use.
+    pub fn reserve_events(&mut self) {
+        if self.events.capacity() < MAX_EARCON_EVENTS {
+            self.events.reserve(MAX_EARCON_EVENTS - self.events.len());
+        }
     }
 
     /// Configured audio sample rate, hertz.
@@ -803,22 +902,57 @@ impl SonificationSettings {
         }
     }
 
-    /// Detailed status badge including time-compression factor `×s` and `"not physical"` notice.
+    /// Detailed status badge truthful to `has_audifier`, including compression factor `×s` only
+    /// when an [`Audifier`] is actually attached and active, plus `"not physical"` notice.
     #[must_use]
-    pub fn status_badge(&self) -> Option<String> {
+    pub fn status_badge_with_audifier(&self, has_audifier: bool) -> Option<String> {
         if !self.enabled {
             return None;
         }
         let s = self.compression;
-        let text = match (self.audification_enabled, self.earcons_enabled) {
+        let aud_live = self.audification_enabled && has_audifier;
+        let text = match (aud_live, self.earcons_enabled) {
             (true, false) => format!("sonification (time-compressed ×{s}, not physical)"),
             (false, true) => "sonification (earcons, not physical)".to_owned(),
-            (true, true) => {
-                format!("sonification (time-compressed ×{s}, earcons, not physical)")
+            (true, true) => format!("sonification (time-compressed ×{s}, earcons, not physical)"),
+            (false, false) => {
+                if self.audification_enabled {
+                    "sonification (no readings, not physical)".to_owned()
+                } else {
+                    "sonification (idle, not physical)".to_owned()
+                }
             }
-            (false, false) => "sonification (idle, not physical)".to_owned(),
         };
         Some(text)
+    }
+
+    /// Compact painted badge (`<= 32` chars) for narrow status bars, truthful to `has_audifier`.
+    #[must_use]
+    pub fn compact_badge_with_audifier(&self, has_audifier: bool) -> Option<String> {
+        if !self.enabled {
+            return None;
+        }
+        let s = self.compression;
+        let aud_live = self.audification_enabled && has_audifier;
+        let text = match (aud_live, self.earcons_enabled) {
+            (true, false) => format!("sonify ×{s} · not phys"),
+            (false, true) => "sonify earcons · not phys".to_owned(),
+            (true, true) => format!("sonify ×{s}/ear · not phys"),
+            (false, false) => {
+                if self.audification_enabled {
+                    "sonify no data · not phys".to_owned()
+                } else {
+                    "sonify idle · not phys".to_owned()
+                }
+            }
+        };
+        Some(text)
+    }
+
+    /// Detailed status badge assuming no attached audifier unless called through [`SonificationBus`].
+    #[must_use]
+    pub fn status_badge(&self) -> Option<String> {
+        self.status_badge_with_audifier(false)
     }
 }
 
@@ -857,6 +991,23 @@ impl SonificationBus {
     /// Returns [`AudioError::InvalidSampleRate`] if `sample_rate_hz == 0`.
     pub fn try_new(sample_rate_hz: u32) -> Result<Self, AudioError> {
         let earcons = EarconSynth::try_new(sample_rate_hz)?;
+        Ok(Self {
+            sample_rate_hz,
+            settings: SonificationSettings::default(),
+            control: SonificationControl::Normal,
+            audifier: None,
+            earcons,
+            ring: BlockRing::new(),
+        })
+    }
+
+    /// Creates an inactive [`SonificationBus`] at `sample_rate_hz` with pre-allocated earcon
+    /// capacity for real-time audio callback threads.
+    ///
+    /// # Errors
+    /// Returns [`AudioError::InvalidSampleRate`] if `sample_rate_hz == 0`.
+    pub fn try_new_preallocated(sample_rate_hz: u32) -> Result<Self, AudioError> {
+        let earcons = EarconSynth::with_preallocated_capacity(sample_rate_hz)?;
         Ok(Self {
             sample_rate_hz,
             settings: SonificationSettings::default(),
@@ -924,10 +1075,17 @@ impl SonificationBus {
 
     /// Attaches or clears the audification reading buffer.
     pub fn set_audifier(&mut self, audifier: Option<Audifier>) {
-        self.audifier = audifier;
+        let _ = self.replace_audifier(audifier);
+    }
+
+    /// Replaces the audification reading buffer, returning the previously installed one so a
+    /// real-time audio callback thread can return retired buffers to the UI thread without dropping.
+    pub fn replace_audifier(&mut self, audifier: Option<Audifier>) -> Option<Audifier> {
+        let prev = std::mem::replace(&mut self.audifier, audifier);
         if let Some(aud) = self.audifier.as_ref() {
             self.settings.compression = aud.config().compression;
         }
+        prev
     }
 
     /// Borrowed reference to the attached [`Audifier`], if any.
@@ -955,9 +1113,25 @@ impl SonificationBus {
         self.earcons.trigger(event)
     }
 
+    /// Queues one discrete [`EarconKind`] immediately at this bus's current [`Self::next_block_sample`]
+    /// cursor (for live audio callbacks that have already advanced past sample `0`).
+    ///
+    /// # Errors
+    /// Propagates validation or capacity errors from [`EarconSynth::trigger`].
+    pub fn trigger_earcon_now(&mut self, kind: EarconKind, gain: f64, pan: f64) -> Result<(), AudioError> {
+        let event = EarconEvent { kind, sample_offset: self.ring.next_block_sample(), gain, pan };
+        self.earcons.trigger(event)
+    }
+
     /// Clears all queued earcons.
     pub fn clear_earcons(&mut self) {
         self.earcons.clear();
+    }
+
+    /// Drops earcon events whose waveform completed strictly before [`Self::next_block_sample`].
+    pub fn prune_completed_earcons(&mut self) {
+        let cursor = self.ring.next_block_sample();
+        self.earcons.prune_completed_before(cursor);
     }
 
     /// Explicit static badge surfaced whenever sonification is active (`None` when disabled or
@@ -979,7 +1153,8 @@ impl SonificationBus {
         }
     }
 
-    /// Detailed badge string including compression factor `×s` and `"not physical"` notice.
+    /// Detailed badge string truthful to attached readings, including compression factor `×s` only
+    /// when an [`Audifier`] is attached, plus `"not physical"` notice.
     #[must_use]
     pub fn status_badge(&self) -> Option<String> {
         if matches!(self.control, SonificationControl::MixedIntoWorldWithoutBadgeControl) {
@@ -988,7 +1163,19 @@ impl SonificationBus {
         if !self.is_active() {
             return None;
         }
-        self.settings.status_badge()
+        self.settings.status_badge_with_audifier(self.audifier.is_some())
+    }
+
+    /// Compact status-bar painted badge (`<= 32` chars) preserving `×s` and `"not phys"`.
+    #[must_use]
+    pub fn compact_badge(&self) -> Option<String> {
+        if matches!(self.control, SonificationControl::MixedIntoWorldWithoutBadgeControl) {
+            return None;
+        }
+        if !self.is_active() {
+            return None;
+        }
+        self.settings.compact_badge_with_audifier(self.audifier.is_some())
     }
 
     /// Resets the internal `128`-frame [`BlockRing`] back to sample `0` for deterministic replay.
@@ -1077,7 +1264,12 @@ impl SonificationBus {
     ) {
         let len = world.len().min(sonification.len()).min(out.len());
         for ((w, s), dst) in world[..len].iter().zip(sonification[..len].iter()).zip(out[..len].iter_mut()) {
-            *dst = StereoFrame::new((w.left + s.left).clamp(-1.0, 1.0), (w.right + s.right).clamp(-1.0, 1.0));
+            let l = w.left + s.left;
+            let r = w.right + s.right;
+            *dst = StereoFrame::new(
+                if l.is_finite() { l.clamp(-1.0, 1.0) } else { 0.0 },
+                if r.is_finite() { r.clamp(-1.0, 1.0) } else { 0.0 },
+            );
         }
         out[len..].fill(StereoFrame::ZERO);
     }
@@ -1101,6 +1293,9 @@ pub fn render_sonification_with_chunk_sizes(
     total_frames: usize,
     chunk_sizes: &[usize],
 ) -> Vec<StereoFrame> {
+    if chunk_sizes.is_empty() {
+        return bus.render_offline(total_frames).unwrap_or_else(|_| vec![StereoFrame::ZERO; total_frames]);
+    }
     bus.reset_clock();
     let mut out = vec![StereoFrame::ZERO; total_frames];
     let mut offset = 0usize;

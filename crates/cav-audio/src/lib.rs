@@ -58,6 +58,9 @@
 //!   [`OnePoleBands`] filter banks and calibrated 8th-order Butterworth [`OctaveShelfBank`]s;
 //! - [`ring`]: the fixed `128`-sample internal block and [`BlockRing`] callback adapter with exact
 //!   integer software latency [`SOFTWARE_LATENCY_SAMPLES`] (`128` samples, `SA-7`);
+//! - [`sonification`]: optional non-physical reading audification by time compression `s`
+//!   ([`Audifier`]), discrete event earcons ([`EarconSynth`], [`EarconKind`]), and dedicated
+//!   isolated [`SonificationBus`] with explicit `"sonification"` badge (`SA-19`);
 //! - [`render`]: [`AudioRenderer`], multi-threaded per-voice rendering summed in deterministic
 //!   [`SourceId`] order, in-memory IEEE-754 `f64` and 24-bit RIFF/WAVE encoders, late-tick logging
 //!   and the [`verify_byte_identity`] harness (`SA-7`).

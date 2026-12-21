@@ -1672,11 +1672,13 @@ impl Shell {
             self.window_opened("palette", "palette/query", true);
             return Ok(line.to_owned());
         }
-        // `audio [off|r0|panning|r1|on|occlusion|r2|reverb|r3|full|r4|headphones|speakers|status|badge]`:
-        // the window's live audio host, quality ladder, and output mode (`TASK-S31-03..11`).
+        // `audio [off|r0|panning|r1|on|occlusion|r2|reverb|r3|full|r4|headphones|speakers|sonify …|status|badge]`:
+        // the window's live audio host, quality ladder, output mode, and separate sonification bus
+        // (`TASK-S31-03..12`).
         if name == "audio" {
             let rest: Vec<&str> = words.collect();
-            let outcome = match rest.as_slice() {
+            let mut earcon_warn: Option<String> = None;
+            let outcome: Result<String, String> = (|| match rest.as_slice() {
                 [] | ["status"] => Ok(self.audio.state().summary()),
                 ["badge"] => Ok(self.audio.status_badge()),
                 ["headphones"] | ["mode", "headphones"] => {
@@ -1744,12 +1746,21 @@ impl Shell {
                     let kind = cav_audio::EarconKind::parse(word)
                         .ok_or_else(|| format!("`{line}`: expected <shot|lock|threshold|warning|reading>"))?;
                     self.audio.trigger_earcon(kind)?;
+                    if !self.audio.is_sonification_active() {
+                        earcon_warn = Some(format!(
+                            "earcon `{}` queued while sonification is off (`audio sonify on` to hear it)",
+                            kind.name()
+                        ));
+                    }
                     Ok(format!("sonification earcon: {}", kind.name()))
                 }
                 _ => Err(format!(
                     "`{line}`: audio <off|r0|panning|r1|occlusion|r2|reverb|r3|full|r4|headphones|speakers|sonify …|status|badge>"
                 )),
-            };
+            })();
+            if let Some(warn_msg) = earcon_warn {
+                self.engine.note(Level::Warn, Subsystem::App, warn_msg);
+            }
             match &outcome {
                 Ok(said) => self.engine.note(Level::Info, Subsystem::App, said.clone()),
                 Err(why) => {

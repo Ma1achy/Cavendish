@@ -505,7 +505,7 @@ fn footer(shell: &mut Shell, ui: &mut egui::Ui) {
                 let _ = shell.run("console");
             }
             // Right to left, so the last part first; a rule before each.
-            // The world and sway badges are short forms, whole at any width; tooltips say it all.
+            // The world, sway, and sonification badges are short forms, whole at any width; tooltips say it all.
             let (world_badge, sway_badge) = match shell.engine.signal() {
                 (cav_engine::SignalState::Refined, Some(signal)) => (
                     signal.world.as_ref().map(cav_engine::world_badge),
@@ -513,11 +513,13 @@ fn footer(shell: &mut Shell, ui: &mut egui::Ui) {
                 ),
                 _ => (None, None),
             };
+            let sonify_compact = shell.audio.sonification_compact_badge();
             for (name, whole, colour) in parts.iter().rev() {
                 ui.separator();
-                let painted = match (*name, &world_badge, &sway_badge) {
-                    ("world", Some(badge), _) => badge.clone(),
-                    ("sway", _, Some(badge)) => badge.clone(),
+                let painted = match (*name, &world_badge, &sway_badge, &sonify_compact) {
+                    ("world", Some(badge), _, _) => badge.clone(),
+                    ("sway", _, Some(badge), _) => badge.clone(),
+                    ("sonification", _, _, Some(compact)) => compact.clone(),
                     _ => status_painted(name, whole),
                 };
                 let font = if *name == "frame" {

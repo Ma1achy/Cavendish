@@ -10,8 +10,8 @@
 //! [`AudioHostState::Unavailable`] without panicking.
 
 use cav_audio::{
-    AudioCapEval, AudioCaps, AudioObservation, AudioOutputMode, AudioQuality, EarconEvent, EarconKind,
-    QualityRung, SonificationBus, SonificationSettings, evaluate_audio_budget,
+    Audifier, AudioCapEval, AudioCaps, AudioObservation, AudioOutputMode, AudioQuality, EarconEvent,
+    EarconKind, QualityRung, SonificationBus, SonificationSettings, evaluate_audio_budget,
 };
 use cav_core::time::Time;
 use cav_sim::{AudioOverlayFrame, SceneSpec, ViewSpec};
@@ -135,10 +135,17 @@ impl AudioHost {
         self.sonification.enabled
     }
 
-    /// Explicit `"sonification ..."` badge when active (`None` when disabled).
+    /// Explicit `"sonification ..."` badge when active (`None` when disabled), truthful to
+    /// attached readings.
     #[must_use]
     pub fn sonification_badge(&self) -> Option<String> {
-        self.sonification.status_badge()
+        self.sonification_bus.status_badge()
+    }
+
+    /// Compact status-bar painted badge (`<= 32` chars) preserving `×s` and `"not phys"`.
+    #[must_use]
+    pub fn sonification_compact_badge(&self) -> Option<String> {
+        self.sonification_bus.compact_badge()
     }
 
     /// Borrowed reference to the dedicated non-physical [`SonificationBus`].
@@ -175,6 +182,15 @@ impl AudioHost {
         Ok(())
     }
 
+    /// Attaches or clears an [`Audifier`] reading buffer on the dedicated sonification bus.
+    pub fn set_audifier(&mut self, audifier: Option<Audifier>) {
+        self.sonification_bus.set_audifier(audifier.clone());
+        self.sonification = self.sonification_bus.settings();
+        if let Some(live) = self.live.as_mut() {
+            live.feed.set_audifier(audifier);
+        }
+    }
+
     /// Triggers one discrete non-physical [`EarconKind`] cue on the dedicated sonification bus.
     ///
     /// # Errors
@@ -184,7 +200,7 @@ impl AudioHost {
         let ev = EarconEvent::new(kind, offset);
         self.sonification_bus.trigger_earcon(ev).map_err(|e| e.to_string())?;
         if let Some(live) = self.live.as_mut() {
-            live.feed.trigger_earcon(ev);
+            live.feed.trigger_earcon_now(kind, 0.7, 0.0);
         }
         Ok(())
     }
@@ -273,6 +289,7 @@ impl AudioHost {
             Ok((mut live, sample_rate_hz, channels)) => {
                 live.feed.set_budget_override(self.budget_override);
                 live.feed.set_sonification(self.sonification);
+                live.feed.set_audifier(self.sonification_bus.audifier().cloned());
                 self.eval = live.feed.cap_eval().clone();
                 self.live = Some(live);
                 self.state = AudioHostState::Active { sample_rate_hz, channels, rung: eff_rung };

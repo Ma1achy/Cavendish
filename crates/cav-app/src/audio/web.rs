@@ -19,7 +19,7 @@ use std::collections::VecDeque;
 use std::rc::Rc;
 
 use cav_audio::{
-    AUDIO_STATUS_BYTES, AudioCapEval, AudioCaps, AudioObservation, AudioOutputMode, AudioQuality,
+    AUDIO_STATUS_BYTES, Audifier, AudioCapEval, AudioCaps, AudioObservation, AudioOutputMode, AudioQuality,
     EarconEvent, EarconKind, QualityRung, SonificationBus, SonificationSettings, WorkletAudioEngine,
     encode_status, evaluate_audio_budget, is_web_supported_rung,
 };
@@ -305,10 +305,17 @@ impl AudioHost {
         self.sonification.enabled
     }
 
-    /// Explicit `"sonification ..."` badge when active (`None` when disabled).
+    /// Explicit `"sonification ..."` badge when active (`None` when disabled), truthful to
+    /// attached readings.
     #[must_use]
     pub fn sonification_badge(&self) -> Option<String> {
-        self.sonification.status_badge()
+        self.sonification_bus.status_badge()
+    }
+
+    /// Compact status-bar painted badge (`<= 32` chars) preserving `×s` and `"not phys"`.
+    #[must_use]
+    pub fn sonification_compact_badge(&self) -> Option<String> {
+        self.sonification_bus.compact_badge()
     }
 
     /// Borrowed reference to the dedicated non-physical [`SonificationBus`].
@@ -327,6 +334,9 @@ impl AudioHost {
     pub fn set_sonification_enabled(&mut self, enabled: bool) {
         self.sonification.enabled = enabled;
         self.sonification_bus.set_enabled(enabled);
+        if let Some(session) = self.session.as_mut() {
+            session.link.borrow_mut().feed.set_sonification(self.sonification);
+        }
     }
 
     /// Applies validated [`SonificationSettings`] to the dedicated sonification bus.
@@ -336,7 +346,19 @@ impl AudioHost {
     pub fn set_sonification_settings(&mut self, settings: SonificationSettings) -> Result<(), String> {
         self.sonification_bus.apply_settings(settings).map_err(|e| e.to_string())?;
         self.sonification = settings;
+        if let Some(session) = self.session.as_mut() {
+            session.link.borrow_mut().feed.set_sonification(self.sonification);
+        }
         Ok(())
+    }
+
+    /// Attaches or clears an [`Audifier`] reading buffer on the dedicated sonification bus.
+    pub fn set_audifier(&mut self, audifier: Option<Audifier>) {
+        self.sonification_bus.set_audifier(audifier.clone());
+        self.sonification = self.sonification_bus.settings();
+        if let Some(session) = self.session.as_mut() {
+            session.link.borrow_mut().feed.set_audifier(audifier);
+        }
     }
 
     /// Triggers one discrete non-physical [`EarconKind`] cue on the dedicated sonification bus.
@@ -346,7 +368,11 @@ impl AudioHost {
     pub fn trigger_earcon(&mut self, kind: EarconKind) -> Result<(), String> {
         let offset = self.sonification_bus.next_block_sample();
         let ev = EarconEvent::new(kind, offset);
-        self.sonification_bus.trigger_earcon(ev).map_err(|e| e.to_string())
+        self.sonification_bus.trigger_earcon(ev).map_err(|e| e.to_string())?;
+        if let Some(session) = self.session.as_mut() {
+            session.link.borrow_mut().feed.trigger_earcon_now(kind, 0.7, 0.0);
+        }
+        Ok(())
     }
 
     /// Switches playback output mode (`Headphones` or `Speakers`).
@@ -444,7 +470,12 @@ impl AudioHost {
         }
         match open_worklet_session(eff_rung, self.output_mode, self.budget_override) {
             Ok((session, sample_rate_hz, channels)) => {
-                self.eval = session.link.borrow().feed.cap_eval().clone();
+                {
+                    let mut link = session.link.borrow_mut();
+                    link.feed.set_sonification(self.sonification);
+                    link.feed.set_audifier(self.sonification_bus.audifier().cloned());
+                    self.eval = link.feed.cap_eval().clone();
+                }
                 self.session = Some(session);
                 self.state = AudioHostState::Active { sample_rate_hz, channels, rung: eff_rung };
             }
