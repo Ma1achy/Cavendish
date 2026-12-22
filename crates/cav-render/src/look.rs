@@ -95,9 +95,7 @@ impl ResolvedLook {
         let mut clouds = key_light && look.clouds;
         if let Some(s) = sky_spec {
             weather = Some(s.weather);
-            if solar.is_none() {
-                solar = Some(s.to_solar_spec());
-            }
+            solar = Some(s.to_solar_spec());
             clouds = s.cloud_rung != CloudRungSpec::Off;
             if let Some(ref mut p) = post {
                 p.bloom.sun_glare = s.sun_glare;
@@ -616,5 +614,29 @@ mod tests {
         let rp = rm.post.expect("SkySpec glare/wb populates ResolvedLook::post when look.post is None");
         assert!((rp.bloom.sun_glare - 0.05).abs() < 1e-6);
         assert_eq!(rp.white_balance, WhiteBalanceSpec::SunZenith);
+    }
+
+    #[test]
+    fn sky_spec_overrides_existing_scene_solar_and_weather() {
+        use cav_sim::weather::WeatherPreset;
+        use cav_sim::{SkySpec, TimeOfDayPreset};
+
+        let existing_solar = SolarSpec {
+            sun_altitude_deg: 42.0,
+            sun_azimuth_deg: 180.0,
+            moon_enabled: false,
+            moon_altitude_deg: -20.0,
+            moon_azimuth_deg: 0.0,
+            moon_phase_deg: 0.0,
+        };
+        let midnight = SkySpec::from_presets(TimeOfDayPreset::Midnight, WeatherPreset::Clear);
+        let look = LookSpec { solar: Some(existing_solar), sky_spec: Some(midnight), ..LookSpec::beauty() };
+        let resolved = ResolvedLook::of(&view(DrawStyle::Shaded, look));
+        let expected_solar = midnight.to_solar_spec();
+        assert_eq!(resolved.solar, Some(expected_solar));
+        assert!(
+            resolved.solar.unwrap().sun_altitude_deg < 0.0,
+            "midnight sky_spec must override midday look.solar"
+        );
     }
 }

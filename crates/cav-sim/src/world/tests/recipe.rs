@@ -1649,3 +1649,49 @@ fn prefabs_v23_medieval_castle_and_church_coarse_spires() {
         "upper spire corner must not expand into full AABB slab in coarse LOD"
     );
 }
+
+#[test]
+fn library_heightfields_do_not_reference_swaying_materials() {
+    use crate::world::recipe::LayerSpec;
+
+    let mut heightfield_count = 0usize;
+    for entry in crate::LIBRARY {
+        let spec = crate::load(entry.name).unwrap_or_else(|e| panic!("failed to load `{}`: {e}", entry.name));
+        spec.validate().unwrap_or_else(|e| panic!("`{}` failed validation: {e}", entry.name));
+        let Some(world) = &spec.world else { continue };
+        let Some(recipe) = &world.recipe else { continue };
+        for (layer_idx, layer) in recipe.layers.iter().enumerate() {
+            if let LayerSpec::HeightField { material, .. } = layer {
+                heightfield_count += 1;
+                let mat = world.materials.get(usize::from(*material)).unwrap_or_else(|| {
+                    panic!(
+                        "`{}` HeightField layer {layer_idx} has out-of-range material {material}",
+                        entry.name
+                    )
+                });
+                assert!(
+                    mat.sway.is_none(),
+                    "`{}` HeightField layer {layer_idx} uses material `{}` which has sway: {:?}",
+                    entry.name,
+                    mat.label,
+                    mat.sway
+                );
+            }
+        }
+    }
+    assert!(heightfield_count > 0, "expected at least one HeightField across library scenes");
+
+    // Verify dedicated swaying tuft materials still exist and compile in alpine-valley & aegean-village.
+    let alpine = crate::load("alpine-valley").unwrap();
+    let alpine_world = alpine.world.as_ref().unwrap();
+    assert!(
+        alpine_world.materials.iter().any(|m| m.label == "grass-tuft" && m.sway.is_some()),
+        "alpine-valley must keep swaying grass-tuft material for tufts"
+    );
+    let aegean = crate::load("aegean-village").unwrap();
+    let aegean_world = aegean.world.as_ref().unwrap();
+    assert!(
+        aegean_world.materials.iter().any(|m| m.label == "coastal-tuft" && m.sway.is_some()),
+        "aegean-village must keep swaying coastal-tuft material for tufts"
+    );
+}

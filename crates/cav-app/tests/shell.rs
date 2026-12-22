@@ -2184,3 +2184,64 @@ fn fluid_overlays_popover_and_console_toggles_work() {
     rig.shell.run("fluid off").unwrap();
     assert!(!rig.shell.engine.view(0).overlay.fluid.any_enabled());
 }
+
+#[test]
+fn footer_audio_toggle_and_menu_route_commands_without_journal_edits() {
+    use cav_audio::{AudioOutputMode, AudioQuality};
+
+    let mut rig = Rig::new([1280, 720]);
+    let baseline_journal_len = rig.shell.engine.journal().len();
+    assert_eq!(rig.shell.audio.quality(), AudioQuality::Off);
+
+    // Footer Audio toggle & chevron menu button are laid out inside the footer panel without overlap.
+    let footer = rig.shell.layout().panel("footer").expect("footer panel");
+    let toggle_rect = rig.shell.layout().button("audio toggle").expect("audio toggle button");
+    let menu_rect = rig.shell.layout().button("audio menu").expect("audio menu button");
+    assert!(footer.contains_rect(toggle_rect), "toggle {toggle_rect:?} outside footer {footer:?}");
+    assert!(footer.contains_rect(menu_rect), "menu {menu_rect:?} outside footer {footer:?}");
+    assert_eq!(overlap(toggle_rect, menu_rect), 0.0, "toggle and menu button must not overlap");
+
+    // 1-click toggle starts R3 reverb (Active with audio hardware, or Unavailable on headless CI).
+    rig.click(toggle_rect.center());
+    assert_eq!(rig.shell.audio.requested_quality(), AudioQuality::Reverb);
+    assert!(matches!(
+        rig.shell.audio.state(),
+        cav_app::audio_scene::AudioHostState::Active { rung: cav_audio::QualityRung::R3, .. }
+            | cav_app::audio_scene::AudioHostState::Unavailable { .. }
+    ));
+
+    // Clicking the chevron opens the Audio popup menu with quality rungs, output modes & sonification.
+    rig.click(menu_rect.center());
+    for expected in [
+        "audio off",
+        "audio panning",
+        "audio occlusion",
+        "audio reverb",
+        "audio full",
+        "audio headphones",
+        "audio speakers",
+        "audio sonify on",
+    ] {
+        assert!(
+            rig.shell.layout().button(expected).is_some(),
+            "audio footer popup missing `{expected}` button"
+        );
+    }
+
+    // Selecting Speakers and Panning (R1) inside the popup routes through `shell.run`.
+    let speakers = rig.shell.layout().button("audio speakers").unwrap();
+    rig.click(speakers.center());
+    assert_eq!(rig.shell.audio.output_mode(), AudioOutputMode::Speakers);
+
+    rig.click(menu_rect.center());
+    let panning = rig.shell.layout().button("audio panning").unwrap();
+    rig.click(panning.center());
+    assert_eq!(rig.shell.audio.requested_quality(), AudioQuality::Panning);
+
+    // Turning audio off returns cleanly to R0 without polluting the engine journal.
+    rig.click(menu_rect.center());
+    let off = rig.shell.layout().button("audio off").unwrap();
+    rig.click(off.center());
+    assert_eq!(rig.shell.audio.quality(), AudioQuality::Off);
+    assert_eq!(rig.shell.engine.journal().len(), baseline_journal_len);
+}

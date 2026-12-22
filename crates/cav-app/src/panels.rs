@@ -486,6 +486,8 @@ fn footer(shell: &mut Shell, ui: &mut egui::Ui) {
             if console.clicked() || shell.take_click("footer/console") {
                 let _ = shell.run("console");
             }
+            ui.separator();
+            footer_audio_control(shell, ui);
             // Right to left, so the last part first; a rule before each.
             // The world, sway, and sonification badges are short forms, whole at any width; tooltips say it all.
             let (world_badge, sway_badge) = match shell.engine.signal() {
@@ -608,6 +610,152 @@ fn footer(shell: &mut Shell, ui: &mut egui::Ui) {
                 }
             });
         });
+    });
+}
+
+/// Clickable live audio toggle (`R3` reverb on/off in one click) and quality/output-mode popup menu
+/// in the footer, routing through [`Shell::run`] so web `AudioContext` creation/resumption runs
+/// inside the user's click gesture.
+fn footer_audio_control(shell: &mut Shell, ui: &mut egui::Ui) {
+    let (menu_rect, menu_btn) = ui.allocate_exact_size(vec2(14.0, theme::HIT), Sense::click());
+    let menu_btn = menu_btn.on_hover_text("choose live audio quality (R0-R4) and output mode");
+    if menu_btn.hovered() {
+        ui.painter().rect_filled(menu_rect, 2.0, theme::HOVER);
+    }
+    crate::icons::chevron(
+        ui.painter(),
+        menu_rect.center(),
+        6.0,
+        if menu_btn.hovered() { Color32::WHITE } else { theme::TEXT },
+    );
+    shell.register("footer", "footer/audio-menu", "Audio options", Kind::Button, menu_rect);
+    shell.layout.buttons.push(("audio menu".to_owned(), menu_rect));
+
+    let active = shell.audio.is_active();
+    let quality = shell.audio.quality();
+    let mode = shell.audio.output_mode();
+    let (audio_label, audio_colour, audio_tip) = match shell.audio.state() {
+        crate::audio_scene::AudioHostState::Off => (
+            "Audio: off".to_owned(),
+            theme::TEXT,
+            "enable live audio at R3 reverb (click to turn on; chevron for quality and output mode)"
+                .to_owned(),
+        ),
+        crate::audio_scene::AudioHostState::Active { rung, .. } => {
+            let tag = match rung {
+                cav_audio::QualityRung::R4 => "R4",
+                cav_audio::QualityRung::R3 => "R3",
+                cav_audio::QualityRung::R2 => "R2",
+                cav_audio::QualityRung::R0 | cav_audio::QualityRung::R1 => "R1",
+            };
+            let colour = if shell.audio.cap_eval().over_budget { theme::WARN } else { theme::GOLD };
+            (
+                format!("Audio: {tag}"),
+                colour,
+                format!(
+                    "{}; click to turn off (chevron for quality and output mode)",
+                    shell.audio.status_badge()
+                ),
+            )
+        }
+        crate::audio_scene::AudioHostState::Unavailable { reason } => (
+            "Audio: n/a".to_owned(),
+            theme::WARN,
+            format!("audio unavailable ({reason}); click to retry R3 reverb"),
+        ),
+    };
+    let toggle = ui
+        .add(Button::new(RichText::new(&audio_label).size(theme::SMALL_PT).color(audio_colour)).frame(false))
+        .on_hover_text(audio_tip);
+    shell.register("footer", "footer/audio", "Audio", Kind::Button, toggle.rect);
+    shell.layout.buttons.push(("audio toggle".to_owned(), toggle.rect));
+    if toggle.clicked() || shell.take_click("footer/audio") {
+        let cmd = if active { "audio off" } else { "audio reverb" };
+        let _ = shell.run(cmd);
+    }
+
+    let open_menu =
+        (menu_btn.clicked() || toggle.secondary_clicked() || shell.take_click("footer/audio-menu"))
+            .then_some(egui::SetOpenCommand::Toggle);
+    egui::Popup::menu(&menu_btn).open_memory(open_menu).show(|ui| {
+        ui.label(RichText::new("Live audio").size(theme::SMALL_PT).color(theme::WEAK));
+        let current_rung = if active { quality } else { cav_audio::AudioQuality::Off };
+        let r4_enabled = crate::audio::AudioHost::SUPPORTS_R4;
+        let rungs = [
+            (cav_audio::AudioQuality::Off, "Off (R0)", "audio off", true, "stop live audio output (R0)"),
+            (
+                cav_audio::AudioQuality::Panning,
+                "Panning (R1)",
+                "audio panning",
+                true,
+                "enable R1 direct sound and panning",
+            ),
+            (
+                cav_audio::AudioQuality::Occlusion,
+                "Occlusion (R2)",
+                "audio occlusion",
+                true,
+                "enable R2 voxel occlusion and Fresnel diffraction",
+            ),
+            (
+                cav_audio::AudioQuality::Reverb,
+                "Reverb (R3)",
+                "audio reverb",
+                true,
+                "enable R3 probe-field reverberation and 256-ray echoes",
+            ),
+            (
+                cav_audio::AudioQuality::Full,
+                "Full (R4, native)",
+                "audio full",
+                r4_enabled,
+                "enable R4 full traced propagation on desktop (native-only)",
+            ),
+        ];
+        for (rung_q, text, line, enabled, tip) in rungs {
+            let resp = ui
+                .add_enabled(enabled, egui::RadioButton::new(current_rung == rung_q, text))
+                .on_hover_text(tip);
+            shell.layout.buttons.push((line.to_owned(), resp.rect));
+            if resp.clicked() {
+                let _ = shell.run(line);
+                ui.close();
+            }
+        }
+        ui.separator();
+        ui.label(RichText::new("Output mode").size(theme::SMALL_PT).color(theme::WEAK));
+        for (out_mode, text, line, tip) in [
+            (
+                cav_audio::AudioOutputMode::Headphones,
+                "Headphones",
+                "audio headphones",
+                "spatialise live audio for headphones (Woodworth ITD / HRTF)",
+            ),
+            (
+                cav_audio::AudioOutputMode::Speakers,
+                "Speakers",
+                "audio speakers",
+                "spatialise live audio for stereo speakers (equal-power / FOA)",
+            ),
+        ] {
+            let resp = ui.add(egui::RadioButton::new(mode == out_mode, text)).on_hover_text(tip);
+            shell.layout.buttons.push((line.to_owned(), resp.rect));
+            if resp.clicked() {
+                let _ = shell.run(line);
+                ui.close();
+            }
+        }
+        ui.separator();
+        let mut sonify_on = shell.audio.is_sonification_active();
+        let sonify_line = if sonify_on { "audio sonify off" } else { "audio sonify on" };
+        let sonify_resp = ui
+            .checkbox(&mut sonify_on, "Sonification")
+            .on_hover_text("enable non-physical data sonification bus (audification and earcons)");
+        shell.layout.buttons.push((sonify_line.to_owned(), sonify_resp.rect));
+        if sonify_resp.clicked() {
+            let _ = shell.run(sonify_line);
+            ui.close();
+        }
     });
 }
 

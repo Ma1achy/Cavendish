@@ -2069,4 +2069,74 @@ mod tests {
         let (w_frames, _) = worklet.pull_frames(1_024);
         assert!(w_frames.iter().any(|f| f.left.abs() > 1.0e-4));
     }
+
+    #[test]
+    fn acoustics_courtyard_renders_non_zero_audio_at_r1_and_r3() {
+        let spec = cav_sim::load("acoustics-courtyard").expect("acoustics-courtyard loads");
+        spec.validate().expect("acoustics-courtyard validates");
+        assert!(
+            spec.emitters.len() >= 7,
+            "acoustics-courtyard must define physical emitters, got {}",
+            spec.emitters.len()
+        );
+        let (sources, _) = scene_sources_and_poses(&spec).expect("scene sources build");
+        assert!(
+            sources.len() >= spec.emitters.len(),
+            "expected >= {} sources, got {}",
+            spec.emitters.len(),
+            sources.len()
+        );
+
+        let view = ViewSpec::home(&spec);
+        for rung in [QualityRung::R1, QualityRung::R3] {
+            let (mut feed, mut worker) = new_live_audio_pair_with_rung(48_000, 2, rung).unwrap();
+            feed.sync_frame(&spec, 1, Time::ZERO, true, 1.0, &view);
+            assert_eq!(feed.rung(), rung);
+
+            let mut max_abs = 0.0f64;
+            let mut total_frames = 0usize;
+            for step in 0..10 {
+                let t = Time::from_seconds(f64::from(step) * (1_024.0 / 48_000.0));
+                feed.sync_frame(&spec, 1, t, true, 1.0, &view);
+                let (frames, _) = worker.pull_frames(1_024);
+                for f in frames {
+                    assert!(
+                        f.left.is_finite() && f.right.is_finite(),
+                        "{rung:?}: non-finite sample ({}, {})",
+                        f.left,
+                        f.right
+                    );
+                    max_abs = max_abs.max(f.left.abs()).max(f.right.abs());
+                }
+                total_frames += frames.len();
+            }
+            assert_eq!(total_frames, 10_240);
+            assert!(
+                max_abs > 1.0e-5,
+                "{rung:?}: acoustics-courtyard produced silent audio (max_abs={max_abs})"
+            );
+
+            // Also verify the Web Audio wire-feed path produces finite, non-zero stereo output.
+            let mut wire_feed = WireAudioFeed::try_new(48_000, rung).unwrap();
+            let mut worklet = cav_audio::WorkletAudioEngine::try_new(48_000).unwrap();
+            let mut wire_max_abs = 0.0f64;
+            for step in 0..10 {
+                let t = Time::from_seconds(f64::from(step) * (1_024.0 / 48_000.0));
+                for bytes in wire_feed.collect_frame_messages(&spec, 1, t, true, 1.0, &view) {
+                    worklet.apply_wire_bytes(&bytes).unwrap();
+                }
+                let (w_frames, _) = worklet.pull_frames(1_024);
+                for f in w_frames {
+                    assert!(f.left.is_finite() && f.right.is_finite());
+                    wire_max_abs = wire_max_abs.max(f.left.abs()).max(f.right.abs());
+                }
+                let status_bytes = cav_audio::encode_status(worklet.status());
+                wire_feed.apply_status_bytes(&status_bytes).unwrap();
+            }
+            assert!(
+                wire_max_abs > 1.0e-5,
+                "{rung:?}: acoustics-courtyard wire path produced silent audio (max_abs={wire_max_abs})"
+            );
+        }
+    }
 }
