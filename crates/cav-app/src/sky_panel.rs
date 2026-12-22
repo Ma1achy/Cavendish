@@ -10,7 +10,7 @@
 
 use cav_engine::Command;
 use cav_sim::look::{LookSpec, MAX_BLOOM_STRENGTH, WhiteBalanceSpec};
-use cav_sim::weather::WeatherPreset;
+use cav_sim::weather::{HeightFogSpec, WeatherPreset};
 use cav_sim::{CloudRungSpec, SkySpec, TimeOfDayPreset};
 use egui::{Color32, RichText, Stroke, vec2};
 
@@ -21,6 +21,8 @@ use crate::theme;
 const DRAG_DATE_TIME: &str = "sky_panel/date_time";
 const DRAG_SITE: &str = "sky_panel/site";
 const DRAG_GLARE: &str = "sky_panel/glare";
+const DRAG_VISIBILITY: &str = "sky_panel/visibility";
+const DRAG_HEIGHT_FOG: &str = "sky_panel/height_fog";
 
 fn sky_seed(look: &LookSpec) -> SkySpec {
     SkySpec::seed_from_look(look)
@@ -260,6 +262,95 @@ pub fn draw(shell: &mut Shell, ui: &mut egui::Ui) {
         }
     });
 
+    section_heading(ui, "Atmosphere & fog");
+    let mut vis_m = current.weather.visibility_m;
+    let mut vis_changed = false;
+    let mut vis_dragged = false;
+    let mut vis_stopped = false;
+    ui.add_enabled_ui(enabled, |ui| {
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("Visibility").size(theme::BODY_PT).color(theme::TEXT));
+            let rv = ui.add(
+                egui::Slider::new(&mut vis_m, 100.0..=100_000.0)
+                    .logarithmic(true)
+                    .max_decimals(0)
+                    .suffix(" m"),
+            );
+            shell.layout.buttons.push(("sky/fog/visibility".to_owned(), rv.rect));
+            vis_changed |= rv.changed();
+            vis_dragged |= rv.dragged();
+            vis_stopped |= rv.drag_stopped() || rv.lost_focus();
+        });
+    });
+    if vis_changed {
+        edited.weather.visibility_m = vis_m;
+    }
+
+    let mut fog_on = current.weather.height_fog.is_some();
+    let fog_resp = ui.add_enabled(enabled, egui::Checkbox::new(&mut fog_on, "Vertical height fog"));
+    shell.register("inspector", "sky/fog/toggle", "Vertical height fog", Kind::Button, fog_resp.rect);
+    shell.layout.buttons.push(("sky/fog/toggle".to_owned(), fog_resp.rect));
+    if enabled && (fog_resp.changed() || shell.take_click("sky/fog/toggle")) {
+        let next_on = if fog_resp.changed() { fog_on } else { !current.weather.height_fog.is_some() };
+        edited.weather.height_fog = if next_on { Some(HeightFogSpec::default()) } else { None };
+        discrete_commit = true;
+    }
+
+    let mut hf_changed = false;
+    let mut hf_dragged = false;
+    let mut hf_stopped = false;
+    if let Some(mut hf) = current.weather.height_fog {
+        ui.add_enabled_ui(enabled, |ui| {
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("Fog vis").size(theme::BODY_PT).color(theme::TEXT));
+                let r = ui.add(
+                    egui::Slider::new(&mut hf.visibility_m, 50.0..=20_000.0)
+                        .logarithmic(true)
+                        .max_decimals(0)
+                        .suffix(" m"),
+                );
+                shell.layout.buttons.push(("sky/fog/fog_vis".to_owned(), r.rect));
+                hf_changed |= r.changed();
+                hf_dragged |= r.dragged();
+                hf_stopped |= r.drag_stopped() || r.lost_focus();
+            });
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("Base alt").size(theme::BODY_PT).color(theme::TEXT));
+                let r = ui.add(
+                    egui::Slider::new(&mut hf.base_altitude_m, -100.0..=500.0).max_decimals(0).suffix(" m"),
+                );
+                shell.layout.buttons.push(("sky/fog/base_alt".to_owned(), r.rect));
+                hf_changed |= r.changed();
+                hf_dragged |= r.dragged();
+                hf_stopped |= r.drag_stopped() || r.lost_focus();
+            });
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("Scale H").size(theme::BODY_PT).color(theme::TEXT));
+                let r = ui.add(
+                    egui::Slider::new(&mut hf.height_scale_m, 5.0..=500.0)
+                        .logarithmic(true)
+                        .max_decimals(0)
+                        .suffix(" m"),
+                );
+                shell.layout.buttons.push(("sky/fog/scale_h".to_owned(), r.rect));
+                hf_changed |= r.changed();
+                hf_dragged |= r.dragged();
+                hf_stopped |= r.drag_stopped() || r.lost_focus();
+            });
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("In-scatter").size(theme::BODY_PT).color(theme::TEXT));
+                let r = ui.add(egui::Slider::new(&mut hf.sun_inscatter, 0.0..=1.0).fixed_decimals(2));
+                shell.layout.buttons.push(("sky/fog/inscatter".to_owned(), r.rect));
+                hf_changed |= r.changed();
+                hf_dragged |= r.dragged();
+                hf_stopped |= r.drag_stopped() || r.lost_focus();
+            });
+        });
+        if hf_changed {
+            edited.weather.height_fog = Some(hf);
+        }
+    }
+
     section_heading(ui, "Post & white balance");
     let mut glare = current.sun_glare;
     let mut glare_changed = false;
@@ -316,6 +407,8 @@ pub fn draw(shell: &mut Shell, ui: &mut egui::Ui) {
         } else {
             apply_continuous_edit(shell, DRAG_DATE_TIME, edited, dt_changed, dt_dragged, dt_stopped);
             apply_continuous_edit(shell, DRAG_SITE, edited, site_changed, site_dragged, site_stopped);
+            apply_continuous_edit(shell, DRAG_VISIBILITY, edited, vis_changed, vis_dragged, vis_stopped);
+            apply_continuous_edit(shell, DRAG_HEIGHT_FOG, edited, hf_changed, hf_dragged, hf_stopped);
             apply_continuous_edit(shell, DRAG_GLARE, edited, glare_changed, glare_dragged, glare_stopped);
         }
     }

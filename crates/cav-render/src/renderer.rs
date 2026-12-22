@@ -2833,6 +2833,15 @@ impl Renderer {
                 1.0,
             )
         };
+        let eye_world_z = (camera.origin.z + camera.eye.z) as f32;
+        let height_fog = look
+            .weather
+            .and_then(|w| w.height_fog)
+            .filter(|hf| hf.max_opacity > 0.0 && hf.visibility_m > 0.0)
+            .map(|hf| {
+                let dl = (look.daylight && lit).then_some(&world_gpu.daylight);
+                crate::aerial::HeightFogParams::from_spec(&hf, dl, eye_world_z)
+            });
         let sky_frame_opt = sky_lock.as_ref().map(|sg| {
             let obs_h = sg.sky.observer_height_m(scene, camera);
             let disc_splat_params = active_hdr.and_then(|post| {
@@ -2852,6 +2861,7 @@ impl Renderer {
                 want_aerial,
                 disc_splat_params,
                 atmosphere_override,
+                height_fog,
             }
         });
         let (sky_compute_passes, sky_bytes_uploaded) =

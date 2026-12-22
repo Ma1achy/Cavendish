@@ -47,7 +47,7 @@ use cav_core::sky::{
 use cav_gpu::{Gpu, wgpu};
 use cav_sim::{FOV_Y_DEGREES, FRAMING_ASPECT, SceneSpec};
 
-use crate::aerial::{self, AerialUniform};
+use crate::aerial::{self, AerialUniform, HeightFogParams};
 use crate::atmosphere::AtmosphereGpu;
 use crate::camera::{Camera, scene_camera_altitude};
 use crate::daylight;
@@ -477,6 +477,9 @@ pub struct Sky {
     /// Equirectangular `Rgba16Float` Milky Way background (`MilkyWayField::off()` by default; enabled
     /// by `LookSpec::solar`).
     pub milky_way: MilkyWayField,
+    /// Optional local exponential vertical and horizontal height-fog layer (`None` by default,
+    /// preserving pre-height-fog output bit for bit).
+    pub height_fog: Option<HeightFogParams>,
 }
 
 impl Default for Sky {
@@ -502,6 +505,7 @@ impl Default for Sky {
             handover_control: HandoverControl::None,
             stars: StarField::off(),
             milky_way: MilkyWayField::off(),
+            height_fog: None,
         }
     }
 }
@@ -570,7 +574,12 @@ impl Sky {
         let dir = normalise3(direction);
         let sun = normalise3(sun_direction);
         let disc_rgb = self.sample_discs_point_twin(atm, transmittance, observer_height_m, dir, sun);
-        [sky_rgb[0] + disc_rgb[0], sky_rgb[1] + disc_rgb[1], sky_rgb[2] + disc_rgb[2]]
+        let linear = [sky_rgb[0] + disc_rgb[0], sky_rgb[1] + disc_rgb[1], sky_rgb[2] + disc_rgb[2]];
+        if let Some(hf) = self.height_fog.filter(HeightFogParams::is_on) {
+            hf.apply_sky(dir, linear)
+        } else {
+            linear
+        }
     }
 
     /// Exact `f32` CPU twin of `sky_stars.wgsl`: projects enabled stars onto `camera.size` and
@@ -736,7 +745,12 @@ impl Sky {
             self.sample_sky_only(atm, sky_view, transmittance, camera.observer_height_m, dir, sun_direction);
         let sun = normalise3(sun_direction);
         let disc_rgb = self.sample_discs_pixel_twin(atm, transmittance, camera, [px, py], dir, sun);
-        [sky_rgb[0] + disc_rgb[0], sky_rgb[1] + disc_rgb[1], sky_rgb[2] + disc_rgb[2]]
+        let linear = [sky_rgb[0] + disc_rgb[0], sky_rgb[1] + disc_rgb[1], sky_rgb[2] + disc_rgb[2]];
+        if let Some(hf) = self.height_fog.filter(HeightFogParams::is_on) {
+            hf.apply_sky(dir, linear)
+        } else {
+            linear
+        }
     }
 
     fn sample_sky_only(
@@ -1154,7 +1168,7 @@ impl SkyCamera {
     }
 }
 
-/// 1440-byte uniform block uploaded to `@group(0) @binding(0)` of `sky.wgsl`.
+/// 1520-byte uniform block uploaded to `@group(0) @binding(0)` of `sky.wgsl`.
 #[derive(Clone, Copy, Debug, PartialEq, Pod, Zeroable)]
 #[repr(C)]
 pub struct SkyUniform {
@@ -1210,9 +1224,19 @@ pub struct SkyUniform {
     pub moon_v: [f32; 4],
     /// `[r, g, b, 0.0]` Neckel–Labs P5 solar limb-darkening table at `μ = i / 64` across `[0, 1]`.
     pub limb_table: [[f32; 4]; LIMB_TABLE_LEN],
+    /// `[sigma0 (m⁻¹), base_altitude_m (m), inv_scale_height (m⁻¹), max_opacity (0..1)]`.
+    pub height_fog0: [f32; 4],
+    /// `[eye_world_z (m), sun_inscatter (0..1), anisotropy_g (0..0.85), 0.0]`.
+    pub height_fog1: [f32; 4],
+    /// `[amb.r, amb.g, amb.b, 0.0]` linear ambient fog in-scatter radiance (unit whites).
+    pub height_fog_ambient: [f32; 4],
+    /// `[sun.r, sun.g, sun.b, 0.0]` linear directional sun/moon radiance (unit whites).
+    pub height_fog_sun: [f32; 4],
+    /// `[sun_dir.x, sun_dir.y, sun_dir.z, 0.0]` unit direction toward directional light.
+    pub height_fog_sun_dir: [f32; 4],
 }
 
-const _: () = assert!(size_of::<SkyUniform>() == 90 * 16);
+const _: () = assert!(size_of::<SkyUniform>() == 95 * 16);
 
 impl SkyUniform {
     /// Lowers `(sky, camera, sun_direction, tone_map)` into the exact `f32` uniform layout read by
@@ -1322,6 +1346,17 @@ impl SkyUniform {
         }
         let (sun_u, sun_v, _) = disc_tangent_basis(sun);
         let (moon_u, moon_v, _) = disc_tangent_basis(moon_dir);
+        let (height_fog0, height_fog1, height_fog_ambient, height_fog_sun, height_fog_sun_dir) =
+            match sky.height_fog.filter(HeightFogParams::is_on) {
+                Some(hf) => (
+                    [hf.sigma0, hf.base_altitude_m, hf.inv_scale_height, hf.max_opacity],
+                    [hf.eye_world_z, hf.sun_inscatter, hf.anisotropy_g, 0.0],
+                    [hf.ambient_rgb[0], hf.ambient_rgb[1], hf.ambient_rgb[2], 0.0],
+                    [hf.sun_rgb[0], hf.sun_rgb[1], hf.sun_rgb[2], 0.0],
+                    [hf.sun_dir[0], hf.sun_dir[1], hf.sun_dir[2], 0.0],
+                ),
+                None => ([0.0; 4], [0.0; 4], [0.0; 4], [0.0; 4], [0.0; 4]),
+            };
 
         Self {
             cam_forward: [camera.forward[0], camera.forward[1], camera.forward[2], inv_w],
@@ -1395,6 +1430,11 @@ impl SkyUniform {
             moon_u: [moon_u[0], moon_u[1], moon_u[2], 0.0],
             moon_v: [moon_v[0], moon_v[1], moon_v[2], 0.0],
             limb_table,
+            height_fog0,
+            height_fog1,
+            height_fog_ambient,
+            height_fog_sun,
+            height_fog_sun_dir,
         }
     }
 }
@@ -1790,6 +1830,7 @@ pub(crate) struct SkyFrame {
     pub(crate) want_aerial: bool,
     pub(crate) disc_splat_params: Option<[f32; 2]>,
     pub(crate) atmosphere_override: Option<Atmosphere>,
+    pub(crate) height_fog: Option<HeightFogParams>,
 }
 
 impl SkyGpu {
@@ -1953,9 +1994,11 @@ impl SkyGpu {
         let effective_atm = base_atm.with_fog_density(f64::from(frame.extra_fog_density));
         let u_state = self.uniform_state.as_mut().expect("allocated above");
         let mut bytes_uploaded = 0u64;
+        let eff_height_fog = frame.height_fog.or(self.sky.height_fog);
         if frame.draw_sky {
+            let sky_for_u = Sky { height_fog: eff_height_fog, ..self.sky };
             let u = SkyUniform::of_with_atmosphere_route_and_splat(
-                &self.sky,
+                &sky_for_u,
                 &effective_atm,
                 &frame.camera,
                 frame.sun_direction,
@@ -2065,7 +2108,8 @@ impl SkyGpu {
                     aerial_cam.max_distance_m,
                     self.sky.lut_radiance_scale(),
                     self.sky.aerial_fault,
-                );
+                )
+                .with_height_fog(eff_height_fog);
                 if atmo.last_aerial_uniform != Some(au) {
                     tracked::write_buffer(gpu, &atmo.aerial_uniform, 0, bytemuck::bytes_of(&au));
                     atmo.last_aerial_uniform = Some(au);
@@ -3626,7 +3670,7 @@ mod tests {
 
     #[test]
     fn the_sky_shader_validates_and_holds_the_tone_and_lut_constants() {
-        assert_eq!(size_of::<SkyUniform>(), 90 * 16);
+        assert_eq!(size_of::<SkyUniform>(), 95 * 16);
         let wgsl = shader_source();
         assert_eq!(validate_wgsl(wgsl), Ok(()));
         assert_eq!(validate_wgsl(splat_shader_source()), Ok(()));

@@ -87,7 +87,7 @@ impl SplatControl {
     }
 }
 
-/// 352-byte uniform block read by `cs_emitter_splat`, `vs_emitter_bloom_splat`, and
+/// 432-byte uniform block read by `cs_emitter_splat`, `vs_emitter_bloom_splat`, and
 /// `vs_emitter_scene_readd` (`@group(0) @binding(0)`).
 #[derive(Clone, Copy, Debug, PartialEq, Pod, Zeroable)]
 #[repr(C)]
@@ -122,7 +122,7 @@ pub struct SplatUniform {
     pub aerial: AerialUniform,
 }
 
-const _: () = assert!(size_of::<SplatUniform>() == 352);
+const _: () = assert!(size_of::<SplatUniform>() == 432);
 
 /// 128-byte indirect instance record written by `cs_emitter_splat` and consumed by both
 /// `"emitter bloom splat"` and `"emitter scene readd"`.

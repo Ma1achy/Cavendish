@@ -373,11 +373,19 @@
         visual_sway: true,
         weather: Some((
             preset: Overcast,
-            visibility_m: 14000.0,
+            visibility_m: 28000.0,
             ground_fog: None,
+            height_fog: Some((
+                visibility_m: 4500.0,
+                base_altitude_m: 0.0,
+                height_scale_m: 14.0,
+                max_opacity: 0.22,
+                sun_inscatter: 0.35,
+                anisotropy_g: 0.55,
+            )),
             clouds: (
                 cloud_type: Stratocumulus,
-                coverage: 0.45,
+                coverage: 0.30,
                 layer_base_m: 900.0,
                 layer_top_m: 1600.0,
                 wind_scale: 1.0,
@@ -386,7 +394,7 @@
                 direction: (0.85, 0.52),
                 speed_m_s: 4.5,
             )),
-            precipitation_mm_h: 1.5,
+            precipitation_mm_h: 0.6,
             ground_wetness: 0.85,
         )),
         solar: Some((

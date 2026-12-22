@@ -35,13 +35,226 @@ use crate::tracked::{self, GpuMemoryKind as K, TrackedBuffer, TrackedTexture};
 /// (`AERIAL_TRANS_STEPS` in `aerial.wgsl`).
 pub const AERIAL_TRANS_STEPS: u32 = 4;
 
+/// Effective sky-dome integration distance (metres) for the analytical height-fog layer so
+/// distant peaks and the horizon sky dome match continuously without infinite-slab divergence
+/// at high observer altitudes.
+pub const SKY_HEIGHT_FOG_DISTANCE_M: f32 = 50_000.0;
+
+/// Linear-space vertical and horizontal height-fog layer lowered from
+/// [`cav_sim::weather::HeightFogSpec`], [`crate::daylight::Daylight`], and `eye_world_z`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct HeightFogParams {
+    /// Base Koschmieder extinction `3.912 / visibility_m` below `base_altitude_m`, `m⁻¹` (`<= 0` = off).
+    pub sigma0: f32,
+    /// World `z` floor below which density is uniform `sigma0`, metres.
+    pub base_altitude_m: f32,
+    /// Inverse exponential vertical falloff scale height `1 / height_scale_m`, `m⁻¹`.
+    pub inv_scale_height: f32,
+    /// Maximum fog opacity cap in `[0, 1]`.
+    pub max_opacity: f32,
+    /// Camera eye world `z` altitude, metres.
+    pub eye_world_z: f32,
+    /// Directional forward solar/lunar in-scattering strength in `[0, 1]`.
+    pub sun_inscatter: f32,
+    /// Cornette–Shanks phase asymmetry `g` in `[0, 0.85]`.
+    pub anisotropy_g: f32,
+    /// Linear-space ambient sky/horizon fog in-scattering radiance (unit whites).
+    pub ambient_rgb: [f32; 3],
+    /// Linear-space directional sun/moon radiance illuminating forward scatter (unit whites).
+    pub sun_rgb: [f32; 3],
+    /// Unit vector toward the directional light (sun by day, moon at night).
+    pub sun_dir: [f32; 3],
+}
+
+impl Default for HeightFogParams {
+    fn default() -> Self {
+        Self::OFF
+    }
+}
+
+impl HeightFogParams {
+    /// Disabled height fog (`sigma0 = 0.0`, zero shader overhead).
+    pub const OFF: Self = Self {
+        sigma0: 0.0,
+        base_altitude_m: 0.0,
+        inv_scale_height: 0.0,
+        max_opacity: 0.0,
+        eye_world_z: 0.0,
+        sun_inscatter: 0.0,
+        anisotropy_g: 0.0,
+        ambient_rgb: [0.0; 3],
+        sun_rgb: [0.0; 3],
+        sun_dir: [0.0, 0.0, 1.0],
+    };
+
+    /// Lowers a validated [`cav_sim::weather::HeightFogSpec`], optional [`crate::daylight::Daylight`],
+    /// and world camera altitude `eye_world_z` into GPU/CPU `f32` height-fog parameters.
+    #[must_use]
+    pub fn from_spec(
+        spec: &cav_sim::weather::HeightFogSpec,
+        daylight: Option<&crate::daylight::Daylight>,
+        eye_world_z: f32,
+    ) -> Self {
+        let sigma0 = spec.sigma0() as f32;
+        if !(sigma0.is_finite() && sigma0 > 0.0) {
+            return Self::OFF;
+        }
+        let (ambient_rgb, sun_rgb, sun_dir) = if let Some(dl) = daylight {
+            let sd = dl.sun_direction;
+            let sd_len = (sd[0] * sd[0] + sd[1] * sd[1] + sd[2] * sd[2]).sqrt();
+            let sun_dir = if sd_len > 1.0e-6 {
+                [sd[0] / sd_len, sd[1] / sd_len, sd[2] / sd_len]
+            } else {
+                [0.0, 0.0, 1.0]
+            };
+            let t_elev = ((sun_dir[2] + 0.08) / 0.10).clamp(0.0, 1.0);
+            let sun_elev_fade = t_elev * t_elev * (3.0 - 2.0 * t_elev);
+            let amb = [0, 1, 2]
+                .map(|c| (0.65 * dl.horizon[c] + 0.35 * dl.sky[c] + 0.18 * dl.sun_colour[c]).max(0.0));
+            let sun = dl.sun_colour.map(|v| (v * sun_elev_fade).max(0.0));
+            (amb, sun, sun_dir)
+        } else {
+            ([0.45, 0.52, 0.62], [0.0; 3], [0.0, 0.0, 1.0])
+        };
+        Self {
+            sigma0,
+            base_altitude_m: spec.base_altitude_m as f32,
+            inv_scale_height: (1.0 / spec.height_scale_m.max(0.1)) as f32,
+            max_opacity: (spec.max_opacity as f32).clamp(0.0, 1.0),
+            eye_world_z,
+            sun_inscatter: (spec.sun_inscatter as f32).clamp(0.0, 1.0),
+            anisotropy_g: (spec.anisotropy_g as f32).clamp(0.0, 0.85),
+            ambient_rgb,
+            sun_rgb,
+            sun_dir,
+        }
+    }
+
+    /// Returns `true` when both `sigma0 > 0` and `max_opacity > 0`.
+    #[must_use]
+    pub fn is_on(&self) -> bool {
+        self.sigma0 > 0.0 && self.max_opacity > 0.0
+    }
+
+    /// Analytical optical depth along `[0, distance_m]` starting at world `z0` along unit `dir_z`.
+    #[must_use]
+    pub fn optical_depth(&self, z0: f32, dir_z: f32, distance_m: f32) -> f32 {
+        if !self.is_on() {
+            return 0.0;
+        }
+        height_fog_optical_depth(
+            self.sigma0,
+            self.base_altitude_m,
+            self.inv_scale_height,
+            z0,
+            dir_z,
+            distance_m,
+        )
+    }
+
+    /// Height-fog transmittance `max(1 - max_opacity, exp(-tau))` in `[0, 1]`.
+    #[must_use]
+    pub fn transmittance(&self, z0: f32, dir_z: f32, distance_m: f32) -> f32 {
+        if !self.is_on() {
+            return 1.0;
+        }
+        let tau = self.optical_depth(z0, dir_z, distance_m);
+        (-tau).exp().max(1.0 - self.max_opacity.clamp(0.0, 1.0))
+    }
+
+    /// Linear-space fog in-scattering radiance along unit view ray `dir`.
+    #[must_use]
+    pub fn inscatter_colour(&self, dir: [f32; 3]) -> [f32; 3] {
+        let cos_theta =
+            (dir[0] * self.sun_dir[0] + dir[1] * self.sun_dir[1] + dir[2] * self.sun_dir[2]).clamp(-1.0, 1.0);
+        let phase = cav_core::atmosphere::phase_cornette_shanks_f32(cos_theta, self.anisotropy_g);
+        let sun_w = self.sun_inscatter * 0.5 * std::f32::consts::PI * phase;
+        [
+            self.ambient_rgb[0] + self.sun_rgb[0] * sun_w,
+            self.ambient_rgb[1] + self.sun_rgb[1] * sun_w,
+            self.ambient_rgb[2] + self.sun_rgb[2] * sun_w,
+        ]
+    }
+
+    /// Composites height fog onto `colour` over segment `[0, distance_m]` from world altitude `z0`.
+    #[must_use]
+    pub fn apply(&self, colour: [f32; 3], dir: [f32; 3], z0: f32, distance_m: f32) -> [f32; 3] {
+        if !self.is_on() {
+            return colour;
+        }
+        let t_fog = self.transmittance(z0, dir[2], distance_m);
+        let fog_col = self.inscatter_colour(dir);
+        let alpha = 1.0 - t_fog;
+        std::array::from_fn(|c| colour[c] * t_fog + fog_col[c] * alpha)
+    }
+
+    /// Composites sky-dome height fog at [`SKY_HEIGHT_FOG_DISTANCE_M`] from `self.eye_world_z`.
+    #[must_use]
+    pub fn apply_sky(&self, dir: [f32; 3], colour: [f32; 3]) -> [f32; 3] {
+        self.apply(colour, dir, self.eye_world_z, SKY_HEIGHT_FOG_DISTANCE_M)
+    }
+}
+
+/// Exact analytical optical depth over an above-base sub-segment `[h_a, h_b] >= 0` of length
+/// `seg_len`, overflow-free for steep downward rays and Taylor-expanded for horizontal rays.
+#[must_use]
+pub fn height_fog_above_tau(sigma0: f32, inv_h: f32, h_a: f32, h_b: f32, seg_len: f32) -> f32 {
+    if seg_len <= 0.0 || sigma0 <= 0.0 {
+        return 0.0;
+    }
+    let h_lo = h_a.min(h_b).max(0.0);
+    let delta = (h_b - h_a).abs() * inv_h;
+    let phi = if delta < 1.0e-4 {
+        1.0 - delta * (0.5 - delta * ((1.0 / 6.0) - delta * (1.0 / 24.0)))
+    } else {
+        (1.0 - (-delta).exp()) / delta
+    };
+    sigma0 * seg_len * (-h_lo * inv_h).exp() * phi
+}
+
+/// Exact piecewise-analytical optical depth of an exponential height-fog layer along `[0, distance_m]`
+/// starting at world altitude `z0` along unit `dir_z`.
+#[must_use]
+pub fn height_fog_optical_depth(
+    sigma0: f32,
+    base_altitude_m: f32,
+    inv_h: f32,
+    z0: f32,
+    dir_z: f32,
+    distance_m: f32,
+) -> f32 {
+    let d = distance_m.max(0.0);
+    if d <= 0.0 || sigma0 <= 0.0 {
+        return 0.0;
+    }
+    let h_a = z0 - base_altitude_m;
+    let h_b = h_a + d * dir_z;
+    if h_a <= 0.0 && h_b <= 0.0 {
+        return sigma0 * d;
+    }
+    if h_a >= 0.0 && h_b >= 0.0 {
+        return height_fog_above_tau(sigma0, inv_h, h_a, h_b, d);
+    }
+    let abs_a = h_a.abs();
+    let abs_b = h_b.abs();
+    let denom = abs_a + abs_b;
+    let frac = if denom > 1.0e-6 { (abs_a / denom).clamp(0.0, 1.0) } else { 0.5 };
+    let l1 = frac * d;
+    let l2 = d - l1;
+    if h_a < 0.0 {
+        sigma0 * l1 + height_fog_above_tau(sigma0, inv_h, 0.0, h_b.max(0.0), l2)
+    } else {
+        height_fog_above_tau(sigma0, inv_h, h_a.max(0.0), 0.0, l1) + sigma0 * l2
+    }
+}
+
 /// WGSL source appended to [`crate::world::render_source`].
 #[must_use]
 pub fn fetch_source() -> &'static str {
     include_str!("aerial.wgsl")
 }
 
-/// 96-byte uniform block bound at `@group(2) @binding(0)` of `aerial.wgsl`.
+/// 176-byte uniform block bound at `@group(2) @binding(0)` of `aerial.wgsl`.
 #[derive(Clone, Copy, Debug, PartialEq, Pod, Zeroable)]
 #[repr(C)]
 pub struct AerialUniform {
@@ -57,7 +270,19 @@ pub struct AerialUniform {
     pub ozone: [f32; 4],
     /// `[1 / ozone_half_width_m, fault, 0.0, 0.0]`.
     pub extra: [f32; 4],
+    /// `[sigma0 (m⁻¹), base_altitude_m (m), inv_scale_height (m⁻¹), max_opacity (0..1)]`.
+    pub height_fog0: [f32; 4],
+    /// `[eye_world_z (m), sun_inscatter (0..1), anisotropy_g (0..0.85), 0.0]`.
+    pub height_fog1: [f32; 4],
+    /// `[amb.r, amb.g, amb.b, 0.0]` linear ambient fog in-scatter radiance (unit whites).
+    pub height_fog_ambient: [f32; 4],
+    /// `[sun.r, sun.g, sun.b, 0.0]` linear directional sun/moon radiance (unit whites).
+    pub height_fog_sun: [f32; 4],
+    /// `[sun_dir.x, sun_dir.y, sun_dir.z, 0.0]` unit direction toward directional light.
+    pub height_fog_sun_dir: [f32; 4],
 }
+
+const _: () = assert!(size_of::<AerialUniform>() == 11 * 16);
 
 impl AerialUniform {
     /// All-zero uniform (`on = 0.0`) bound when `aerial_perspective` is off (every data-look pane
@@ -71,6 +296,11 @@ impl AerialUniform {
             mie_ext: [0.0; 4],
             ozone: [0.0; 4],
             extra: [0.0; 4],
+            height_fog0: [0.0; 4],
+            height_fog1: [0.0; 4],
+            height_fog_ambient: [0.0; 4],
+            height_fog_sun: [0.0; 4],
+            height_fog_sun_dir: [0.0; 4],
         }
     }
 
@@ -114,6 +344,47 @@ impl AerialUniform {
                 atm.ozone_centre_height_m as f32,
             ],
             extra: [(1.0 / atm.ozone_half_width_m) as f32, fault as f32, 0.0, 0.0],
+            height_fog0: [0.0; 4],
+            height_fog1: [0.0; 4],
+            height_fog_ambient: [0.0; 4],
+            height_fog_sun: [0.0; 4],
+            height_fog_sun_dir: [0.0; 4],
+        }
+    }
+
+    /// Attaches an optional local [`HeightFogParams`] layer (`None` or inactive preserves exact zeroes).
+    #[must_use]
+    pub fn with_height_fog(mut self, fog: Option<HeightFogParams>) -> Self {
+        let Some(f) = fog.filter(HeightFogParams::is_on) else {
+            self.height_fog0 = [0.0; 4];
+            self.height_fog1 = [0.0; 4];
+            self.height_fog_ambient = [0.0; 4];
+            self.height_fog_sun = [0.0; 4];
+            self.height_fog_sun_dir = [0.0; 4];
+            return self;
+        };
+        self.height_fog0 = [f.sigma0, f.base_altitude_m, f.inv_scale_height, f.max_opacity];
+        self.height_fog1 = [f.eye_world_z, f.sun_inscatter, f.anisotropy_g, 0.0];
+        self.height_fog_ambient = [f.ambient_rgb[0], f.ambient_rgb[1], f.ambient_rgb[2], 0.0];
+        self.height_fog_sun = [f.sun_rgb[0], f.sun_rgb[1], f.sun_rgb[2], 0.0];
+        self.height_fog_sun_dir = [f.sun_dir[0], f.sun_dir[1], f.sun_dir[2], 0.0];
+        self
+    }
+
+    /// Extracts [`HeightFogParams`] from this uniform block (`HeightFogParams::OFF` when inactive).
+    #[must_use]
+    pub fn height_fog(&self) -> HeightFogParams {
+        HeightFogParams {
+            sigma0: self.height_fog0[0],
+            base_altitude_m: self.height_fog0[1],
+            inv_scale_height: self.height_fog0[2],
+            max_opacity: self.height_fog0[3],
+            eye_world_z: self.height_fog1[0],
+            sun_inscatter: self.height_fog1[1],
+            anisotropy_g: self.height_fog1[2],
+            ambient_rgb: [self.height_fog_ambient[0], self.height_fog_ambient[1], self.height_fog_ambient[2]],
+            sun_rgb: [self.height_fog_sun[0], self.height_fog_sun[1], self.height_fog_sun[2]],
+            sun_dir: [self.height_fog_sun_dir[0], self.height_fog_sun_dir[1], self.height_fog_sun_dir[2]],
         }
     }
 }
@@ -139,6 +410,13 @@ impl Aerial {
                 0,
             ),
         }
+    }
+
+    /// Attaches an optional local [`HeightFogParams`] layer.
+    #[must_use]
+    pub fn with_height_fog(mut self, fog: Option<HeightFogParams>) -> Self {
+        self.uniform = self.uniform.with_height_fog(fog);
+        self
     }
 
     /// Per-channel spherical Beer–Lambert transmittance `[T_r, T_g, T_b]` along zenith cosine
@@ -214,10 +492,11 @@ impl Aerial {
             (from_eye[0] * from_eye[0] + from_eye[1] * from_eye[1] + from_eye[2] * from_eye[2]).sqrt()
         };
         let distance = raw_dist.max(0.0);
-        let mut dir_z = forward[2].clamp(-1.0, 1.0);
+        let mut dir = forward;
         if !orthographic && raw_dist > 1.0e-6 {
-            dir_z = (from_eye[2] / raw_dist).clamp(-1.0, 1.0);
+            dir = [from_eye[0] / raw_dist, from_eye[1] / raw_dist, from_eye[2] / raw_dist];
         }
+        let dir_z = dir[2].clamp(-1.0, 1.0);
         let mut u = (px as f32 + 0.5) * self.uniform.viewport[0];
         if self.uniform.extra[1] >= 0.5 {
             u = 1.0 - u;
@@ -225,7 +504,14 @@ impl Aerial {
         let v = (py as f32 + 0.5) * self.uniform.viewport[1];
         let t_rgb = self.transmittance(dir_z, distance);
         let l_in = self.inscatter(lut, u, v, distance);
-        std::array::from_fn(|c| colour[c] * t_rgb[c] + l_in[c])
+        let out = std::array::from_fn(|c| colour[c] * t_rgb[c] + l_in[c]);
+        let hf = self.uniform.height_fog();
+        if !hf.is_on() {
+            return out;
+        }
+        let z0 =
+            if orthographic { hf.eye_world_z + (from_eye[2] - distance * dir_z) } else { hf.eye_world_z };
+        hf.apply(out, dir, z0, distance)
     }
 }
 
@@ -293,7 +579,7 @@ pub struct AerialDummy {
 }
 
 impl AerialDummy {
-    /// Allocates the tiny `96 B` zeroed uniform and `1 × 1 × 1` `rgba32float` placeholder texture
+    /// Allocates the tiny `176 B` zeroed uniform and `1 × 1 × 1` `rgba32float` placeholder texture
     /// once per [`crate::world::WorldPipelines`], keeping every byte tracked in `GpuLedger`.
     #[must_use]
     pub fn new(gpu: &Gpu, layout: &wgpu::BindGroupLayout) -> Self {
@@ -364,12 +650,17 @@ mod tests {
 
     #[test]
     fn aerial_shader_validates_in_world_module_and_holds_constants() {
-        assert_eq!(size_of::<AerialUniform>(), 6 * 16);
+        assert_eq!(size_of::<AerialUniform>(), 11 * 16);
         let wgsl = fetch_source();
         assert!(wgsl_constants_agree(wgsl));
 
         let full = crate::world::render_source();
         assert_eq!(validate_wgsl(&full), Ok(()));
+        assert_eq!(validate_wgsl(&crate::rig::render_source()), Ok(()));
+        assert_eq!(validate_wgsl(crate::emitter_splat::shader_source()), Ok(()));
+        assert_eq!(validate_wgsl(crate::clouds::march_shader_source()), Ok(()));
+        assert_eq!(validate_wgsl(crate::clouds::reproject_shader_source()), Ok(()));
+        assert_eq!(validate_wgsl(crate::clouds::dome_composite_shader_source()), Ok(()));
 
         // Controls: removing `aerial.wgsl` leaves `aerial_apply` / `aerial_is_on` unresolved;
         // drifting `AERIAL_LUT_SIDE` trips the constant check.
@@ -679,5 +970,140 @@ mod tests {
             encoded.push(got);
         }
         assert_eq!(encoded[1], encoded[3], "East and North ambient faces at 6 m must encode identically");
+    }
+
+    #[test]
+    fn height_fog_analytical_integral_matches_quadrature_and_stays_finite() {
+        let spec = cav_sim::weather::HeightFogSpec {
+            visibility_m: 1_200.0,
+            base_altitude_m: 15.0,
+            height_scale_m: 32.0,
+            max_opacity: 0.85,
+            sun_inscatter: 0.65,
+            anisotropy_g: 0.60,
+        };
+        let hf = HeightFogParams::from_spec(&spec, Some(&Daylight::BEAUTY), 20.0);
+        assert!(hf.is_on());
+
+        // Compare against high-resolution midpoint numerical quadrature in f64 across upward,
+        // downward, horizontal (dir_z = 0, ±1e-7), and base-crossing rays.
+        let cases: &[(f32, f32, f32, &str)] = &[
+            (20.0, 0.25, 400.0, "upward above base"),
+            (80.0, -0.35, 160.0, "downward above base"),
+            (5.0, -0.20, 300.0, "downward below base"),
+            (15.0, 0.0, 800.0, "horizontal on base"),
+            (30.0, 1.0e-7, 1_500.0, "near-horizontal +1e-7"),
+            (30.0, -1.0e-7, 1_500.0, "near-horizontal -1e-7"),
+            (5.0, 0.15, 250.0, "crossing upward across base"),
+            (45.0, -0.40, 200.0, "crossing downward across base"),
+            (10_000.0, -1.0, 10_000.0, "steep downward from 10 km"),
+        ];
+        let sigma0 = f64::from(hf.sigma0);
+        let base_z = f64::from(hf.base_altitude_m);
+        let h_scale = 1.0 / f64::from(hf.inv_scale_height);
+        for &(z0, dir_z, dist, label) in cases {
+            let got = hf.optical_depth(z0, dir_z, dist);
+            let trans = hf.transmittance(z0, dir_z, dist);
+            assert!(got.is_finite() && got >= 0.0, "{label}: non-finite optical depth {got}");
+            assert!(trans.is_finite() && (0.0..=1.0).contains(&trans), "{label}: bad trans {trans}");
+
+            const N: usize = 16_384;
+            let dt = f64::from(dist) / (N as f64);
+            let mut quad = 0.0_f64;
+            for i in 0..N {
+                let t = (i as f64 + 0.5) * dt;
+                let z = f64::from(z0) + t * f64::from(dir_z);
+                let above = (z - base_z).max(0.0);
+                quad += sigma0 * (-above / h_scale).exp() * dt;
+            }
+            let rel_err = (f64::from(got) - quad).abs() / quad.max(1.0e-9);
+            assert!(
+                rel_err < 1.0e-4 || (f64::from(got) - quad).abs() < 1.0e-6,
+                "{label}: analytical {got} vs quadrature {quad} (rel_err={rel_err:.3e})"
+            );
+        }
+
+        // High-altitude steep downward ray with tiny scale height must never overflow exp(+large).
+        let thin_hf = HeightFogParams::from_spec(
+            &cav_sim::weather::HeightFogSpec { height_scale_m: 2.0, ..spec },
+            Some(&Daylight::BEAUTY),
+            10_000.0,
+        );
+        let tau_steep = thin_hf.optical_depth(10_000.0, -1.0, 10_000.0);
+        let want_steep = thin_hf.sigma0 * (spec.base_altitude_m as f32 + 2.0);
+        assert!(tau_steep.is_finite());
+        assert!((tau_steep - want_steep).abs() / want_steep < 1.0e-4);
+    }
+
+    #[test]
+    fn height_fog_zero_density_is_bit_identical_and_sky_horizon_continuous() {
+        let size = [320, 180];
+        let h0 = DEFAULT_OBSERVER_HEIGHT_M;
+        let atm = Atmosphere::clear_50km();
+        let sun = Daylight::BEAUTY.sun_direction;
+        let cam = AerialCamera::from_look(
+            h0,
+            [0.0, 1.0, 0.0],
+            [0.0, 0.0, 1.0],
+            35.0_f32.to_radians(),
+            16.0 / 9.0,
+            DEFAULT_AERIAL_MAX_DISTANCE_M,
+        );
+        let luts = AtmosphereLuts::build(&atm, &cam, sun);
+        let base_ap = Aerial::new(&atm, size, h0, UNIT_WHITE_PER_SR);
+        let off_ap = base_ap.with_height_fog(Some(HeightFogParams::OFF));
+        let zero_op_ap = base_ap.with_height_fog(Some(HeightFogParams::from_spec(
+            &cav_sim::weather::HeightFogSpec { max_opacity: 0.0, ..Default::default() },
+            Some(&Daylight::BEAUTY),
+            18.0,
+        )));
+        for ap in [off_ap, zero_op_ap] {
+            let a = base_ap.apply(
+                &luts.aerial_perspective,
+                [0.42, 0.31, 0.19],
+                [50.0, 320.0, 12.0],
+                [0.0, 0.0, 18.0],
+                [0.0, 1.0, 0.0],
+                false,
+                160,
+                90,
+            );
+            let b = ap.apply(
+                &luts.aerial_perspective,
+                [0.42, 0.31, 0.19],
+                [50.0, 320.0, 12.0],
+                [0.0, 0.0, 18.0],
+                [0.0, 1.0, 0.0],
+                false,
+                160,
+                90,
+            );
+            assert_eq!(a.map(f32::to_bits), b.map(f32::to_bits));
+        }
+
+        // Sky-horizon continuity: finite d = 50_000 m matches d -> inf analytical integral for
+        // shallow positive elevation angles.
+        let spec = cav_sim::weather::HeightFogSpec {
+            visibility_m: 1_800.0,
+            base_altitude_m: 10.0,
+            height_scale_m: 28.0,
+            max_opacity: 0.65,
+            sun_inscatter: 0.7,
+            anisotropy_g: 0.6,
+        };
+        let hf = HeightFogParams::from_spec(&spec, Some(&Daylight::BEAUTY), 10.0);
+        for elev_deg in [1.0_f32, 2.0, 5.0] {
+            let dir_z = elev_deg.to_radians().sin();
+            let dir = [0.0, (1.0 - dir_z * dir_z).sqrt(), dir_z];
+            let sky_col = hf.apply_sky(dir, [0.3, 0.4, 0.5]);
+            let far_col = hf.apply([0.3, 0.4, 0.5], dir, 10.0, 50_000.0);
+            assert_eq!(sky_col.map(f32::to_bits), far_col.map(f32::to_bits));
+
+            // Analytical d -> inf tau = sigma0 * (H / dir_z) when z0 == base_altitude_m.
+            let tau_inf = hf.sigma0 / (hf.inv_scale_height * dir_z);
+            let t_inf = (-tau_inf).exp().max(1.0 - hf.max_opacity);
+            let t_50k = hf.transmittance(10.0, dir_z, 50_000.0);
+            assert!((t_inf - t_50k).abs() < 1.0e-5, "elev {elev_deg} deg: t_inf={t_inf} vs t_50k={t_50k}");
+        }
     }
 }

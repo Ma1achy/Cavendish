@@ -286,7 +286,7 @@ pub const COMMANDS: &[CommandDoc] = &[
     },
     CommandDoc {
         name: "sky",
-        usage: "sky <dawn|morning|midday|sunset|dusk|midnight|clear|cumulus|hazy|overcast|fog|storm|off|reset> | sky utc <YYYY-MM-DD> <HH:MM[:SS]> | sky site <lat> <lon> [elev] | sky clouds <off|c1|c2|dome> | sky glare <n> | sky wb <none|sun_zenith>",
+        usage: "sky <dawn|morning|midday|sunset|dusk|midnight|clear|cumulus|hazy|overcast|fog|storm|off|reset> | sky utc <YYYY-MM-DD> <HH:MM[:SS]> | sky site <lat> <lon> [elev] | sky clouds <off|c1|c2|dome> | sky fog <on|off|vis_m base_m scale_m> | sky glare <n> | sky wb <none|sun_zenith>",
         about: "edit the scene look's `look.sky_spec` (an edit: undo, redo and journal replay); refused with `SkyOnDataLook` when the scene uses the data look",
         example: "sky sunset",
     },
@@ -1529,6 +1529,31 @@ impl Engine {
                 })?;
                 self.set_sky(|sky| {
                     sky.cloud_rung = rung;
+                    Ok(())
+                })
+            }
+            ("sky", ["fog", "on"]) => self.set_sky(|sky| {
+                if sky.weather.height_fog.is_none() {
+                    sky.weather.height_fog = Some(cav_sim::HeightFogSpec::default());
+                }
+                Ok(())
+            }),
+            ("sky", ["fog", "off"]) => self.set_sky(|sky| {
+                sky.weather.height_fog = None;
+                Ok(())
+            }),
+            ("sky", ["fog", vis, base, scale]) => {
+                let visibility_m = number(vis, "fog visibility", name)?;
+                let base_altitude_m = number(base, "fog base altitude", name)?;
+                let height_scale_m = number(scale, "fog height scale", name)?;
+                self.set_sky(|sky| {
+                    let prev = sky.weather.height_fog.unwrap_or_default();
+                    sky.weather.height_fog = Some(cav_sim::HeightFogSpec {
+                        visibility_m,
+                        base_altitude_m,
+                        height_scale_m,
+                        ..prev
+                    });
                     Ok(())
                 })
             }

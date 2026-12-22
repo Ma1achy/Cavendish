@@ -215,6 +215,14 @@ fn fs_clouds_dome_comp(@builtin(position) clip: vec4<f32>) -> @location(0) vec4<
                 l_air = aerial_inscatter(u_air, v_px, d_cloud);
             }
             l_cloud = l_cloud * t_air + l_air * (1.0 - t_cloud);
+            if height_fog_is_on() {
+                let z0 = select(
+                    aerial.height_fog1.x + (sx * dc.ortho_right.z * dc.ortho_lat.y + sy * dc.ortho_up.z * dc.ortho_lat.z),
+                    aerial.height_fog1.x,
+                    near > 0.0,
+                );
+                l_cloud = aerial_apply_height_fog_premul(l_cloud, 1.0 - t_cloud, rd, z0, d_cloud);
+            }
         }
     }
 

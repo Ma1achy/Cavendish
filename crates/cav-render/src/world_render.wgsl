@@ -574,10 +574,11 @@ fn aerial_apply(colour: vec3<f32>, pos: vec3<f32>, frag_xy: vec2<f32>) -> vec3<f
     let ortho = w.eye.w > 0.5;
     let raw_dist = select(length(from_eye), dot(from_eye, w.forward.xyz), ortho);
     let distance = max(raw_dist, 0.0);
-    var dir_z = clamp(w.forward.z, -1.0, 1.0);
+    var dir = w.forward.xyz;
     if !ortho && raw_dist > 1.0e-6 {
-        dir_z = clamp(from_eye.z / raw_dist, -1.0, 1.0);
+        dir = from_eye / raw_dist;
     }
+    let dir_z = clamp(dir.z, -1.0, 1.0);
     var u = frag_xy.x * aerial.viewport.x;
     if aerial.extra.y >= 0.5 {
         u = 1.0 - u;
@@ -585,7 +586,12 @@ fn aerial_apply(colour: vec3<f32>, pos: vec3<f32>, frag_xy: vec2<f32>) -> vec3<f
     let v = frag_xy.y * aerial.viewport.y;
     let t_rgb = aerial_transmittance(dir_z, distance);
     let l_in = aerial_inscatter(u, v, distance);
-    return colour * t_rgb + l_in;
+    var out = colour * t_rgb + l_in;
+    if height_fog_is_on() {
+        let z0 = select(aerial.height_fog1.x, aerial.height_fog1.x + (from_eye.z - distance * dir_z), ortho);
+        out = aerial_apply_height_fog(out, dir, z0, distance);
+    }
+    return out;
 }
 fn shade_quad(in: MeshOut) -> vec4<f32> {
     let face = in.info.x & 255u;

@@ -4106,6 +4106,14 @@
             preset: FairWeatherCumulus,
             visibility_m: 50000.0,
             ground_fog: None,
+            height_fog: Some((
+                visibility_m: 2600.0,
+                base_altitude_m: 0.0,
+                height_scale_m: 22.0,
+                max_opacity: 0.38,
+                sun_inscatter: 0.65,
+                anisotropy_g: 0.58,
+            )),
             clouds: (
                 cloud_type: Cumulus,
                 coverage: 0.45,
