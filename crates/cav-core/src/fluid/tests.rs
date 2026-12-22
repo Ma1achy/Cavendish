@@ -3048,6 +3048,17 @@ fn mac_grid_strain_rate_and_pressure_sampling_hold() {
     let pt = Vec3::new(0.37, -0.41, 2.13);
     let p_expected = 2.5 * pt.x - 1.2 * pt.y + 0.8 * pt.z + 3.0;
     assert!((grid.sample_pressure_trilinear(pt) - p_expected).abs() < 1e-12);
+    assert!(grid.is_fluid_at(pt));
+    assert!(!grid.is_fluid_at(Vec3::new(99.0, 0.0, 0.0))); // outside domain
+    let mut solid_flags = vec![0u8; dims.cell_count()];
+    solid_flags[dims.cell_idx(0, 0, 0)] = 1;
+    let solid_grid = FluidGridF64::new(
+        dims,
+        FluidParams::default(),
+        SolidMask::from_solid_cells(dims, &solid_flags).unwrap(),
+    )
+    .unwrap();
+    assert!(!solid_grid.is_fluid_at(Vec3::new(-1.9, -1.9, 0.1))); // solid cell (0, 0, 0)
 
     // 3. Solid-body rotation u = -omega * y, v = omega * x has vorticity = 2*omega and ZERO strain!
     let omega = 1.8;

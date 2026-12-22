@@ -667,6 +667,9 @@ impl SoundEmitterSpec {
                     )));
                 }
                 finite(&format!("{path}.kind.Aeolian.axis"), axis)?;
+                if axis[0] * axis[0] + axis[1] * axis[1] + axis[2] * axis[2] <= 1.0e-24 {
+                    return Err(SpecError(format!("{path}.kind.Aeolian.axis: must be non-zero")));
+                }
                 within(&format!("{path}.kind.Aeolian.strouhal"), *strouhal, (0.05, 0.50))?;
                 within(&format!("{path}.kind.Aeolian.lift_rms_coeff"), *lift_rms_coeff, (0.01, 2.0))?;
             }

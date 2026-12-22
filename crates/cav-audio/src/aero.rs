@@ -25,7 +25,7 @@ use std::f64::consts::{LN_10, PI};
 use cav_core::acoustics::portable_log10;
 use cav_core::fluid::{FluidScalar, MacGrid};
 use cav_core::maths::Vec3;
-use cav_core::portable::{exp as portable_exp, ln as portable_ln};
+use cav_core::portable::exp as portable_exp;
 use cav_core::time::Time;
 use cav_core::voxel::Aabb;
 use cav_core::wind::WindField;
@@ -67,30 +67,11 @@ pub const ASHRAE_IP_TO_SI_OFFSET_DB: f64 = -14.666_024_220_134_588;
 /// Reference acoustic power `W_0 = 1 pW = 1e-12 W` for decibel sound power `L_W`.
 const REF_SOUND_POWER_W: f64 = 1.0e-12;
 
-/// `3 * sqrt(3)` factor appearing in `M_t^5 = (sqrt(3) u' / c_0)^5 = 9 sqrt(3) (u'/c_0)^5`.
+/// `9 * sqrt(3)` factor appearing in `M_t^5 = (sqrt(3) u' / c_0)^5 = 9 sqrt(3) (u'/c_0)^5`.
 const NINE_SQRT_3: f64 = 9.0 * 1.732_050_807_568_877_2;
 
 /// `sqrt(3)` for isotropic turbulent Mach number `M_t = sqrt(3) u' / c_0`.
 const SQRT_3: f64 = 1.732_050_807_568_877_2;
-
-/// Portable `x^p` for positive finite `x` via [`cav_core::portable::ln`] and `exp`.
-#[inline]
-fn portable_pow(base: f64, exponent: f64) -> f64 {
-    if !(base > 0.0 && base.is_finite()) {
-        return 0.0;
-    }
-    if base == 1.0 || exponent == 0.0 {
-        return 1.0;
-    }
-    let arg = exponent * portable_ln(base);
-    if arg < -700.0 {
-        0.0
-    } else if arg > 700.0 {
-        f64::INFINITY
-    } else {
-        portable_exp(arg)
-    }
-}
 
 /// Converts sound power level `L_W` (`dB re 1 pW`) to acoustic power in watts (`1e-12 * 10^(L_W/10)`).
 #[inline]
@@ -223,6 +204,10 @@ impl AeolianSpec {
         check_vec3_finite("flow_velocity_m_s", self.flow_velocity_m_s)?;
         check_range("flow_speed_m_s", self.flow_velocity_m_s.length(), 0.0, 200.0)?;
         check_vec3_finite("axis", self.axis)?;
+        let axis_len_sq = self.axis.dot(self.axis);
+        if !axis_len_sq.is_finite() || axis_len_sq <= 1.0e-24 {
+            return Err(AudioError::InvalidAirMedium { field: "axis", value: axis_len_sq });
+        }
         check_range("strouhal", self.strouhal, 0.05, 0.50)?;
         check_range("lift_rms_coeff", self.lift_rms_coeff, 0.01, 2.0)?;
         check_range("correlation_diameters", self.correlation_diameters, 0.5, 100.0)?;
@@ -623,16 +608,57 @@ impl FanNoiseSpec {
         self.blade_passing_frequency_hz_with_control(FanControl::Physical)
     }
 
-    /// Blade-passing frequency under `control`, hertz.
+    /// Blade-passing frequency under `control`, hertz (`0.0` when inactive, `is_passive_vent`,
+    /// `rpm == 0`, or `blades == 0`).
     #[must_use]
     pub fn blade_passing_frequency_hz_with_control(&self, control: FanControl) -> f64 {
-        if !self.is_active() || self.rpm <= 0.0 || self.blades == 0 {
+        if !self.is_active() || self.is_passive_vent || self.rpm <= 0.0 || self.blades == 0 {
             return 0.0;
         }
         match control {
             FanControl::WrongBpfFormulaControl => f64::from(self.blades) * self.rpm,
             _ => (f64::from(self.blades) * self.rpm) / 60.0,
         }
+    }
+
+    /// Computes `(ear_power_watts, infra_power_watts, partials)` consistently for both
+    /// [`Self::total_power_watts_with_control`] and [`SoundSource::from_fan_vent_with_control`],
+    /// omitting harmonics at or above [`EAR_BAND_MAX_HZ`].
+    fn power_breakdown(
+        &self,
+        control: FanControl,
+    ) -> ([f64; EAR_BANDS], [f64; INFRA_BANDS], Vec<TonePartial>) {
+        let broad = self.broadband_ear_power_watts_with_control(control);
+        let mut ear_power = broad;
+        let mut infra_power = [0.0; INFRA_BANDS];
+        let mut partials = Vec::new();
+        let f_bpf = self.blade_passing_frequency_hz_with_control(control);
+        if !self.is_active() || f_bpf <= 0.0 || f_bpf >= EAR_BAND_MAX_HZ {
+            return (ear_power, infra_power, partials);
+        }
+        let b_bpf = SoundSource::octave_band_for_hz(f_bpf);
+        let bfi_mult = db_lw_to_watts(self.fan_type.bfi_db() + 120.0) - 1.0;
+        let tonal_total = if bfi_mult > 0.0 { broad[b_bpf] * bfi_mult } else { 0.0 };
+        if tonal_total > 0.0 {
+            const HARMONIC_WEIGHTS: [f64; 3] = [1.0, 0.25, 0.08];
+            const WEIGHT_NORM: f64 = 1.0 + 0.25 + 0.08;
+            for (idx, &hw) in HARMONIC_WEIGHTS.iter().enumerate() {
+                let fk = ((idx + 1) as f64) * f_bpf;
+                let pw = tonal_total * (hw / WEIGHT_NORM);
+                if fk < EAR_BAND_MIN_HZ {
+                    infra_power[SoundSource::infra_band_for_hz(fk.max(0.125))] += pw;
+                } else if fk < EAR_BAND_MAX_HZ {
+                    let b = SoundSource::octave_band_for_hz(fk);
+                    ear_power[b] += pw;
+                    partials.push(TonePartial {
+                        frequency_hz: fk,
+                        phase_turns: self.phase_turns + 0.11 * (idx as f64),
+                        weight: pw,
+                    });
+                }
+            }
+        }
+        (ear_power, infra_power, partials)
     }
 
     /// Broadband octave-band acoustic power (`63 Hz … 8 000 Hz`, watts) from
@@ -661,27 +687,23 @@ impl FanNoiseSpec {
         std::array::from_fn(|b| db_lw_to_watts(kw[b] + self.specific_power_offset_db + flow_term_db))
     }
 
-    /// Total radiated acoustic power (broadband + BPF BFI tonal power), watts.
+    /// Total radiated acoustic power (broadband + in-band BPF BFI tonal power), watts.
     #[must_use]
     pub fn total_power_watts(&self) -> f64 {
         self.total_power_watts_with_control(FanControl::Physical)
     }
 
-    /// Total radiated acoustic power under `control`, watts.
+    /// Total radiated acoustic power under `control`, watts (matches `SoundSource::total_ear_power_watts()
+    /// + total_infra_power_watts()` identically across the full `(rpm, blades)` domain).
     #[must_use]
     pub fn total_power_watts_with_control(&self, control: FanControl) -> f64 {
-        let broad = self.broadband_ear_power_watts_with_control(control);
+        let (ear_power, infra_power, _) = self.power_breakdown(control);
         let mut total = 0.0;
-        for &w in &broad {
+        for &w in &ear_power {
             total += w;
         }
-        let f_bpf = self.blade_passing_frequency_hz_with_control(control);
-        if self.is_active() && f_bpf > 0.0 {
-            let b_bpf = SoundSource::octave_band_for_hz(f_bpf);
-            let bfi_mult = db_lw_to_watts(self.fan_type.bfi_db() + 120.0) - 1.0;
-            if bfi_mult > 0.0 {
-                total += broad[b_bpf] * bfi_mult;
-            }
+        for &w in &infra_power {
+            total += w;
         }
         total
     }
@@ -1205,46 +1227,7 @@ impl SoundSource {
             return silent_source(id, attachment, Directivity::Monopole, GainLaw::FreeField);
         }
 
-        let f_bpf = spec.blade_passing_frequency_hz_with_control(control);
-        if f_bpf <= 0.0 || !spec.is_active() {
-            return Self::try_new(
-                id,
-                attachment,
-                broad,
-                [0.0; INFRA_BANDS],
-                Directivity::Monopole,
-                GainLaw::FreeField,
-                Generator::BandNoise { seed: spec.seed },
-            );
-        }
-
-        let b_bpf = Self::octave_band_for_hz(f_bpf);
-        let bfi_mult = db_lw_to_watts(spec.fan_type.bfi_db() + 120.0) - 1.0;
-        let tonal_total = if bfi_mult > 0.0 { broad[b_bpf] * bfi_mult } else { 0.0 };
-
-        let mut ear_power = broad;
-        let mut infra_power = [0.0; INFRA_BANDS];
-        let mut partials = Vec::new();
-        if tonal_total > 0.0 {
-            const HARMONIC_WEIGHTS: [f64; 3] = [1.0, 0.25, 0.08];
-            let weight_norm = 1.0 + 0.25 + 0.08;
-            for (idx, &hw) in HARMONIC_WEIGHTS.iter().enumerate() {
-                let fk = ((idx + 1) as f64) * f_bpf;
-                let pw = tonal_total * (hw / weight_norm);
-                if fk < EAR_BAND_MIN_HZ {
-                    infra_power[Self::infra_band_for_hz(fk.max(0.125))] += pw;
-                } else if fk < EAR_BAND_MAX_HZ {
-                    let b = Self::octave_band_for_hz(fk);
-                    ear_power[b] += pw;
-                    partials.push(TonePartial {
-                        frequency_hz: fk,
-                        phase_turns: spec.phase_turns + 0.11 * (idx as f64),
-                        weight: pw,
-                    });
-                }
-            }
-        }
-
+        let (ear_power, infra_power, partials) = spec.power_breakdown(control);
         let generator = if partials.is_empty() {
             Generator::BandNoise { seed: spec.seed }
         } else {
@@ -1265,8 +1248,10 @@ impl SoundSource {
     /// pressure drop `dP` across an aperture of `area_m2` centred at `centre` with unit normal
     /// `normal` in an `S8` [`MacGrid`].
     ///
-    /// Falls back to dynamic pressure loss `0.5 * rho_0 * (Q / A)^2 * loss_coeff` when `MacGrid::p`
-    /// has zero across-aperture pressure drop (and returns exact silence when `Q == 0`).
+    /// Uses `grid.params.rho0` when converting kinematic pressure `p' / rho0` to `Pa` and computing
+    /// `dP_dyn = 0.5 * rho0 * (Q / A)^2 * loss_coeff`. Requires both `centre ± h * normal` probe
+    /// points to lie in fluid cells and `dP_static > 1e-9 * max(dP_dyn, 1.0)` before using the
+    /// static drop; otherwise falls back to `dP_dyn` (and returns exact silence when `Q == 0`).
     ///
     /// # Errors
     /// Returns [`AudioError`] if aperture geometry or fan parameters are invalid.
@@ -1305,14 +1290,19 @@ impl SoundSource {
         }
         mean_vn *= 0.2;
         let flow_q = mean_vn * area_m2;
-        let dp_static = AIR_DENSITY_KG_M3
-            * (grid.sample_pressure_trilinear(centre + n_hat * grid.dims.h)
-                - grid.sample_pressure_trilinear(centre - n_hat * grid.dims.h))
-            .abs();
-        let dp_dyn = 0.5 * AIR_DENSITY_KG_M3 * mean_vn * mean_vn * loss_coeff.max(1.0);
+        let rho = grid.params.rho0;
+        let p_plus = centre + n_hat * grid.dims.h;
+        let p_minus = centre - n_hat * grid.dims.h;
+        let both_fluid = grid.is_fluid_at(p_plus) && grid.is_fluid_at(p_minus);
+        let dp_static = if both_fluid {
+            rho * (grid.sample_pressure_trilinear(p_plus) - grid.sample_pressure_trilinear(p_minus)).abs()
+        } else {
+            0.0
+        };
+        let dp_dyn = 0.5 * rho * mean_vn * mean_vn * loss_coeff;
         let dp = if flow_q <= 0.0 {
             0.0
-        } else if dp_static > 0.0 {
+        } else if both_fluid && dp_static > 1.0e-9 * dp_dyn.max(1.0) {
             dp_static
         } else {
             dp_dyn
@@ -1388,7 +1378,9 @@ impl SoundSource {
         base: &ProudmanSpec,
     ) -> Result<Self, AudioError> {
         check_range("smagorinsky_cs", smagorinsky_cs, 0.01, 1.0)?;
-        base.validate()?;
+        check_range("alpha_epsilon", base.alpha_epsilon, 0.0, 100.0)?;
+        check_range("air_density_kg_m3", base.air_density_kg_m3, 1.0e-3, 100.0)?;
+        check_range("sound_speed_m_s", base.sound_speed_m_s, 50.0, 2_000.0)?;
         let h = grid.dims.h;
         let cell_vol = h * h * h;
         let l_sgs = smagorinsky_cs * h;
@@ -1468,10 +1460,4 @@ pub fn proudman_closed_form_power_density_w_m3(
     let c2 = sound_speed_m_s * sound_speed_m_s;
     let c5 = c2 * c2 * sound_speed_m_s;
     (NINE_SQRT_3 * alpha_epsilon * air_density_kg_m3 * u8) / (c5 * length_scale_m)
-}
-
-/// Keeps `portable_pow` available for internal power-law cross-checks without dead-code warnings.
-#[allow(dead_code)]
-fn _use_portable_pow(x: f64, p: f64) -> f64 {
-    portable_pow(x, p)
 }

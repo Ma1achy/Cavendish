@@ -1149,6 +1149,32 @@ impl<T: FluidScalar> MacGrid<T> {
         self.sample_cell_scalar_trilinear(&self.p, pos)
     }
 
+    /// Returns `true` when world position `pos` lies inside the grid domain and its containing
+    /// cell is fluid (`solid == 0`).
+    #[must_use]
+    pub fn is_fluid_at(&self, pos: Vec3) -> bool {
+        if !pos.x.is_finite() || !pos.y.is_finite() || !pos.z.is_finite() {
+            return false;
+        }
+        let inv_h = 1.0 / self.dims.h;
+        let gx = (pos.x - self.dims.origin.x) * inv_h;
+        let gy = (pos.y - self.dims.origin.y) * inv_h;
+        let gz = (pos.z - self.dims.origin.z) * inv_h;
+        if gx < 0.0
+            || gx >= (self.dims.nx as f64)
+            || gy < 0.0
+            || gy >= (self.dims.ny as f64)
+            || gz < 0.0
+            || gz >= (self.dims.nz as f64)
+        {
+            return false;
+        }
+        let i = (gx.floor() as usize).min(self.dims.nx - 1);
+        let j = (gy.floor() as usize).min(self.dims.ny - 1);
+        let k = (gz.floor() as usize).min(self.dims.nz - 1);
+        self.mask.solid[self.dims.cell_idx(i, j, k)] == 0
+    }
+
     /// Trilinearly interpolates the staggered MAC face velocities `(u, v, w)` (`m/s`) at world
     /// position `pos`, clamping each component's staggered lattice to the domain bounds.
     #[must_use]

@@ -253,11 +253,47 @@ impl SoundSource {
                 return Err(AudioError::InvalidBandPower { band, watts });
             }
         }
-        if let Generator::TonePlusBandNoise { noise_power_watts, .. } = &generator {
-            for (band, &watts) in noise_power_watts.iter().enumerate() {
-                if !(watts.is_finite() && watts >= 0.0) {
+        if let Generator::TonePlusBandNoise { partials, noise_power_watts, .. } = &generator {
+            let mut total_ear = 0.0;
+            let mut noise_total = 0.0;
+            for (band, (&watts, &ear_w)) in noise_power_watts.iter().zip(ear_power_watts.iter()).enumerate() {
+                let band_cap = ear_w + 1.0e-12 * ear_w;
+                if !(watts.is_finite() && watts >= 0.0 && watts <= band_cap) {
                     return Err(AudioError::InvalidBandPower { band, watts });
                 }
+                total_ear += ear_w;
+                noise_total += watts;
+            }
+            if noise_total > total_ear {
+                return Err(AudioError::InvalidBandPower { band: 0, watts: noise_total });
+            }
+            let mut weight_sum = 0.0;
+            for p in partials {
+                if !(p.frequency_hz.is_finite() && p.frequency_hz > 0.0) {
+                    return Err(AudioError::InvalidAirMedium {
+                        field: "tone_partial_frequency_hz",
+                        value: p.frequency_hz,
+                    });
+                }
+                if !p.phase_turns.is_finite() {
+                    return Err(AudioError::InvalidAirMedium {
+                        field: "tone_partial_phase_turns",
+                        value: p.phase_turns,
+                    });
+                }
+                if !(p.weight.is_finite() && p.weight >= 0.0) {
+                    return Err(AudioError::InvalidAirMedium {
+                        field: "tone_partial_weight",
+                        value: p.weight,
+                    });
+                }
+                weight_sum += p.weight;
+            }
+            if total_ear - noise_total > 0.0 && (partials.is_empty() || weight_sum <= 0.0) {
+                return Err(AudioError::InvalidAirMedium {
+                    field: "tone_partial_weight_sum",
+                    value: weight_sum,
+                });
             }
         }
         let sample_rms_norm = match &generator {
