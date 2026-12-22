@@ -2,6 +2,9 @@
 //! commands. Buttons, keys, menus and the console all end in [`Shell::run`] or [`Shell::apply`],
 //! which end in the engine's API; nothing here edits the scene or the views any other way.
 
+use std::collections::BTreeMap;
+use std::sync::Arc;
+
 use cav_engine::{
     Command, Engine, Level, LogFilter, Query, ReadingReply, Reply, Request, Subsystem, Target, TowerReading,
     ViewCommand,
@@ -434,6 +437,9 @@ pub struct HeaderControl {
 /// Every step of the history in words: those done, oldest first, and those undone, the next first.
 pub type HistoryWords = (Vec<String>, Vec<String>);
 
+/// Cached `paths::leaves_from_value` results for a single scene revision, keyed by `(prefix, limit)`.
+type LeavesCache = BTreeMap<(String, usize), Result<Arc<[cav_sim::paths::Entry]>, String>>;
+
 /// The application's state.
 pub struct Shell {
     /// The engine this window drives. All scene state is here: the shell sends commands and reads replies.
@@ -491,7 +497,15 @@ pub struct Shell {
     /// Whether the drag in hand has already moved its body: its next step continues that edit.
     pub(crate) drag_under_way: bool,
     /// Every tower's reading under the playhead, and the engine's generation it was read at.
-    readings: Option<(u64, ReadingReply)>,
+    readings: Option<(u64, Arc<ReadingReply>)>,
+    /// Lazy `spec().to_value()` cache keyed by `engine.spec_rev()`.
+    spec_value_cache: Option<(u64, Arc<serde_json::Value>)>,
+    /// Lazy `baseline().to_value()` cache keyed by `engine.baseline_rev()`.
+    baseline_value_cache: Option<(u64, Arc<serde_json::Value>)>,
+    /// Lazy `paths::leaves_from_value` cache keyed by `engine.spec_rev()`.
+    leaves_cache: Option<(u64, LeavesCache)>,
+    /// Lazy `(warnings, errors)` log count cache keyed by `(log.total(), log.len())`.
+    problem_counts_cache: Option<((u64, usize), (usize, usize))>,
     /// The path whose editor is being dragged, once a step of the drag has been applied: the
     /// next step continues that edit.
     pub(crate) editing: Option<String>,
@@ -751,6 +765,10 @@ impl Shell {
             dragging: None,
             drag_under_way: false,
             readings: None,
+            spec_value_cache: None,
+            baseline_value_cache: None,
+            leaves_cache: None,
+            problem_counts_cache: None,
             editing: None,
             typing: None,
             render_notes: Vec::new(),
@@ -1194,14 +1212,85 @@ impl Shell {
         Ok(outcome)
     }
 
+    /// Cached `serde_json::Value` of [`Engine::spec`], rebuilt only when `engine.spec_rev()` changes.
+    pub fn spec_value(&mut self) -> Arc<serde_json::Value> {
+        let rev = self.engine.spec_rev();
+        if let Some((cached_rev, value)) = &self.spec_value_cache
+            && *cached_rev == rev
+        {
+            return Arc::clone(value);
+        }
+        let value = Arc::new(self.engine.spec().to_value());
+        self.spec_value_cache = Some((rev, Arc::clone(&value)));
+        value
+    }
+
+    /// Cached `serde_json::Value` of [`Engine::baseline`], rebuilt only when `engine.baseline_rev()` changes.
+    pub fn baseline_value(&mut self) -> Arc<serde_json::Value> {
+        let rev = self.engine.baseline_rev();
+        if let Some((cached_rev, value)) = &self.baseline_value_cache
+            && *cached_rev == rev
+        {
+            return Arc::clone(value);
+        }
+        let value = Arc::new(self.engine.baseline().to_value());
+        self.baseline_value_cache = Some((rev, Arc::clone(&value)));
+        value
+    }
+
+    /// Cached `cav_sim::paths::leaves_from_value` for `(prefix, limit)`, keyed by `engine.spec_rev()`.
+    ///
+    /// # Errors
+    /// As `cav_sim::paths::leaves_from_value`.
+    pub fn cached_leaves(
+        &mut self,
+        prefix: &str,
+        limit: usize,
+    ) -> Result<Arc<[cav_sim::paths::Entry]>, String> {
+        let rev = self.engine.spec_rev();
+        if let Some((cached_rev, map)) = &self.leaves_cache
+            && *cached_rev == rev
+            && let Some(hit) = map.iter().find(|((p, l), _)| *l == limit && p == prefix)
+        {
+            return hit.1.clone();
+        }
+        let whole = self.spec_value();
+        let computed = cav_sim::paths::leaves_from_value(&whole, prefix, limit).map(Arc::<[_]>::from);
+        let map = match &mut self.leaves_cache {
+            Some((cached_rev, map)) if *cached_rev == rev => map,
+            slot => {
+                *slot = Some((rev, BTreeMap::new()));
+                &mut slot.as_mut().expect("set above").1
+            }
+        };
+        map.insert((prefix.to_owned(), limit), computed.clone());
+        computed
+    }
+
     /// The paths of the fields the inspector shows for the selection, for the palette.
     #[must_use]
     pub fn inspected_fields(&self) -> Vec<String> {
         let prefix = Self::resolve("{selection}", self.engine.selection());
         let prefix = if prefix.is_empty() { "duration" } else { prefix.as_str() };
-        cav_sim::paths::leaves(self.engine.spec(), prefix, crate::editors::MAX_FIELDS)
-            .map(|entries| entries.into_iter().map(|e| e.path).collect())
-            .unwrap_or_default()
+        let rev = self.engine.spec_rev();
+        if let Some((cached_rev, map)) = &self.leaves_cache
+            && *cached_rev == rev
+            && let Some((_, hit)) =
+                map.iter().find(|((p, l), _)| *l == crate::editors::MAX_FIELDS && p == prefix)
+        {
+            return hit
+                .as_ref()
+                .map(|entries| entries.iter().map(|e| e.path.clone()).collect())
+                .unwrap_or_default();
+        }
+        let entries = if let Some((cached_rev, whole)) = &self.spec_value_cache
+            && *cached_rev == rev
+        {
+            cav_sim::paths::leaves_from_value(whole, prefix, crate::editors::MAX_FIELDS)
+        } else {
+            cav_sim::paths::leaves(self.engine.spec(), prefix, crate::editors::MAX_FIELDS)
+        };
+        entries.map(|entries| entries.into_iter().map(|e| e.path).collect()).unwrap_or_default()
     }
 
     /// Registers a node of the keyboard's tree for this frame, drawn at `rect`.
@@ -1492,7 +1581,7 @@ impl Shell {
         if name == "reset" {
             let outcome = match (words.next(), words.next()) {
                 (Some(path), None) => {
-                    let saved = cav_sim::paths::get(&self.engine.baseline().to_value(), path).cloned();
+                    let saved = cav_sim::paths::get(&self.baseline_value(), path).cloned();
                     match saved {
                         Ok(value) => {
                             self.apply(Command::Set { path: path.to_owned(), value, continues: false });
@@ -2156,9 +2245,15 @@ impl Shell {
                     warnings: Vec::new(),
                 },
             };
-            self.readings = Some((generation, reply));
+            self.readings = Some((generation, Arc::new(reply)));
         }
-        &self.readings.as_ref().expect("just read").1
+        Arc::as_ref(&self.readings.as_ref().expect("just read").1)
+    }
+
+    /// Shared handle to [`Self::reading`] (`Arc::clone` — O(1) refcount bump).
+    pub(crate) fn reading_arc(&mut self) -> Arc<ReadingReply> {
+        let _ = self.reading();
+        Arc::clone(&self.readings.as_ref().expect("just read").1)
     }
 
     /// Each tower's reading, from [`Self::reading`].
@@ -2607,8 +2702,14 @@ impl Shell {
         self.engine.log().select(&LogFilter { min_level, last: Some(limit), ..LogFilter::default() })
     }
 
-    /// How many warnings and errors the log holds.
-    pub(crate) fn problem_counts(&self) -> (usize, usize) {
+    /// How many warnings and errors the log holds, cached by `(log.total(), log.len())`.
+    pub(crate) fn problem_counts(&mut self) -> (usize, usize) {
+        let key = (self.engine.log().total(), self.engine.log().len());
+        if let Some((cached_key, counts)) = self.problem_counts_cache
+            && cached_key == key
+        {
+            return counts;
+        }
         let mut counts = (0, 0);
         for entry in self.engine.log().iter() {
             match entry.level {
@@ -2617,6 +2718,7 @@ impl Shell {
                 _ => {}
             }
         }
+        self.problem_counts_cache = Some((key, counts));
         counts
     }
 
@@ -2906,5 +3008,78 @@ impl Shell {
             }
         }
         surface.set_fluid_responses(responses);
+    }
+}
+
+#[cfg(test)]
+mod cache_tests {
+    use super::*;
+    use std::sync::Arc;
+
+    #[test]
+    fn shell_revision_caches_hit_and_invalidate_on_set_undo_redo_load_save() {
+        let mut shell = Shell::new();
+        shell.engine.hold_workers(true);
+        shell.engine.set_background_streaming(false);
+
+        let v0 = shell.spec_value();
+        let b0 = shell.baseline_value();
+        let l0 = shell.cached_leaves("array", 256).expect("leaves");
+        assert!(Arc::ptr_eq(&v0, &shell.spec_value()), "steady-state spec_value must hit");
+        assert!(Arc::ptr_eq(&b0, &shell.baseline_value()), "steady-state baseline_value must hit");
+        assert!(
+            Arc::ptr_eq(&l0, &shell.cached_leaves("array", 256).expect("leaves")),
+            "steady-state cached_leaves must hit"
+        );
+
+        let (w0, e0) = shell.problem_counts();
+        assert_eq!((w0, e0), shell.problem_counts());
+        shell.engine.note(Level::Error, cav_engine::Subsystem::App, "test error");
+        let (w1, e1) = shell.problem_counts();
+        assert_eq!((w1, e1), (w0, e0 + 1), "note must invalidate problem_counts cache");
+        shell.engine.clear_log();
+        assert_eq!(shell.problem_counts(), (0, 0), "clear_log must invalidate problem_counts cache");
+
+        // Command::Set invalidates `spec_value` and `leaves` while preserving `baseline_value`.
+        shell.apply(Command::set("name", serde_json::json!("edited-name")));
+        let v1 = shell.spec_value();
+        assert!(!Arc::ptr_eq(&v0, &v1), "Command::Set must invalidate spec_value");
+        assert_eq!(v1["name"], "edited-name");
+        assert!(
+            Arc::ptr_eq(&b0, &shell.baseline_value()),
+            "Command::Set alone must keep baseline_value cached"
+        );
+        let l1 = shell.cached_leaves("array", 256).expect("leaves after set");
+        assert!(!Arc::ptr_eq(&l0, &l1), "Command::Set bumps spec_rev and resets leaves cache");
+
+        // Undo and Redo immediately invalidate spec caches.
+        shell.apply(Command::Undo);
+        let v_undo = shell.spec_value();
+        assert!(!Arc::ptr_eq(&v1, &v_undo), "Undo must invalidate spec_value");
+        assert_eq!(v_undo["name"], "room");
+
+        shell.apply(Command::Redo);
+        let v_redo = shell.spec_value();
+        assert!(!Arc::ptr_eq(&v_undo, &v_redo), "Redo must invalidate spec_value");
+        assert_eq!(v_redo["name"], "edited-name");
+
+        // Save (`ExportKind::Scene`) updates `baseline_rev` and invalidates `baseline_value`.
+        let tmp = std::env::temp_dir().join(format!("cav_wave8c_save_test_{}.ron", std::process::id()));
+        shell
+            .engine
+            .apply(Command::Export { what: cav_engine::ExportKind::Scene, to: tmp.display().to_string() })
+            .expect("save scene");
+        let _ = std::fs::remove_file(&tmp);
+        let b1 = shell.baseline_value();
+        assert!(!Arc::ptr_eq(&b0, &b1), "Save must invalidate baseline_value");
+        assert_eq!(b1["name"], "edited-name");
+
+        // Load resets both `spec_value` and `baseline_value`.
+        shell.run("load void").expect("load void");
+        let v_load = shell.spec_value();
+        let b_load = shell.baseline_value();
+        assert!(!Arc::ptr_eq(&v_redo, &v_load), "Load must invalidate spec_value");
+        assert!(!Arc::ptr_eq(&b1, &b_load), "Load must invalidate baseline_value");
+        assert_eq!(v_load["name"], "void");
     }
 }

@@ -1871,7 +1871,21 @@ impl CloudC2Cpu {
         } else {
             direct_sun_transmittance(atm, (0.5 * (base_alt + top_alt)) as f32, sun_dir[2])
         };
-        let pi_s = std::f32::consts::PI * scale;
+        let (sun_scale, amb_scale, t_amb) = if scale > 1.0 {
+            let cov = spec.coverage.clamp(0.0, 1.0) as f32;
+            let low_t = 1.0 - smoothstep_f32(0.01, 0.22, sun_dir[2]);
+            let deck_slant = (1.0 - 0.85 * cov).powf(1.5 * low_t);
+            let s_scale = 1.0 + (scale - 1.0) * deck_slant / (1.0 + 0.18 * (scale - 1.0));
+            let amb_deck = 1.0 - 0.65 * cov * low_t;
+            let a_scale = 1.0 + 0.60 * (scale - 1.0) * amb_deck / (1.0 + 0.12 * (scale - 1.0));
+            let amb_mix = smoothstep_f32(0.0, 0.12, sun_dir[2]);
+            let t_diffuse =
+                std::array::from_fn(|c| (0.45 + 0.55 * t_sun[c]) * (1.0 - amb_mix) + t_sun[c] * amb_mix);
+            (s_scale, a_scale, t_diffuse)
+        } else {
+            (scale, scale, t_sun)
+        };
+        let pi_s = std::f32::consts::PI * sun_scale;
         let sun_irradiance_cloud = [t_sun[0] * pi_s, t_sun[1] * pi_s, t_sun[2] * pi_s];
 
         let day_factor = ((sun_dir[2] + 0.08) / 0.35).clamp(0.0, 1.0);
@@ -1881,19 +1895,25 @@ impl CloudC2Cpu {
         let moon_t = ((-sun_dir[2] - 0.08) / 0.06).clamp(0.0, 1.0);
         let moon_smooth = moon_t * moon_t * (3.0 - 2.0 * moon_t);
         let moon_floor = 0.0025_f32 * moon_smooth;
+        // Preserve twilight diffuse cloud floor while `SkyView` & `Aerial` are in twilight
+        // (-4.5..-10.5 deg), tapering gently over -10.5..-26 deg so neither twilight entry
+        // nor exit adds a slope spike against auto-exposure.
+        let twi_tail = if scale > 1.0 { smoothstep_f32(-0.46, -0.18, sun_dir[2]) } else { 0.0 };
+        let top_cap = 0.06 + 0.26 * twi_tail;
+        let bot_cap = 0.04 + 0.20 * twi_tail;
         let top_floor =
             [(0.002 + moon_floor) * scale, (0.003 + moon_floor) * scale, (0.006 + moon_floor * 1.4) * scale]
-                .map(|v| v.min(0.06));
-        let bot_floor = [0.0015 * scale, 0.0015 * scale, 0.0020 * scale].map(|v| v.min(0.04));
+                .map(|v| v.min(top_cap));
+        let bot_floor = [0.0015 * scale, 0.0015 * scale, 0.0020 * scale].map(|v| v.min(bot_cap));
         let sky_ambient_top = [
-            0.11 * day_factor * t_sun[0] * scale + top_floor[0],
-            0.16 * day_factor * t_sun[1] * scale + top_floor[1],
-            0.28 * day_factor * t_sun[2] * scale + top_floor[2],
+            0.11 * day_factor * t_amb[0] * amb_scale + top_floor[0],
+            0.16 * day_factor * t_amb[1] * amb_scale + top_floor[1],
+            0.28 * day_factor * t_amb[2] * amb_scale + top_floor[2],
         ];
         let sky_ambient_bottom = [
-            0.095 * day_factor * t_sun[0] * scale + bot_floor[0],
-            0.090 * day_factor * t_sun[1] * scale + bot_floor[1],
-            0.080 * day_factor * t_sun[2] * scale + bot_floor[2],
+            0.095 * day_factor * t_amb[0] * amb_scale + bot_floor[0],
+            0.090 * day_factor * t_amb[1] * amb_scale + bot_floor[1],
+            0.080 * day_factor * t_amb[2] * amb_scale + bot_floor[2],
         ];
 
         let dual_phase = if control == CloudControl::IsotropicPhase {
@@ -4088,5 +4108,79 @@ mod tests {
         assert_eq!(layout.sun_irradiance_cloud, full.sun_irradiance_cloud);
         assert_eq!(layout.dual_phase, full.dual_phase);
         assert_eq!(layout.extinction_per_m, full.extinction_per_m);
+    }
+
+    #[test]
+    fn c2_low_sun_and_overcast_pre_exposure_continuity() {
+        let wind = CloudWindProfile::calm();
+        let atm = Atmosphere::clear_50km();
+
+        // At exposure_scale == 1.0, sunset 2° keeps warm B/R < 0.05 (identical to non-pre-exposed path).
+        let sun_2 = sun_at(2.0, 270.0);
+        let cu = CloudSpec::fair_weather_cumulus();
+        let c_unity = CloudC2Cpu::build_layout(
+            &cu,
+            &wind,
+            &atm,
+            Time::ZERO,
+            [0.0; 2],
+            1.6,
+            sun_2,
+            1.0,
+            CloudControl::None,
+        );
+        let br_unity = c_unity.sun_irradiance_cloud[2] / c_unity.sun_irradiance_cloud[0];
+        assert!(br_unity < 0.05, "2° sunset B/R={br_unity:.4} must remain < 0.05");
+
+        // Under high photometric PreExposure (`scale = 100..550` at sunrise/overcast), `sun_irradiance_cloud`
+        // and `sky_ambient` remain smoothly bounded rather than exploding to 20-60x midday levels, while
+        // preserving exact B/R tint ratio.
+        let c_sunrise = CloudC2Cpu::build_layout(
+            &cu,
+            &wind,
+            &atm,
+            Time::ZERO,
+            [0.0; 2],
+            1.6,
+            sun_2,
+            96.5,
+            CloudControl::None,
+        );
+        assert!(
+            c_sunrise.sun_irradiance_cloud[0] < 12.0 && c_sunrise.sky_ambient_top[2] < 1.0,
+            "cumulus sunrise c2_sun={:?}, sky_top={:?}",
+            c_sunrise.sun_irradiance_cloud,
+            c_sunrise.sky_ambient_top
+        );
+        let br_sunrise = c_sunrise.sun_irradiance_cloud[2] / c_sunrise.sun_irradiance_cloud[0];
+        assert!((br_sunrise - br_unity).abs() < 1.0e-5, "sunset hue B/R must be preserved under PreExposure");
+
+        let ov = CloudSpec::overcast_stratus();
+        let c_twi = CloudC2Cpu::build_layout(
+            &ov,
+            &wind,
+            &atm,
+            Time::ZERO,
+            [0.0; 2],
+            1.6,
+            sun_at(-10.0, 283.0),
+            1.0e7,
+            CloudControl::None,
+        );
+        assert!(c_twi.sky_ambient_top[0] >= 0.25 && c_twi.sky_ambient_bottom[0] >= 0.18);
+
+        let c_night = CloudC2Cpu::build_layout(
+            &ov,
+            &wind,
+            &atm,
+            Time::ZERO,
+            [0.0; 2],
+            1.6,
+            sun_at(-30.0, 0.0),
+            1.0e8,
+            CloudControl::None,
+        );
+        assert!((c_night.sky_ambient_top[0] - 0.06).abs() < 1.0e-6);
+        assert!((c_night.sky_ambient_bottom[0] - 0.04).abs() < 1.0e-6);
     }
 }

@@ -1447,7 +1447,7 @@ fn lt6_l1_to_l0_fixture() -> (cav_sim::world::clipmap::WorldFrame, LodFrame) {
         for ky in -8..8 {
             let key = ChunkKey::new(kx, ky, 0);
             if let Some(chunk) = world.chunk(key).unwrap() {
-                frame.chunks.insert(key, Arc::new(ChunkCells::of(&chunk)));
+                frame.chunks_mut().insert(key, Arc::new(ChunkCells::of(&chunk)));
             } else {
                 frame.empty.insert((0, key));
             }

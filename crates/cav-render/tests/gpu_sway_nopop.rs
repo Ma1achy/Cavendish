@@ -68,7 +68,7 @@ fn populate_world_frame(
             if !wf.chunks.contains_key(&key) && !wf.empty.contains(&(0, key)) {
                 match world.chunk(key).expect("chunk") {
                     Some(c) => {
-                        wf.chunks.insert(key, Arc::new(cav_core::voxel::world::ChunkCells::of(&c)));
+                        wf.chunks_mut().insert(key, Arc::new(cav_core::voxel::world::ChunkCells::of(&c)));
                     }
                     None => {
                         wf.empty.insert((0, key));
@@ -79,7 +79,7 @@ fn populate_world_frame(
             if !wf.bricks.contains_key(&(lvl, key)) && !wf.empty.contains(&(lvl, key)) {
                 match world.brick(lvl, key) {
                     Some(b) => {
-                        wf.bricks.insert((lvl, key), Arc::new(b));
+                        wf.bricks_mut().insert((lvl, key), Arc::new(b));
                     }
                     None => {
                         wf.empty.insert((lvl, key));

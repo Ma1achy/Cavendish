@@ -922,6 +922,12 @@ pub struct Renderer {
     samples: u32,
 }
 
+enum HizPyramidMode<'a> {
+    Phase1Cull(&'a crate::world::WorldGpu, &'a crate::world::WorldDraw, &'a wgpu::BindGroup),
+    EndDirect,
+    EndIndirect(&'a wgpu::Buffer),
+}
+
 impl Renderer {
     /// Compiles the shaders and builds the pipelines, at 4 samples a pixel.
     #[must_use]
@@ -2007,7 +2013,7 @@ impl Renderer {
                         && resolved_look.emissive_quality.has_light_volume()
                         && frame.view.style == DrawStyle::Shaded
                     {
-                        world.prepare_auto_light(
+                        world.prepare_auto_light_for_encoder(
                             gpu,
                             frame.scene,
                             w,
@@ -2177,6 +2183,7 @@ impl Renderer {
                     &frame.view.overlay.fluid,
                     sun_direction,
                     frame.time,
+                    complete,
                     &mut world,
                     draw.as_ref(),
                     rig_draw.as_ref(),
@@ -2509,7 +2516,7 @@ impl Renderer {
         encoder: &mut wgpu::CommandEncoder,
         timing: &mut crate::gpu_time::FrameTiming<'_>,
         scope_name: &'static str,
-        phase2_cull: Option<(&crate::world::WorldGpu, &crate::world::WorldDraw, &wgpu::BindGroup)>,
+        mode: HizPyramidMode<'_>,
     ) -> bool {
         let mip_count = target.hiz_mip_views.len();
         if mip_count == 0 {
@@ -2571,19 +2578,35 @@ impl Renderer {
                 &cached.as_ref().expect("set above").1
             }
         };
+        let (phase2_cull, hiz_dispatch_indirect) = match mode {
+            HizPyramidMode::Phase1Cull(wg, draw, bg) => (Some((wg, draw, bg)), None),
+            HizPyramidMode::EndDirect => (None, None),
+            HizPyramidMode::EndIndirect(buf) => (None, Some(buf)),
+        };
         let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
             label: Some("world hiz"),
             timestamp_writes: timing.compute_writes(scope_name),
         });
         pass.set_pipeline(resolve_pipe);
         pass.set_bind_group(0, resolve_bg, &[]);
-        pass.dispatch_workgroups(target.size[0].div_ceil(8), target.size[1].div_ceil(8), 1);
+        if let Some(ind_buf) = hiz_dispatch_indirect {
+            pass.dispatch_workgroups_indirect(ind_buf, 16);
+        } else {
+            pass.dispatch_workgroups(target.size[0].div_ceil(8), target.size[1].div_ceil(8), 1);
+        }
         if !bgs.is_empty() {
             pass.set_pipeline(self.world.hiz_downsample());
             for (idx, bg) in bgs.iter().enumerate() {
-                let [dst_w, dst_h] = crate::world::hiz_mip_size(target.size, (idx + 1) as u32);
+                let dst_mip = idx + 1;
                 pass.set_bind_group(0, bg, &[]);
-                pass.dispatch_workgroups(dst_w.div_ceil(8), dst_h.div_ceil(8), 1);
+                if let Some(ind_buf) = hiz_dispatch_indirect
+                    && dst_mip < 16
+                {
+                    pass.dispatch_workgroups_indirect(ind_buf, 16 + (dst_mip as u64) * 16);
+                } else {
+                    let [dst_w, dst_h] = crate::world::hiz_mip_size(target.size, dst_mip as u32);
+                    pass.dispatch_workgroups(dst_w.div_ceil(8), dst_h.div_ceil(8), 1);
+                }
             }
         }
         if let Some((world_gpu, draw, p2_bg)) = phase2_cull {
@@ -2618,6 +2641,7 @@ impl Renderer {
         fluid_spec: &cav_sim::fluid_vis::FluidVisSpec,
         sun_direction: [f32; 3],
         time: cav_core::time::Time,
+        complete: bool,
         world_gpu: &mut crate::world::WorldGpu,
         world_draw: Option<&crate::world::WorldDraw>,
         rig_draw: Option<&crate::rig::RigDraw<'_>>,
@@ -2640,21 +2664,8 @@ impl Renderer {
         let ground = things.ground;
         let bg_override = *self.background_colour.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let draw_sky = look.sky && bg_override.is_none();
-        let sky_cloud_rung = look.sky_spec.map(|s| match s.cloud_rung {
-            cav_sim::CloudRungSpec::Off => {
-                (crate::clouds::CloudRung::Off, crate::clouds::CloudDispatchMode::HalfResScreen)
-            }
-            cav_sim::CloudRungSpec::C1 => {
-                (crate::clouds::CloudRung::ShellC1, crate::clouds::CloudDispatchMode::HalfResScreen)
-            }
-            cav_sim::CloudRungSpec::C2 => {
-                (crate::clouds::CloudRung::VolumetricC2, crate::clouds::CloudDispatchMode::HalfResScreen)
-            }
-            cav_sim::CloudRungSpec::Dome => (
-                crate::clouds::CloudRung::VolumetricC2,
-                crate::clouds::CloudDispatchMode::CloudDome { slices: 1 },
-            ),
-        });
+        let sky_cloud_rung =
+            look.sky_spec.map(|s| crate::clouds::sky_cloud_rung_override(s.cloud_rung, complete));
         let clouds_c2_will_run = {
             let clouds_guard = self.clouds_gpu.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
             let weather_cloud_spec = look.weather.and_then(|w| {
@@ -2880,6 +2891,7 @@ impl Renderer {
                 }
             }
         });
+        world_gpu.encode_auto_light(gpu, &mut encoder);
         let sun_patch_ran = if let Some(draw) = world_draw {
             let patched = world_gpu.encode_sun_shadow_patch(&mut encoder);
             // A scope only for a pass that runs: `cull` begins none without draw items, and its
@@ -3095,6 +3107,7 @@ impl Renderer {
         let mut depth_resolve_passes: u64 = 0;
         let mut hiz_passes: u64 = 0;
         let mut scene_phase2_passes: u64 = 0;
+        let mut p1_hiz_ran = false;
         if two_phase_hiz_active && let Some(draw) = world_draw {
             let p2_bg = hiz_cull_bg.as_ref().expect("two_phase_hiz_active implies hiz_cull_bg");
             if self.encode_hiz_pyramid_and_cull(
@@ -3103,9 +3116,10 @@ impl Renderer {
                 &mut encoder,
                 &mut timing,
                 "gpu.hiz_phase1",
-                Some((world_gpu, draw, p2_bg)),
+                HizPyramidMode::Phase1Cull(world_gpu, draw, p2_bg),
             ) {
                 hiz_passes += 1;
+                p1_hiz_ran = true;
             }
 
             let hdr_state = hdr_lock.as_mut().map(|g| g.as_ref().expect("built above"));
@@ -3174,9 +3188,14 @@ impl Renderer {
             || rain_source.is_some()
             || fluid_volume_on
             || active_hdr.is_some();
+        let phase2_cpu_writes_depth = fluid_slice_on || (line_bytes.is_some() && !xray);
         let build_end_hiz = want_world_hiz && build_next_hiz;
         if build_end_hiz {
-            if self.encode_hiz_pyramid_and_cull(device, target, &mut encoder, &mut timing, "gpu.hiz", None) {
+            let mode = match world_gpu.hiz_dispatch_indirect_buffer() {
+                Some(buf) if p1_hiz_ran && !phase2_cpu_writes_depth => HizPyramidMode::EndIndirect(buf),
+                _ => HizPyramidMode::EndDirect,
+            };
+            if self.encode_hiz_pyramid_and_cull(device, target, &mut encoder, &mut timing, "gpu.hiz", mode) {
                 hiz_passes += 1;
             }
         } else if run_depth_resolve {
@@ -3471,6 +3490,7 @@ impl Renderer {
         timing.frame_end(&mut encoder);
         timing.resolve(&mut encoder);
         gpu.queue.submit([encoder.finish()]);
+        world_gpu.finish_auto_light_submit();
         // Asks for the slot's numbers and returns: they are read two or three frames on.
         timing.submitted(gpu);
         drop(route_guard);

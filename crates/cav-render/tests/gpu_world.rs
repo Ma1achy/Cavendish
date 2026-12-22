@@ -75,7 +75,7 @@ fn gpu_world_culling_matches_the_cpu() {
         for i in 0..100u64 {
             let k = [0, 1, 2].map(|a| level.lo[a] + (unit(camera_n * 1000 + i, 5 + a as u64) * 32.0) as i64);
             let key = ChunkKey::new(k[0], k[1], k[2]);
-            frame.chunks.insert(key, Arc::new(ChunkCells { key, ..(*cells).clone() }));
+            frame.chunks_mut().insert(key, Arc::new(ChunkCells { key, ..(*cells).clone() }));
         }
         let mut world = store.lock().unwrap();
         let draw =
@@ -311,10 +311,10 @@ fn hills_frame(v: &ViewSpec) -> WorldFrame {
         for key in level.keys(grid.bricks_of(level.level, &extent)) {
             if level.level == 0 {
                 if let Some(chunk) = world.chunk(key).unwrap() {
-                    frame.chunks.insert(key, Arc::new(ChunkCells::of(&chunk)));
+                    frame.chunks_mut().insert(key, Arc::new(ChunkCells::of(&chunk)));
                 }
             } else if let Some(brick) = world.brick(level.level, key) {
-                frame.bricks.insert((level.level, key), Arc::new(brick));
+                frame.bricks_mut().insert((level.level, key), Arc::new(brick));
             }
         }
     }
@@ -349,7 +349,7 @@ fn gpu_a_mesh_made_from_old_neighbours_is_made_again() {
         world.prepare(&gpu, pipelines, &frame, &v, &camera, [480, 270], false);
         std::thread::sleep(std::time::Duration::from_millis(300));
         // B arrives; the next frame takes in what is done: A's mesh, made without B.
-        frame.chunks.insert(ChunkKey::new(1, 0, 0), full(ChunkKey::new(1, 0, 0)));
+        frame.chunks_mut().insert(ChunkKey::new(1, 0, 0), full(ChunkKey::new(1, 0, 0)));
         world.prepare(&gpu, pipelines, &frame, &v, &camera, [480, 270], false);
         assert_eq!(world.counts(), want, "stale meshes accepted: {stale}");
         // And once nothing waits, A and B are ten faces either way (a stale mesh is made again).
@@ -452,7 +452,7 @@ fn full_frame(keys: &[[i64; 3]]) -> WorldFrame {
     };
     for k in keys {
         let key = ChunkKey::new(k[0], k[1], k[2]);
-        frame.chunks.insert(key, full(key));
+        frame.chunks_mut().insert(key, full(key));
     }
     frame
 }
@@ -467,8 +467,8 @@ fn gpu_at_a_mesh_cap_no_drawn_chunk_disappears() {
     // A's new mesh (24, a face no longer buried) does not fit: A keeps its old mesh, still drawn.
     // (The same frame changed in place: A's cells stay the same, as streaming keeps them.)
     let moved = |frame: &mut WorldFrame| {
-        frame.chunks.remove(&ChunkKey::new(1, 0, 0));
-        frame.chunks.insert(ChunkKey::new(0, 3, 0), full(ChunkKey::new(0, 3, 0)));
+        frame.chunks_mut().remove(&ChunkKey::new(1, 0, 0));
+        frame.chunks_mut().insert(ChunkKey::new(0, 3, 0), full(ChunkKey::new(0, 3, 0)));
     };
     for (cap, after) in [(44, [2, 0, 44]), (48, [2, 0, 48])] {
         let mut world = WorldGpu::with_caps(GpuCaps { vertices: cap, ..GpuCaps::default() });
@@ -487,7 +487,7 @@ fn gpu_at_a_mesh_cap_no_drawn_chunk_disappears() {
     let mut frame = full_frame(&[[0, 0, 0]]);
     prepare(&gpu, &renderer, &mut tight, &frame, &v);
     assert_eq!(tight.counts(), [1, 0, 24]);
-    frame.chunks.insert(ChunkKey::new(1, 0, 0), full(ChunkKey::new(1, 0, 0)));
+    frame.chunks_mut().insert(ChunkKey::new(1, 0, 0), full(ChunkKey::new(1, 0, 0)));
     prepare(&gpu, &renderer, &mut tight, &frame, &v);
     assert_eq!(tight.counts(), [1, 0, 20], "B left out, A meshed again past it");
 }
@@ -503,12 +503,12 @@ fn gpu_a_neighbour_arriving_buries_faces() {
     let mut world = WorldGpu::default();
     prepare(&gpu, &renderer, &mut world, &frame, &v);
     assert_eq!(world.counts()[2], 6 * 4, "one full chunk: six faces of four vertices");
-    frame.chunks.insert(ChunkKey::new(1, 0, 0), full(ChunkKey::new(1, 0, 0)));
+    frame.chunks_mut().insert(ChunkKey::new(1, 0, 0), full(ChunkKey::new(1, 0, 0)));
     prepare(&gpu, &renderer, &mut world, &frame, &v);
     assert_eq!(world.counts(), [2, 0, 10 * 4], "the face between them is buried on both sides");
     // And when the neighbour goes, the face is drawn again: A is meshed again with six faces, and
     // B's mesh is let go at once (retired stand-ins removed in TASK-S25-64).
-    frame.chunks.remove(&ChunkKey::new(1, 0, 0));
+    frame.chunks_mut().remove(&ChunkKey::new(1, 0, 0));
     prepare(&gpu, &renderer, &mut world, &frame, &v);
     assert_eq!(world.counts(), [1, 0, 6 * 4], "A's six faces; B is let go at once");
     assert_eq!(world.drawn, vec![(0, ChunkKey::new(0, 0, 0))], "B is not drawn");
@@ -700,11 +700,11 @@ fn gpu_a_tower_s_lod_view_draws_its_list() {
     let add = |level: u8, key: ChunkKey, list: &mut Vec<(u8, ChunkKey)>, frame: &mut WorldFrame| {
         if level == 0 {
             if let Some(chunk) = spec_world.chunk(key).unwrap() {
-                frame.chunks.insert(key, Arc::new(ChunkCells::of(&chunk)));
+                frame.chunks_mut().insert(key, Arc::new(ChunkCells::of(&chunk)));
                 list.push((0, key));
             }
         } else if let Some(brick) = spec_world.brick(level, key) {
-            frame.bricks.insert((level, key), Arc::new(brick));
+            frame.bricks_mut().insert((level, key), Arc::new(brick));
             list.push((level, key));
         }
     };
@@ -745,9 +745,9 @@ fn gpu_a_tower_s_lod_view_draws_its_list() {
     // An entry gone from the resident world and not waiting: its nearest resident ancestor.
     let gone = *list.iter().find(|e| e.0 == 1).unwrap();
     let mut missing = frame.clone();
-    missing.bricks.remove(&gone);
+    missing.bricks_mut().remove(&gone);
     let parent = (2, cav_sim::world::clipmap::ancestor(1, gone.1, 2));
-    missing.bricks.insert(parent, Arc::new(spec_world.brick(2, parent.1).unwrap()));
+    missing.bricks_mut().insert(parent, Arc::new(spec_world.brick(2, parent.1).unwrap()));
     let d = drawn(&mut world, &missing, Some(&list));
     assert!(d.contains(&parent) && !d.contains(&gone));
     assert!(world.notes.iter().any(|n| n.contains("1 nodes not resident")), "{:?}", world.notes);
@@ -1295,7 +1295,7 @@ fn gpu_wl_m1_bitwise_greedy_mesh_six_axis_views() {
                 let key = ChunkKey::new(kx, ky, kz);
                 if let Some(c) = world.chunk(key).unwrap() {
                     wframe
-                        .chunks
+                        .chunks_mut()
                         .insert(key, Arc::new(ChunkCells { key, leaves: c.tree.leaves, palette: c.palette }));
                 }
             }
@@ -1674,10 +1674,10 @@ fn gpu_wl_m2_wl_m3_unified_lod_quads_and_exact_coarse_materials() {
         for key in level.keys(world.grid.bricks_of(level.level, &ext)) {
             if level.level == 0 {
                 if let Some(c) = world.chunk(key).unwrap() {
-                    mixed_lod_frame.chunks.insert(key, Arc::new(ChunkCells::of(&c)));
+                    mixed_lod_frame.chunks_mut().insert(key, Arc::new(ChunkCells::of(&c)));
                 }
             } else if let Some(b) = world.brick(level.level, key) {
-                mixed_lod_frame.bricks.insert((level.level, key), Arc::new(b));
+                mixed_lod_frame.bricks_mut().insert((level.level, key), Arc::new(b));
             }
         }
     }
@@ -1807,10 +1807,10 @@ fn gpu_wl_m2_wl_m3_unified_lod_quads_and_exact_coarse_materials() {
         for kx in -2..=1 {
             let key = ChunkKey::new(kx, ky, 0);
             if let Some(c) = step_world.chunk(key).unwrap() {
-                step_frame.chunks.insert(key, Arc::new(ChunkCells::of(&c)));
+                step_frame.chunks_mut().insert(key, Arc::new(ChunkCells::of(&c)));
             }
             if let Some(b) = step_world.brick(1, key) {
-                step_frame.bricks.insert((1, key), Arc::new(b));
+                step_frame.bricks_mut().insert((1, key), Arc::new(b));
             }
         }
     }
@@ -1912,7 +1912,7 @@ fn gpu_wl_m2_wl_m3_unified_lod_quads_and_exact_coarse_materials() {
     };
     let wall_key = ChunkKey::new(0, 0, 0);
     let wall_brick = wall_world.brick(2, wall_key).expect("the wall's L2 brick");
-    l2_only_frame.bricks.insert((2, wall_key), Arc::new(wall_brick));
+    l2_only_frame.bricks_mut().insert((2, wall_key), Arc::new(wall_brick));
     let l2_lod =
         cav_sim::world::lod_view::LodFrame { list: Some(vec![(2u8, wall_key)]), ..Default::default() };
     let mut facade_view =
@@ -2307,14 +2307,14 @@ fn gpu_wl_o1_cluster_compaction_cuts_vs_quad_vertices() {
     for cx in 0..=1i64 {
         for cy in 1..=2i64 {
             let key = ChunkKey::new(cx, cy, 0);
-            frame.chunks.insert(key, filled_slab_chunk(key, 4, 0));
+            frame.chunks_mut().insert(key, filled_slab_chunk(key, 4, 0));
             list.push((0, key));
         }
     }
     for cx in -3..=4i64 {
         for cy in -13..=-2i64 {
             let key = ChunkKey::new(cx, cy, 0);
-            frame.chunks.insert(key, filled_slab_chunk(key, 4, 0));
+            frame.chunks_mut().insert(key, filled_slab_chunk(key, 4, 0));
             list.push((0, key));
         }
     }
@@ -2445,7 +2445,7 @@ fn gpu_wl_o2_two_phase_hiz_culls_occluded_town_and_rescues_disocclusions() {
             ..WorldFrame::default()
         };
         let ck = ChunkKey::new(0, 1, 0);
-        frame.chunks.insert(ck, solid_slab_chunk(ck, 0..32, 0..4, 0..32, 0));
+        frame.chunks_mut().insert(ck, solid_slab_chunk(ck, 0..32, 0..4, 0..32, 0));
         renderer.draw_complete(&gpu, &target, make_world_frame(&scene, &base_view, &frame)).unwrap();
         let mips = cav_render::world::hiz_mip_count(odd_size);
         let (mut prev_sz, mut prev_data) = read_hiz_mip_r32float(&gpu, target.resolved_depth(), odd_size, 0);
@@ -2484,7 +2484,7 @@ fn gpu_wl_o2_two_phase_hiz_culls_occluded_town_and_rescues_disocclusions() {
         for cz in -2..=2i64 {
             for cx in -3..=3i64 {
                 let ck = ChunkKey::new(cx, 1, cz);
-                frame.chunks.insert(ck, solid_slab_chunk(ck, 0..32, 0..4, 0..32, 0));
+                frame.chunks_mut().insert(ck, solid_slab_chunk(ck, 0..32, 0..4, 0..32, 0));
             }
         }
         // 45 occluded back-block / subterranean chunks behind the wall (`cy = 3..=7`, `cx in -1..=1`, `cz in -1..=1`).
@@ -2492,7 +2492,7 @@ fn gpu_wl_o2_two_phase_hiz_culls_occluded_town_and_rescues_disocclusions() {
             for cz in -1..=1i64 {
                 for cx in -1..=1i64 {
                     let ck = ChunkKey::new(cx, cy, cz);
-                    frame.chunks.insert(ck, solid_slab_chunk(ck, 0..32, 0..4, 0..32, 1));
+                    frame.chunks_mut().insert(ck, solid_slab_chunk(ck, 0..32, 0..4, 0..32, 1));
                 }
             }
         }
@@ -2540,7 +2540,7 @@ fn gpu_wl_o2_two_phase_hiz_culls_occluded_town_and_rescues_disocclusions() {
                 for cz in -1..=3i64 {
                     let key = ChunkKey::new(cx, cy, cz);
                     if let Some(chunk) = sim_world.chunk(key).unwrap() {
-                        town_frame.chunks.insert(key, Arc::new(ChunkCells::of(&chunk)));
+                        town_frame.chunks_mut().insert(key, Arc::new(ChunkCells::of(&chunk)));
                         list.push((0, key));
                     }
                 }
@@ -2597,13 +2597,13 @@ fn gpu_wl_o2_two_phase_hiz_culls_occluded_town_and_rescues_disocclusions() {
         for cz in -1..=1i64 {
             for cx in -2..=1i64 {
                 let ck = ChunkKey::new(cx, 0, cz);
-                frame.chunks.insert(ck, solid_slab_chunk(ck, 0..32, 0..4, 0..32, 0));
+                frame.chunks_mut().insert(ck, solid_slab_chunk(ck, 0..32, 0..4, 0..32, 0));
             }
         }
         // Back target chunk (`cx = 1`, `cy = 3`, `cz = 0`, x in [8, 16], y in [24, 32], z in [0, 8])
         // sits 8 m inside the wall edge from `v0` (`x = 4`), then clears `x = 16` into viewport center at `v1` (`x = 24`).
         let back = ChunkKey::new(1, 3, 0);
-        frame.chunks.insert(back, solid_slab_chunk(back, 0..32, 0..4, 0..32, 1));
+        frame.chunks_mut().insert(back, solid_slab_chunk(back, 0..32, 0..4, 0..32, 1));
 
         let v0 = view([4.0, 10.0, 4.0], 270.0, 0.0, 22.0); // eye = (4, -12, 4)
         let v1 = view([24.0, 10.0, 4.0], 270.0, 0.0, 22.0); // eye = (24, -12, 4), looks past wall edge x=16
@@ -2675,7 +2675,7 @@ fn gpu_wl_o2_two_phase_hiz_culls_occluded_town_and_rescues_disocclusions() {
         for cz in -1..=2i64 {
             for cx in -1..=2i64 {
                 let wk = ChunkKey::new(cx, 1, cz);
-                frame.chunks.insert(wk, solid_slab_chunk(wk, 0..32, 8..12, 0..32, 0));
+                frame.chunks_mut().insert(wk, solid_slab_chunk(wk, 0..32, 8..12, 0..32, 0));
                 list.push((0, wk));
             }
         }
@@ -2687,7 +2687,7 @@ fn gpu_wl_o2_two_phase_hiz_culls_occluded_town_and_rescues_disocclusions() {
                 }
             }
         }
-        frame.bricks.insert((1, ChunkKey::new(0, 1, 0)), Arc::new(l1_brick));
+        frame.bricks_mut().insert((1, ChunkKey::new(0, 1, 0)), Arc::new(l1_brick));
         list.push((1, ChunkKey::new(0, 1, 0)));
 
         let lod = cav_sim::world::lod_view::LodFrame { list: Some(list), ..Default::default() };
@@ -2766,11 +2766,11 @@ fn gpu_wl_o2_two_phase_hiz_culls_occluded_town_and_rescues_disocclusions() {
         for cx in -1..=1i64 {
             for cz in -1..=1i64 {
                 let wk = ChunkKey::new(cx, 0, cz);
-                frame.chunks.insert(wk, solid_slab_chunk(wk, 0..32, 16..20, 0..32, 0));
+                frame.chunks_mut().insert(wk, solid_slab_chunk(wk, 0..32, 16..20, 0..32, 0));
             }
         }
         let target_ck = ChunkKey::new(2, 2, 0);
-        frame.chunks.insert(target_ck, solid_slab_chunk(target_ck, 0..32, 0..8, 0..32, 1));
+        frame.chunks_mut().insert(target_ck, solid_slab_chunk(target_ck, 0..32, 0..8, 0..32, 1));
 
         let v0 = view([-2.0, 0.0, 4.0], 270.0, 0.0, 20.0); // eye = (-2, -20, 4): right edge x=16..24 offscreen & clamped uv covered by wall
         let v1 = view([18.0, 0.0, 4.0], 270.0, 0.0, 20.0); // eye = (18, -20, 4): x=16..24 uncovered past wall edge x=16
@@ -2833,13 +2833,13 @@ fn gpu_wl_o2_two_phase_hiz_culls_occluded_town_and_rescues_disocclusions() {
         for cz in -1..=1i64 {
             for cx in -2..=2i64 {
                 let wk = ChunkKey::new(cx, 1, cz);
-                frame.chunks.insert(wk, solid_slab_chunk(wk, 0..32, 0..4, 0..32, 0));
+                frame.chunks_mut().insert(wk, solid_slab_chunk(wk, 0..32, 0..4, 0..32, 0));
             }
         }
         for cy in 3..=6i64 {
             for cx in -1..=1i64 {
                 let bk = ChunkKey::new(cx, cy, 0);
-                frame.chunks.insert(bk, solid_slab_chunk(bk, 0..32, 0..4, 0..32, 1));
+                frame.chunks_mut().insert(bk, solid_slab_chunk(bk, 0..32, 0..4, 0..32, 1));
             }
         }
         let v_wall = view([4.0, 20.0, 4.0], 270.0, 0.0, 20.0);

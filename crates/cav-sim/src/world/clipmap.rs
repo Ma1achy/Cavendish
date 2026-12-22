@@ -338,9 +338,9 @@ pub struct WorldFrame {
     /// The world's box, for drawing it and for streaming.
     pub extent: Option<Aabb>,
     /// Resident level-0 chunks with matter.
-    pub chunks: BTreeMap<ChunkKey, Arc<ChunkCells>>,
+    pub chunks: Arc<BTreeMap<ChunkKey, Arc<ChunkCells>>>,
     /// Resident bricks of levels 1 and up with matter, by `(level, key)`.
-    pub bricks: BTreeMap<(u8, ChunkKey), Arc<Brick>>,
+    pub bricks: Arc<BTreeMap<(u8, ChunkKey), Arc<Brick>>>,
     /// Resident smooth coarse surface meshes of levels 1 and up linked to their parents for CDLOD
     /// geomorph (`TASK-S25-57`, `TASK-S25-59`), by `(level, key)`.
     pub surfaces: BTreeMap<(u8, ChunkKey), Arc<SurfaceMesh>>,
@@ -361,6 +361,15 @@ pub struct WorldFrame {
 }
 
 impl WorldFrame {
+    /// Mutable access to [`Self::chunks`], cloning the `BTreeMap` via `Arc::make_mut` only when shared.
+    pub fn chunks_mut(&mut self) -> &mut BTreeMap<ChunkKey, Arc<ChunkCells>> {
+        Arc::make_mut(&mut self.chunks)
+    }
+
+    /// Mutable access to [`Self::bricks`], cloning the `BTreeMap` via `Arc::make_mut` only when shared.
+    pub fn bricks_mut(&mut self) -> &mut BTreeMap<(u8, ChunkKey), Arc<Brick>> {
+        Arc::make_mut(&mut self.bricks)
+    }
     /// Resident heap bytes held by this frame's chunks, bricks, colours, empty set, and waiting set.
     #[must_use]
     pub fn resident_bytes(&self) -> usize {

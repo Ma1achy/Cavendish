@@ -5,6 +5,8 @@
 //! What is fixed already is the shape: state changes only through [`Engine::apply`], every applied
 //! command is journalled, and the journal replayed on a fresh engine gives the same state.
 
+use std::sync::Arc;
+
 use cav_core::time::Time;
 use cav_sim::mosaic::Mosaic;
 use cav_sim::{DrawStyle, NamedView, PaneContent, Projection, SceneSpec, SceneView, Target, ViewSpec};
@@ -246,7 +248,7 @@ const DISTANCE_RANGE: (f64, f64) = (0.05, 1.0e5);
 /// The engine. Create one with [`Engine::new`]; it starts on the default scene.
 #[derive(Debug)]
 pub struct Engine {
-    spec: SceneSpec,
+    spec: Arc<SceneSpec>,
     /// Monotonic revision bumped whenever `self.spec` changes.
     spec_rev: u64,
     /// `spec_rev` last refreshed into `self.dynamics`.
@@ -267,7 +269,7 @@ pub struct Engine {
     history: History,
     /// The scene as it was last opened (loaded) or saved: what a field's reset puts back, and
     /// what the window's unsaved mark compares with.
-    baseline: SceneSpec,
+    baseline: Arc<SceneSpec>,
     /// Monotonic revision bumped whenever `self.baseline` changes.
     baseline_rev: u64,
     /// Cached `spec != baseline` result keyed by `(spec_rev, baseline_rev)`.
@@ -384,7 +386,7 @@ impl Engine {
     /// A fresh engine on the default scene (the five towers in their room), one pane, time zero.
     #[must_use]
     pub fn new() -> Self {
-        let spec = SceneSpec::room();
+        let spec = Arc::new(SceneSpec::room());
         let views = std::array::from_fn(|pane| home_view(&spec, pane, DrawStyle::Shaded));
         let mut log = Log::new(LOG_CAPACITY);
         log.push(
@@ -396,7 +398,7 @@ impl Engine {
         forward.schedule(&spec, false);
         forward.request_reading(&spec, 0.0);
         Self {
-            spec,
+            spec: Arc::clone(&spec),
             spec_rev: 0,
             dynamics_spec_rev: None,
             time: Time::ZERO,
@@ -408,7 +410,7 @@ impl Engine {
             contents: [PaneContent::Scene; MAX_PANES],
             spans: [None; MAX_PANES],
             history: History::default(),
-            baseline: SceneSpec::room(),
+            baseline: spec,
             baseline_rev: 0,
             unsaved_cache: std::cell::Cell::new(None),
             journal: Vec::new(),
@@ -787,7 +789,7 @@ impl Engine {
             wrote = Some(format!("{} ({} bytes)", path.display(), bytes.len()));
             // A scene saved is the scene the unsaved mark and a field's reset now compare with.
             if matches!(command, Command::Export { what: crate::ExportKind::Scene, .. }) {
-                self.baseline = self.spec.clone();
+                self.baseline = Arc::clone(&self.spec);
                 self.baseline_rev += 1;
             }
         }
@@ -1036,7 +1038,7 @@ impl Engine {
 
     /// The commands that make this engine's state on a fresh engine, the undo history apart.
     fn standing(&self) -> Vec<Command> {
-        let mut commands = vec![Command::load(self.spec.clone())];
+        let mut commands = vec![Command::load((*self.spec).clone())];
         if let Some(instrument) = self.comparison() {
             commands.push(Command::Compare(Some(Box::new(instrument.clone()))));
         }
@@ -1116,7 +1118,7 @@ impl Engine {
                 spec.validate().map_err(|e| e.0)?;
                 edit(
                     (**spec).clone(),
-                    Edit::Replace(Box::new(self.spec.clone())),
+                    Edit::Replace(Box::new((*self.spec).clone())),
                     Edit::Replace(spec.clone()),
                 )
             }
@@ -1444,9 +1446,9 @@ impl Engine {
         let labels: Vec<String> = self.spec.bodies.iter().map(|b| b.label.clone()).collect();
         match (command, prepared) {
             (Command::Load(_), Prepared::Edit(spec, step)) => {
-                self.spec = *spec;
+                self.spec = Arc::new(*spec);
                 self.spec_rev += 1;
-                self.baseline = self.spec.clone();
+                self.baseline = Arc::clone(&self.spec);
                 self.baseline_rev += 1;
                 self.loads += 1;
                 // A new scene's bodies are all shown: a name hidden in the last scene is not
@@ -1468,7 +1470,7 @@ impl Engine {
                 self.schedule(false);
             }
             (_, Prepared::Edit(spec, step)) => {
-                self.spec = *spec;
+                self.spec = Arc::new(*spec);
                 self.spec_rev += 1;
                 self.follow_renames(&labels);
                 if continues {
@@ -1487,7 +1489,7 @@ impl Engine {
                 {
                     self.views[pane] = *view;
                 }
-                self.spec = *spec;
+                self.spec = Arc::new(*spec);
                 self.spec_rev += 1;
                 self.follow_renames(&labels);
                 self.history.undone();
@@ -1500,7 +1502,7 @@ impl Engine {
                 {
                     self.views[pane] = *view;
                 }
-                self.spec = *spec;
+                self.spec = Arc::new(*spec);
                 self.spec_rev += 1;
                 self.follow_renames(&labels);
                 self.history.redone();
@@ -1538,7 +1540,7 @@ impl Engine {
     /// flies the array's instrument on AICE, and a tower with an instrument of its own on AICE
     /// with its own differences.
     fn compared_spec(&self, instrument: &cav_sim::InstrumentSpec) -> SceneSpec {
-        let mut spec = self.spec.clone();
+        let mut spec = (*self.spec).clone();
         spec.array.instrument = instrument.clone();
         spec
     }
@@ -1550,7 +1552,7 @@ impl Engine {
         if !self.forward_enabled {
             return;
         }
-        let scene = self.rules.as_ref().map_or(&self.spec, |r| &r.scene);
+        let scene = self.rules.as_ref().map_or(&*self.spec, |r| &r.scene);
         self.forward.schedule(scene, fresh);
         if let Some((instrument, _)) = &self.compare {
             let spec = self.compared_spec(instrument);
@@ -1572,7 +1574,7 @@ impl Engine {
         let reads =
             self.spec.events.iter().any(|r| matches!(r.when, cav_sim::events::Condition::Reading { .. }));
         let input = if reads {
-            let text = serde_json::to_vec(&self.spec).unwrap_or_default();
+            let text = serde_json::to_vec(&*self.spec).unwrap_or_default();
             // FNV-1a, never 0.
             text.iter()
                 .fold(0xcbf2_9ce4_8422_2325_u64, |h, b| (h ^ u64::from(*b)).wrapping_mul(0x0100_0000_01b3))
@@ -1587,7 +1589,7 @@ impl Engine {
         let rules = match cav_sim::events::resolve(&self.spec) {
             Ok(resolved) => Rules { scene: resolved.scene, firings: resolved.firings, error: None, input },
             Err(why) => {
-                let mut scene = self.spec.clone();
+                let mut scene = (*self.spec).clone();
                 scene.events.clear();
                 Rules { scene, firings: Vec::new(), error: Some(why), input }
             }
@@ -2551,8 +2553,14 @@ impl Engine {
 
     /// The current scene.
     #[must_use]
-    pub const fn spec(&self) -> &SceneSpec {
+    pub fn spec(&self) -> &SceneSpec {
         &self.spec
+    }
+
+    /// A shared handle to the current scene (`Arc::clone` — O(1) refcount bump).
+    #[must_use]
+    pub fn spec_arc(&self) -> Arc<SceneSpec> {
+        Arc::clone(&self.spec)
     }
 
     /// The playhead, on the scene's clock.
@@ -2710,8 +2718,20 @@ impl Engine {
 
     /// The scene as it was last opened (load) or saved (save).
     #[must_use]
-    pub const fn baseline(&self) -> &SceneSpec {
+    pub fn baseline(&self) -> &SceneSpec {
         &self.baseline
+    }
+
+    /// A shared handle to the baseline scene (`Arc::clone` — O(1) refcount bump).
+    #[must_use]
+    pub fn baseline_arc(&self) -> Arc<SceneSpec> {
+        Arc::clone(&self.baseline)
+    }
+
+    /// Monotonic revision of [`Self::baseline`], bumped whenever the baseline changes.
+    #[must_use]
+    pub const fn baseline_rev(&self) -> u64 {
+        self.baseline_rev
     }
 
     /// Whether the scene differs from the one last opened or saved: unsaved edits.
@@ -3776,5 +3796,30 @@ mod tests {
         );
         engine.run_line("debug show overlay.fluid_contribution off").unwrap();
         assert!(!engine.view(0).overlay.fluid.slice.enabled);
+    }
+
+    #[test]
+    fn spec_arc_and_baseline_rev_track_edits_and_save() {
+        let mut engine = Engine::new();
+        let s0 = engine.spec_arc();
+        let b0 = engine.baseline_arc();
+        assert!(Arc::ptr_eq(&s0, &engine.spec_arc()));
+        assert!(Arc::ptr_eq(&b0, &engine.baseline_arc()));
+        let base_rev0 = engine.baseline_rev();
+
+        engine.apply(Command::set("name", serde_json::json!("renamed-room"))).unwrap();
+        let s1 = engine.spec_arc();
+        assert!(!Arc::ptr_eq(&s0, &s1));
+        assert_eq!(s1.name, "renamed-room");
+        assert!(Arc::ptr_eq(&b0, &engine.baseline_arc()));
+        assert_eq!(engine.baseline_rev(), base_rev0);
+
+        let tmp = std::env::temp_dir().join(format!("cav_engine_wave8c_save_{}.ron", std::process::id()));
+        engine
+            .apply(Command::Export { what: crate::ExportKind::Scene, to: tmp.display().to_string() })
+            .unwrap();
+        let _ = std::fs::remove_file(&tmp);
+        assert!(engine.baseline_rev() > base_rev0);
+        assert!(Arc::ptr_eq(&s1, &engine.baseline_arc()));
     }
 }

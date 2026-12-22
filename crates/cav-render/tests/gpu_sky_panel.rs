@@ -59,7 +59,7 @@ fn ground_world() -> WorldFrame {
         ring: 16,
         levels: 1,
         world: 50_001,
-        chunks,
+        chunks: Arc::new(chunks),
         ..WorldFrame::default()
     }
 }

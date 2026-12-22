@@ -61,7 +61,7 @@ fn world(cubes: &[[u32; 2]], wall: bool) -> WorldFrame {
         world: 77,
         ..WorldFrame::default()
     };
-    frame.chunks.insert(key, Arc::new(ChunkCells { key, leaves, palette: vec![0] }));
+    frame.chunks_mut().insert(key, Arc::new(ChunkCells { key, leaves, palette: vec![0] }));
     frame
 }
 

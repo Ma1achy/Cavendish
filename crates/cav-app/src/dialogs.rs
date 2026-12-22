@@ -482,7 +482,10 @@ fn field_name(path: &str) -> String {
 #[must_use]
 pub fn history_words(engine: &cav_engine::Engine) -> (Vec<String>, Vec<String>) {
     let (done, undone) = engine.history_steps();
-    let now = engine.spec().clone();
+    if done.is_empty() && undone.is_empty() {
+        return (Vec::new(), Vec::new());
+    }
+    let now = engine.spec();
     let mut after = now.clone();
     let mut done_words = Vec::with_capacity(done.len());
     for step in done.iter().rev() {
