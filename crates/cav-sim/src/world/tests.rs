@@ -2125,3 +2125,377 @@ fn cut_tau_px_defaults_to_one_pixel_and_honours_controls() {
         assert!(err.starts_with("world.lod.cut_error_px"), "{err}");
     }
 }
+
+fn fnv1a_bytes(h: &mut u64, bytes: &[u8]) {
+    const PRIME: u64 = 0x0100_0000_01b3;
+    for &b in bytes {
+        *h ^= u64::from(b);
+        *h = h.wrapping_mul(PRIME);
+    }
+}
+
+fn hash_chunk_cells(h: &mut u64, cells: &ChunkCells) {
+    fnv1a_bytes(h, &cells.key.x.to_le_bytes());
+    fnv1a_bytes(h, &cells.key.y.to_le_bytes());
+    fnv1a_bytes(h, &cells.key.z.to_le_bytes());
+    fnv1a_bytes(h, &(cells.palette.len() as u64).to_le_bytes());
+    fnv1a_bytes(h, &cells.palette);
+    fnv1a_bytes(h, &(cells.leaves.len() as u64).to_le_bytes());
+    for leaf in &cells.leaves {
+        fnv1a_bytes(h, &leaf.key.to_le_bytes());
+        fnv1a_bytes(h, &[leaf.level, leaf.count, leaf.material]);
+    }
+}
+
+fn hash_brick(h: &mut u64, brick: &Brick) {
+    fnv1a_bytes(h, &[brick.level]);
+    fnv1a_bytes(h, &brick.key.x.to_le_bytes());
+    fnv1a_bytes(h, &brick.key.y.to_le_bytes());
+    fnv1a_bytes(h, &brick.key.z.to_le_bytes());
+    fnv1a_bytes(h, &brick.mask.to_le_bytes());
+    fnv1a_bytes(h, &brick.materials);
+    fnv1a_bytes(h, &(brick.bits.len() as u64).to_le_bytes());
+    for &w in &brick.bits {
+        fnv1a_bytes(h, &w.to_le_bytes());
+    }
+    hash_chunk_cells(h, &brick.cells);
+}
+
+fn unique_parent_keys(keys: &[ChunkKey], shift: u32, max_len: usize) -> Vec<ChunkKey> {
+    let div = 1i64 << shift;
+    let mut out = Vec::new();
+    for &k in keys {
+        let pk = ChunkKey::new(k.x.div_euclid(div), k.y.div_euclid(div), k.z.div_euclid(div));
+        if !out.contains(&pk) {
+            out.push(pk);
+            if out.len() >= max_len {
+                break;
+            }
+        }
+    }
+    out
+}
+
+#[test]
+#[ignore = "paired Wave 8A release CPU microbenchmark"]
+fn bench_opt_wave8a_world_voxelisation() {
+    use std::hint::black_box;
+    use std::time::Instant;
+
+    for scene_name in ["alpine-valley", "aegean-village"] {
+        let scene = crate::load(scene_name).expect(scene_name);
+        let world_spec = scene.world.as_ref().expect("world");
+
+        // 1. validate() + World::new()
+        let iters = 5usize;
+        let mut val_times_ms = Vec::with_capacity(iters);
+        for _ in 0..iters {
+            let t0 = Instant::now();
+            world_spec.validate().expect("valid world");
+            val_times_ms.push(t0.elapsed().as_secs_f64() * 1000.0);
+        }
+        val_times_ms.sort_by(f64::total_cmp);
+
+        let mut new_times_ms = Vec::with_capacity(iters);
+        let mut world_opt = None;
+        for _ in 0..iters {
+            let t0 = Instant::now();
+            let w = World::new(black_box(world_spec));
+            new_times_ms.push(t0.elapsed().as_secs_f64() * 1000.0);
+            world_opt = Some(w);
+        }
+        new_times_ms.sort_by(f64::total_cmp);
+        let world = world_opt.unwrap();
+
+        // 2. Pick representative building-rich L0 keys (overlapping prefab instances)
+        let mut bld_l0 = Vec::new();
+        if let Some(pidx) = world.prefab_index() {
+            for inst in pidx.instances() {
+                let b = inst.bounds();
+                let (lo, hi) = world.grid().bricks_of(0, &b);
+                let mid = ChunkKey::new((lo.x + hi.x) / 2, (lo.y + hi.y) / 2, lo.z);
+                if !bld_l0.contains(&mid)
+                    && world.chunk(mid).ok().flatten().is_some_and(|c| !c.tree.leaves.is_empty())
+                {
+                    bld_l0.push(mid);
+                    if bld_l0.len() >= 8 {
+                        break;
+                    }
+                }
+            }
+        }
+        let bld_l1 = unique_parent_keys(&bld_l0, 1, 4);
+        let bld_l2 = unique_parent_keys(&bld_l0, 2, 4);
+
+        // 3. Pick representative forest-rich L0 keys (from Forest layers, outside prefabs)
+        let mut for_l0 = Vec::new();
+        if let (Some(recipe_spec), Some(generator)) = (&world_spec.recipe, world.generator()) {
+            let mut candidates = Vec::new();
+            for (layer, solid) in recipe_spec.recipe().layers.iter().zip(generator.solids()) {
+                if !matches!(layer, CoreLayer::Forest { .. }) {
+                    continue;
+                }
+                let sb = solid.bounds();
+                let (lo, hi) = world.grid().bricks_of(0, &sb);
+                let step_x = ((hi.x - lo.x) / 4).max(1);
+                let step_y = ((hi.y - lo.y) / 4).max(1);
+                let mid_z = (lo.z + hi.z) / 2;
+                let mut y = lo.y + step_y;
+                while y <= hi.y && candidates.len() < 64 {
+                    let mut x = lo.x + step_x;
+                    while x <= hi.x && candidates.len() < 64 {
+                        for z in (lo.z.max(mid_z - 1))..=(hi.z.min(mid_z + 2)) {
+                            let k = ChunkKey::new(x, y, z);
+                            let cbox = world.grid().chunk_box(k);
+                            let has_prefab =
+                                world.prefab_index().is_some_and(|p| p.any_overlapping(&cbox, None));
+                            if !has_prefab && !candidates.contains(&k) {
+                                candidates.push(k);
+                            }
+                        }
+                        x += step_x;
+                    }
+                    y += step_y;
+                }
+            }
+            for k in candidates {
+                if let Ok(Some(c)) = world.chunk(k)
+                    && c.tree.leaves.len() > 64
+                    && c.palette.len() >= 3
+                {
+                    for_l0.push(k);
+                    if for_l0.len() >= 8 {
+                        break;
+                    }
+                }
+            }
+        }
+        let for_l1 = unique_parent_keys(&for_l0, 1, 4);
+        let for_l2 = unique_parent_keys(&for_l0, 2, 4);
+
+        // Warmup TreeCache & measure L0 / L1 / L2 + compute exact FNV-1a digests
+        const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
+        let mut bld_digest = FNV_OFFSET;
+        let mut for_digest = FNV_OFFSET;
+
+        let reps = 3usize;
+
+        let t_bld0 = Instant::now();
+        for r in 0..reps {
+            for &k in &bld_l0 {
+                if let Some(c) = world.chunk(black_box(k)).unwrap() {
+                    let cells = ChunkCells::of(&c);
+                    if r == 0 {
+                        hash_chunk_cells(&mut bld_digest, &cells);
+                    }
+                    black_box(cells);
+                }
+            }
+        }
+        let bld_l0_ms = (t_bld0.elapsed().as_secs_f64() * 1000.0) / (reps * bld_l0.len().max(1)) as f64;
+
+        let t_bld1 = Instant::now();
+        for r in 0..reps {
+            for &k in &bld_l1 {
+                if let Some(b) = world.brick(1, black_box(k)) {
+                    if r == 0 {
+                        hash_brick(&mut bld_digest, &b);
+                    }
+                    black_box(b);
+                }
+            }
+        }
+        let bld_l1_ms = (t_bld1.elapsed().as_secs_f64() * 1000.0) / (reps * bld_l1.len().max(1)) as f64;
+
+        let t_bld2 = Instant::now();
+        for r in 0..reps {
+            for &k in &bld_l2 {
+                if let Some(b) = world.brick(2, black_box(k)) {
+                    if r == 0 {
+                        hash_brick(&mut bld_digest, &b);
+                    }
+                    black_box(b);
+                }
+            }
+        }
+        let bld_l2_ms = (t_bld2.elapsed().as_secs_f64() * 1000.0) / (reps * bld_l2.len().max(1)) as f64;
+
+        let t_for0 = Instant::now();
+        for r in 0..reps {
+            for &k in &for_l0 {
+                if let Some(c) = world.chunk(black_box(k)).unwrap() {
+                    let cells = ChunkCells::of(&c);
+                    if r == 0 {
+                        hash_chunk_cells(&mut for_digest, &cells);
+                    }
+                    black_box(cells);
+                }
+            }
+        }
+        let for_l0_ms = (t_for0.elapsed().as_secs_f64() * 1000.0) / (reps * for_l0.len().max(1)) as f64;
+
+        let t_for1 = Instant::now();
+        for r in 0..reps {
+            for &k in &for_l1 {
+                if let Some(b) = world.brick(1, black_box(k)) {
+                    if r == 0 {
+                        hash_brick(&mut for_digest, &b);
+                    }
+                    black_box(b);
+                }
+            }
+        }
+        let for_l1_ms = (t_for1.elapsed().as_secs_f64() * 1000.0) / (reps * for_l1.len().max(1)) as f64;
+
+        let t_for2 = Instant::now();
+        for r in 0..reps {
+            for &k in &for_l2 {
+                if let Some(b) = world.brick(2, black_box(k)) {
+                    if r == 0 {
+                        hash_brick(&mut for_digest, &b);
+                    }
+                    black_box(b);
+                }
+            }
+        }
+        let for_l2_ms = (t_for2.elapsed().as_secs_f64() * 1000.0) / (reps * for_l2.len().max(1)) as f64;
+
+        eprintln!(
+            "WAVE8A_BENCH scene={scene_name} validate_med_ms={:.3} world_new_med_ms={:.3} \
+             bld_n=({},{},{}) bld_ms=({:.3},{:.3},{:.3}) bld_fnv1a=0x{bld_digest:016x} \
+             for_n=({},{},{}) for_ms=({:.3},{:.3},{:.3}) for_fnv1a=0x{for_digest:016x}",
+            val_times_ms[iters / 2],
+            new_times_ms[iters / 2],
+            bld_l0.len(),
+            bld_l1.len(),
+            bld_l2.len(),
+            bld_l0_ms,
+            bld_l1_ms,
+            bld_l2_ms,
+            for_l0.len(),
+            for_l1.len(),
+            for_l2.len(),
+            for_l0_ms,
+            for_l1_ms,
+            for_l2_ms,
+        );
+        eprintln!("WAVE8A_KEYS scene={scene_name} bld_l0={bld_l0:?} for_l0={for_l0:?}");
+    }
+}
+
+#[test]
+fn prefab_deduplication_shares_compiled_arc_across_identical_palettes() {
+    use std::collections::{BTreeMap, HashSet};
+
+    for (scene_name, min_instances) in [("alpine-valley", 100usize), ("aegean-village", 100)] {
+        let scene = crate::load(scene_name).expect(scene_name);
+        let world_spec = scene.world.as_ref().expect("world");
+        let world = World::new(world_spec);
+        let pidx = world.prefab_index().expect("prefab index");
+        let instances = pidx.instances();
+        assert!(instances.len() >= min_instances, "{scene_name}: expected >= {min_instances} instances");
+
+        let expected_unique: HashSet<(&str, &BTreeMap<String, String>)> =
+            world_spec.instances.iter().map(|i| (i.prefab.as_str(), &i.palette)).collect();
+        let unique_ptrs: HashSet<usize> =
+            instances.iter().map(|i| Arc::as_ptr(i.compiled()) as usize).collect();
+        assert_eq!(
+            unique_ptrs.len(),
+            expected_unique.len(),
+            "{scene_name}: expected 1 CompiledPrefab per unique (prefab, palette) across {} instances",
+            instances.len(),
+        );
+    }
+
+    // Identical palette shares Arc::ptr_eq; distinct palette allocates distinct CompiledPrefab.
+    let alpine = crate::load("alpine-valley").unwrap();
+    let alpine_ws = alpine.world.as_ref().unwrap();
+    let alpine_w = World::new(alpine_ws);
+    let a_idx = alpine_w.prefab_index().unwrap().instances();
+    let sw = alpine_ws.instances.iter().position(|i| i.label == "castle_bastion_sw").unwrap();
+    let nw = alpine_ws.instances.iter().position(|i| i.label == "castle_bastion_nw").unwrap();
+    assert!(Arc::ptr_eq(a_idx[sw].compiled(), a_idx[nw].compiled()));
+
+    let aegean = crate::load("aegean-village").unwrap();
+    let aegean_ws = aegean.world.as_ref().unwrap();
+    let aegean_w = World::new(aegean_ws);
+    let g_idx = aegean_w.prefab_index().unwrap().instances();
+    let tw = aegean_ws.instances.iter().position(|i| i.label == "taverna west").unwrap();
+    let te = aegean_ws.instances.iter().position(|i| i.label == "taverna east").unwrap();
+    let tp = aegean_ws.instances.iter().position(|i| i.label == "taverna platia").unwrap();
+    assert!(Arc::ptr_eq(g_idx[tw].compiled(), g_idx[te].compiled()));
+    assert!(!Arc::ptr_eq(g_idx[tw].compiled(), g_idx[tp].compiled()));
+}
+
+#[test]
+fn alpine_and_aegean_building_and_forest_chunks_match_brute_force_and_tone_parity() {
+    use cav_core::recipe::sample_coordinate;
+
+    for (scene_name, bld_key, for_key) in [
+        ("alpine-valley", ChunkKey::new(-3, 4, 0), ChunkKey::new(-12, -12, 3)),
+        ("aegean-village", ChunkKey::new(0, 3, 2), ChunkKey::new(-7, -1, 2)),
+    ] {
+        let scene = crate::load(scene_name).expect(scene_name);
+        let world_spec = scene.world.as_ref().expect("world");
+        let world = World::new(world_spec);
+
+        // Building chunk: verify generated_chunk (PrefabLocalMaterialSolid + Cover::Inside + TLS cache)
+        // matches uncached per-cell evaluation across all_pieces().
+        let bld_chunk = world.generated_chunk(bld_key).unwrap().expect("non-empty building chunk");
+        let got_cells = ChunkCells::of(&bld_chunk).materials();
+        let grid = world.grid();
+        let cbox = grid.chunk_box(bld_key).grown(grid.pitch * 2.0);
+        let all_pieces = world.all_pieces();
+        let near_pieces: Vec<_> =
+            all_pieces.into_iter().filter(|pc| pc.solid.bounds().overlaps(&cbox)).collect();
+        let mut expected_cells = vec![0u8; cav_core::voxel::world::CHUNK_CELLS];
+        for z in 0..cav_core::voxel::world::CHUNK_SIDE {
+            for y in 0..cav_core::voxel::world::CHUNK_SIDE {
+                for x in 0..cav_core::voxel::world::CHUNK_SIDE {
+                    let p = Vec3::new(
+                        sample_coordinate(grid.origin.x, grid.pitch, bld_key.x * 32 + i64::from(x), 0, 1),
+                        sample_coordinate(grid.origin.y, grid.pitch, bld_key.y * 32 + i64::from(y), 0, 1),
+                        sample_coordinate(grid.origin.z, grid.pitch, bld_key.z * 32 + i64::from(z), 0, 1),
+                    );
+                    if let Some(piece) = near_pieces.iter().find(|pc| pc.solid.contains(p)) {
+                        expected_cells[cav_core::voxel::world::cell_index([x, y, z])] =
+                            piece.material.saturating_add(1);
+                    }
+                }
+            }
+        }
+        assert_eq!(got_cells, expected_cells, "{scene_name}: building L0 chunk parity failed");
+
+        // Forest chunk: verify Generator::chunk matches Generator::raster_chunk (3-tone point cache parity).
+        let generator = world.generator().expect("generator");
+        let fast_for = generator.chunk(grid, for_key).unwrap().expect("non-empty forest chunk");
+        let (raster_counts, raster_mats) = generator.raster_chunk(grid, for_key).unwrap();
+        let fast_cells = ChunkCells::of(&fast_for).materials();
+        let expected_for: Vec<u8> = raster_counts
+            .into_iter()
+            .zip(raster_mats)
+            .map(|(c, m)| if c > 0 { m.saturating_add(1) } else { 0 })
+            .collect();
+        assert_eq!(fast_cells, expected_for, "{scene_name}: forest L0 chunk parity failed");
+    }
+
+    // Smoke-check tree-arboretum and lighting-plaza world construction + chunk parity.
+    for extra in ["tree-arboretum", "lighting-plaza"] {
+        let scene = crate::load(extra).expect(extra);
+        let ws = scene.world.as_ref().expect("world");
+        ws.validate().expect("valid world");
+        let w = World::new(ws);
+        let k = ChunkKey::new(0, 0, 0);
+        if let Some(g) = w.generator()
+            && let Some(c) = g.chunk(w.grid(), k).unwrap()
+        {
+            let (rc, rm) = g.raster_chunk(w.grid(), k).unwrap();
+            let expected: Vec<u8> = rc
+                .into_iter()
+                .zip(rm)
+                .map(|(cnt, m)| if cnt > 0 { m.saturating_add(1) } else { 0 })
+                .collect();
+            assert_eq!(ChunkCells::of(&c).materials(), expected, "{extra}: L0 chunk parity");
+        }
+    }
+}
