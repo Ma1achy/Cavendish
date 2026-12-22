@@ -978,13 +978,7 @@ impl Engine {
         &self,
         mutate: impl FnOnce(&mut cav_sim::SkySpec) -> Result<(), String>,
     ) -> Result<Request, String> {
-        let mut sky = self.spec().look.sky_spec.unwrap_or_else(|| {
-            let mut base = cav_sim::SkySpec::default();
-            if let Some(w) = self.spec().look.weather {
-                base.weather = w;
-            }
-            base
-        });
+        let mut sky = cav_sim::SkySpec::seed_from_look(&self.spec().look);
         mutate(&mut sky)?;
         sky.validate("look.sky_spec")?;
         let value = serde_json::to_value(sky).expect("SkySpec is JSON");
@@ -1586,6 +1580,7 @@ impl Engine {
                     sky.tod = cav_sim::TimeOfDayPreset::Custom;
                     sky.date = cav_sim::SkyDateSpec { year, month, day };
                     sky.time = cav_sim::SkyTimeSpec { hour, minute, second };
+                    sky.preserve_solar = false;
                     Ok(())
                 })
             }
@@ -1595,6 +1590,7 @@ impl Engine {
                 self.set_sky(|sky| {
                     sky.site.latitude_deg = lat;
                     sky.site.longitude_deg = lon;
+                    sky.preserve_solar = false;
                     Ok(())
                 })
             }
@@ -1604,6 +1600,7 @@ impl Engine {
                 let elev = number(elev, "elevation metres", name)?;
                 self.set_sky(|sky| {
                     sky.site = cav_sim::SiteSpec { latitude_deg: lat, longitude_deg: lon, elevation_m: elev };
+                    sky.preserve_solar = false;
                     Ok(())
                 })
             }

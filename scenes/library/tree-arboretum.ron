@@ -362,7 +362,6 @@
                 density: 1800.0,
                 colour: "#4a7d2e",
                 colour_rule: Some((jitter: 0.14, blend: Some((to: "stone", faces: Steep)))),
-                sway: Some((kind: Grass, amplitude_m: 0.055, frequency_hz: 0.75, stiffness: 1.0, wavenumber_rad_per_m: 0.26, flutter_amplitude_m: 0.018, flutter_frequency_hz: 2.5, fade_distance_m: 130.0, height_scale_m: 1.1)),
             ),
             (
                 label: "stone-walk",

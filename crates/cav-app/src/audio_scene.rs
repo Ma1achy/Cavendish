@@ -1090,9 +1090,27 @@ pub fn scene_sources_and_poses(spec: &SceneSpec) -> Result<(Vec<SoundSource>, Po
     let poses = Poses::try_new(&resolved)?;
     let mut sources = Vec::new();
 
+    let mut covered_bodies = std::collections::BTreeSet::new();
+    let mut explicit_world_positions = Vec::new();
+    for emitter in &resolved.emitters {
+        match &emitter.placement {
+            EmitterPlacement::Body { body } => {
+                if let Some(b_idx) = resolved.bodies.iter().position(|b| b.label == *body) {
+                    covered_bodies.insert(b_idx);
+                }
+            }
+            EmitterPlacement::World { position } => {
+                explicit_world_positions.push(Vec3::from_array(*position));
+            }
+        }
+    }
+
     for (idx, body) in resolved.bodies.iter().enumerate() {
         if sources.len() >= MAX_SOURCES {
             break;
+        }
+        if covered_bodies.contains(&idx) {
+            continue;
         }
         // Bounded acoustic power in [1.0e-3, 4.0e-2] W so 1 .. 200 m propagation sits cleanly
         // inside 24-bit / f32 dynamic range without full-scale clipping.
@@ -1136,6 +1154,9 @@ pub fn scene_sources_and_poses(spec: &SceneSpec) -> Result<(Vec<SoundSource>, Po
                 cav_sim::world::PieceKind::Box { centre, .. } => Vec3::new(centre[0], centre[1], centre[2]),
                 cav_sim::world::PieceKind::Terrain { .. } => continue,
             };
+            if explicit_world_positions.iter().any(|&p| (p - centre).length() <= 1.0) {
+                continue;
+            }
             let f0 = 330.0 + 40.0 * ((p_idx % 6) as f64);
             if let Ok(src) = SoundSource::tone(
                 SourceId(base_id + (p_idx as u64)),
@@ -2015,9 +2036,9 @@ mod tests {
         ];
         assert_eq!(spec.validate(), Ok(()));
         let (sources, poses) = scene_sources_and_poses(&spec).unwrap();
-        // 1 body source + 3 user emitters = 4 sources.
-        assert_eq!(sources.len(), 4);
-        assert_eq!(sources[2].attachment(), SourceAttachment::Body(0));
+        // `mover` is covered by `mover-engine`, so only the 3 user emitters compile (no duplicate body tone).
+        assert_eq!(sources.len(), 3);
+        assert_eq!(sources[1].attachment(), SourceAttachment::Body(0));
 
         // Verify S7 Impact -> ContactImpactSpec, S6 Gait::Walk -> FootstepSpec, S6 Vehicle -> Tyre/Engine.
         let mut dyn_world = cav_sim::dynamics::World::new(cav_sim::dynamics::Params::from_tier(
@@ -2061,7 +2082,7 @@ mod tests {
             (Time::ZERO, 1.0),
             Pose::at(Vec3::new(0.0, 5.0, 1.6)),
         );
-        assert_eq!(snap.sources.len(), 4);
+        assert_eq!(snap.sources.len(), 3);
     }
 
     #[test]
@@ -2216,6 +2237,94 @@ mod tests {
         }
         let (w_frames, _) = worklet.pull_frames(1_024);
         assert!(w_frames.iter().any(|f| f.left.abs() > 1.0e-4));
+    }
+
+    #[test]
+    fn acoustics_courtyard_renders_non_zero_audio_at_r1_and_r3() {
+        let spec = cav_sim::load("acoustics-courtyard").expect("acoustics-courtyard loads");
+        spec.validate().expect("acoustics-courtyard validates");
+        assert!(
+            spec.emitters.len() >= 7,
+            "acoustics-courtyard must define physical emitters, got {}",
+            spec.emitters.len()
+        );
+        let (sources, _) = scene_sources_and_poses(&spec).expect("scene sources build");
+        assert!(
+            sources.len() >= spec.emitters.len() && sources.len() <= 8,
+            "expected {}..=8 deduplicated sources, got {}",
+            spec.emitters.len(),
+            sources.len()
+        );
+        let mut seen_bodies = std::collections::BTreeSet::new();
+        let mut seen_world: Vec<Vec3> = Vec::new();
+        for src in &sources {
+            match src.attachment() {
+                SourceAttachment::Body(id) => {
+                    assert!(seen_bodies.insert(id), "duplicate audio source attached to Body({id})");
+                }
+                SourceAttachment::World(pose) => {
+                    assert!(
+                        !seen_world.iter().any(|&p| (p - pose.position).length() <= 1.0),
+                        "duplicate world audio source near {:?}",
+                        pose.position
+                    );
+                    seen_world.push(pose.position);
+                }
+                SourceAttachment::Emitter(_) => {}
+            }
+        }
+
+        let view = ViewSpec::home(&spec);
+        for rung in [QualityRung::R1, QualityRung::R3] {
+            let (mut feed, mut worker) = new_live_audio_pair_with_rung(48_000, 2, rung).unwrap();
+            feed.sync_frame(&spec, 1, Time::ZERO, true, 1.0, &view);
+            assert_eq!(feed.rung(), rung);
+
+            let mut max_abs = 0.0f64;
+            let mut total_frames = 0usize;
+            for step in 0..10 {
+                let t = Time::from_seconds(f64::from(step) * (1_024.0 / 48_000.0));
+                feed.sync_frame(&spec, 1, t, true, 1.0, &view);
+                let (frames, _) = worker.pull_frames(1_024);
+                for f in frames {
+                    assert!(
+                        f.left.is_finite() && f.right.is_finite(),
+                        "{rung:?}: non-finite sample ({}, {})",
+                        f.left,
+                        f.right
+                    );
+                    max_abs = max_abs.max(f.left.abs()).max(f.right.abs());
+                }
+                total_frames += frames.len();
+            }
+            assert_eq!(total_frames, 10_240);
+            assert!(
+                max_abs > 1.0e-5,
+                "{rung:?}: acoustics-courtyard produced silent audio (max_abs={max_abs})"
+            );
+
+            // Also verify the Web Audio wire-feed path produces finite, non-zero stereo output.
+            let mut wire_feed = WireAudioFeed::try_new(48_000, rung).unwrap();
+            let mut worklet = cav_audio::WorkletAudioEngine::try_new(48_000).unwrap();
+            let mut wire_max_abs = 0.0f64;
+            for step in 0..10 {
+                let t = Time::from_seconds(f64::from(step) * (1_024.0 / 48_000.0));
+                for bytes in wire_feed.collect_frame_messages(&spec, 1, t, true, 1.0, &view) {
+                    worklet.apply_wire_bytes(&bytes).unwrap();
+                }
+                let (w_frames, _) = worklet.pull_frames(1_024);
+                for f in w_frames {
+                    assert!(f.left.is_finite() && f.right.is_finite());
+                    wire_max_abs = wire_max_abs.max(f.left.abs()).max(f.right.abs());
+                }
+                let status_bytes = cav_audio::encode_status(worklet.status());
+                wire_feed.apply_status_bytes(&status_bytes).unwrap();
+            }
+            assert!(
+                wire_max_abs > 1.0e-5,
+                "{rung:?}: acoustics-courtyard wire path produced silent audio (max_abs={wire_max_abs})"
+            );
+        }
     }
 
     #[test]

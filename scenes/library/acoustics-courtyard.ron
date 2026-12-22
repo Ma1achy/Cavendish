@@ -343,4 +343,48 @@
             moon_phase_deg: 0.0,
         )),
     ),
+    emitters: [
+        (
+            label: "oscillating_bell",
+            placement: Body(body: "oscillating_bell"),
+            kind: Tone(frequency_hz: 440.0),
+            power_w: 0.02,
+        ),
+        (
+            label: "orbiting_beacon",
+            placement: Body(body: "orbiting_beacon"),
+            kind: Tone(frequency_hz: 660.0),
+            power_w: 0.015,
+        ),
+        (
+            label: "echo_wall_beacon",
+            placement: World(position: (-14.75, 0.0, 2.0)),
+            kind: Tone(frequency_hz: 329.63),
+            power_w: 0.015,
+        ),
+        (
+            label: "timber_room_beacon",
+            placement: World(position: (13.0, 9.0, 1.8)),
+            kind: Tone(frequency_hz: 523.25),
+            power_w: 0.02,
+        ),
+        (
+            label: "stone_room_beacon",
+            placement: World(position: (13.0, 0.0, 1.8)),
+            kind: Tone(frequency_hz: 293.66),
+            power_w: 0.02,
+        ),
+        (
+            label: "glass_room_beacon",
+            placement: World(position: (13.0, -9.0, 1.8)),
+            kind: Tone(frequency_hz: 783.99),
+            power_w: 0.02,
+        ),
+        (
+            label: "courtyard_ambient_wind",
+            placement: World(position: (-4.0, 0.0, 3.0)),
+            kind: BandNoise(seed: 3104),
+            power_w: 0.005,
+        ),
+    ],
 )

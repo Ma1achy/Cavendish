@@ -158,3 +158,45 @@ fn sky_panel_presets_route_through_engine_undo_and_refuse_data_look() {
     rig.shell.run("undo").expect("undo Midday click");
     assert_eq!(rig.shell.engine.spec().look.sky_spec.unwrap().tod, TimeOfDayPreset::Sunset);
 }
+
+#[test]
+fn weather_only_sky_edit_preserves_scene_solar_while_tod_edit_overrides_it() {
+    let mut rig = SkyRig::new();
+    rig.shell.run("load lighting-plaza").unwrap();
+    rig.shell.run("tab sky").unwrap();
+    rig.frames(vec![vec![], vec![]]);
+
+    let initial_solar = rig.shell.engine.spec().look.solar.expect("lighting-plaza defines look.solar");
+    assert!((initial_solar.sun_altitude_deg - (-14.0)).abs() < 1e-4);
+
+    // Clicking Weather (`Overcast`) in the Sky panel updates weather while preserving `-14°` night solar.
+    let overcast_pos = rig.button_pos("sky/weather/overcast");
+    rig.click(overcast_pos);
+    let after_panel_weather = cav_render::look::ResolvedLook::of(&cav_render::look::with_scene_look(
+        rig.shell.engine.view(0),
+        rig.shell.engine.spec(),
+    ));
+    assert_eq!(after_panel_weather.weather.unwrap().preset, WeatherPreset::Overcast);
+    assert_eq!(after_panel_weather.solar, Some(initial_solar));
+
+    // Console weather-only command (`sky hazy`) also preserves `-14°` night solar.
+    rig.shell.run("sky hazy").unwrap();
+    let after_console_weather = cav_render::look::ResolvedLook::of(&cav_render::look::with_scene_look(
+        rig.shell.engine.view(0),
+        rig.shell.engine.spec(),
+    ));
+    assert_eq!(after_console_weather.weather.unwrap().preset, WeatherPreset::Hazy);
+    assert_eq!(after_console_weather.solar, Some(initial_solar));
+
+    // Explicitly choosing Midday (`sky midday`) overrides `lighting-plaza`'s `-14°` `look.solar`.
+    rig.shell.run("sky midday").unwrap();
+    let after_midday = cav_render::look::ResolvedLook::of(&cav_render::look::with_scene_look(
+        rig.shell.engine.view(0),
+        rig.shell.engine.spec(),
+    ));
+    assert!(
+        after_midday.solar.unwrap().sun_altitude_deg > 20.0,
+        "explicit `sky midday` must override scene `look.solar`: {:?}",
+        after_midday.solar
+    );
+}
