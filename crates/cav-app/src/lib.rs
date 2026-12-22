@@ -33,6 +33,7 @@ pub mod audio_scene;
 pub mod camera;
 pub mod dialogs;
 pub mod editors;
+pub mod env_audio;
 pub mod first_person;
 pub mod header;
 pub mod headless;
