@@ -3800,6 +3800,29 @@ impl WorldPipelines {
     /// `depth`.
     #[must_use]
     pub fn new(gpu: &Gpu, format: wgpu::TextureFormat, samples: u32, depth: wgpu::TextureFormat) -> Self {
+        Self::new_inner(gpu, format, samples, depth, None)
+    }
+
+    /// Compiles HDR-route world pipelines while sharing `@group(1..=3)` [`wgpu::BindGroupLayout`]
+    /// handles (`light`, `aerial`, `sun_shadow`) from `shared` for strict WebGPU handle identity.
+    #[must_use]
+    pub(crate) fn new_sharing_layouts(
+        &self,
+        gpu: &Gpu,
+        format: wgpu::TextureFormat,
+        samples: u32,
+        depth: wgpu::TextureFormat,
+    ) -> Self {
+        Self::new_inner(gpu, format, samples, depth, Some(self))
+    }
+
+    fn new_inner(
+        gpu: &Gpu,
+        format: wgpu::TextureFormat,
+        samples: u32,
+        depth: wgpu::TextureFormat,
+        shared: Option<&Self>,
+    ) -> Self {
         let device = &gpu.device;
         let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("world"),
@@ -3855,11 +3878,17 @@ impl WorldPipelines {
             256 * 16,
             wgpu::BufferUsages::UNIFORM,
         );
-        let light_layout = crate::light_volume::fetch_layout(device);
-        let light_dummy = crate::light_volume::LightVolume::dummy_group(gpu, &light_layout);
-        let aerial_layout = crate::aerial::fetch_layout(device);
+        let light_layout =
+            shared.map_or_else(|| crate::light_volume::fetch_layout(device), |s| s.light_layout.clone());
+        let light_dummy = shared.map_or_else(
+            || crate::light_volume::LightVolume::dummy_group(gpu, &light_layout),
+            |s| s.light_dummy.clone(),
+        );
+        let aerial_layout =
+            shared.map_or_else(|| crate::aerial::fetch_layout(device), |s| s.aerial_layout.clone());
         let aerial_dummy = crate::aerial::AerialDummy::new(gpu, &aerial_layout);
-        let sun_shadow_layout = crate::sun_shadow::fetch_layout(device);
+        let sun_shadow_layout =
+            shared.map_or_else(|| crate::sun_shadow::fetch_layout(device), |s| s.sun_shadow_layout.clone());
         let sun_shadow_dummy = crate::sun_shadow::SunShadowDummy::new(gpu, &sun_shadow_layout);
         let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("world"),

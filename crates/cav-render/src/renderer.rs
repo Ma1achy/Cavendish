@@ -1145,7 +1145,7 @@ impl Renderer {
             line: make("line, hdr", "vs_line", "fs_line", Some(&line_buffer)),
             ground: make("ground, hdr", "vs_ground", "fs_ground", None),
             rig: self.rig.make_hdr_pipeline(gpu, self.samples, self.depth_format, crate::hdr::HDR_FORMAT),
-            world: crate::world::WorldPipelines::new(
+            world: self.world.new_sharing_layouts(
                 gpu,
                 crate::hdr::HDR_FORMAT,
                 self.samples,
