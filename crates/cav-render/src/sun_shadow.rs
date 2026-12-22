@@ -3180,14 +3180,14 @@ mod tests {
         let leaves = (0..16u32)
             .map(|z| Leaf { key: morton::encode([4, 4, z]), level: 0, count: 1, material: 0 })
             .collect();
-        frame.chunks.insert(k_new, Arc::new(ChunkCells { key: k_new, leaves, palette: vec![1] }));
+        frame.chunks_mut().insert(k_new, Arc::new(ChunkCells { key: k_new, leaves, palette: vec![1] }));
         frame.revision = 2;
         let target2 = [3.25, 2.75, 0.25];
         windows.sync_world_frame(&frame, target2, 40.0, false);
         check_parity(&windows, target2, "post-patch-add");
 
         // Incremental patch 2: remove `k_new` chunk (`(1, 1, 0)`) and pan across empty space; verify macro bits clear.
-        frame.chunks.remove(&k_new);
+        frame.chunks_mut().remove(&k_new);
         frame.revision = 3;
         let target3 = [6.5, 6.0, 0.25];
         windows.sync_world_frame(&frame, target3, 40.0, false);
@@ -3347,8 +3347,8 @@ mod tests {
                 grid: Some(world.grid),
                 ring: cav_sim::world::clipmap::ring(world_spec.lod.error_px),
                 levels: 2,
-                chunks,
-                bricks,
+                chunks: Arc::new(chunks),
+                bricks: Arc::new(bricks),
                 world: world_spec.hash(),
                 revision: 1,
                 ..WorldFrame::default()
