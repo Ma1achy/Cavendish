@@ -6,7 +6,7 @@
 //! height snapping (`ground_offset_m`), yaw rotation, uniform scale, and per-instance `palette`
 //! material overrides.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 
 use cav_core::prefab::{
@@ -683,35 +683,33 @@ fn resolve_material(
     instance_palette: &BTreeMap<String, String>,
     prefab_palette: &BTreeMap<String, String>,
     materials: &[MaterialSpec],
-    at: &str,
+    make_at: &dyn Fn() -> String,
+    part_idx: usize,
 ) -> Result<u8, SpecError> {
     if cutout {
         return Ok(0);
     }
     let resolved =
         instance_palette.get(slot).or_else(|| prefab_palette.get(slot)).map_or(slot, String::as_str);
-    let idx = materials
-        .iter()
-        .position(|m| m.label == resolved)
-        .ok_or_else(|| SpecError(format!("{at}: unknown material `{resolved}` (from slot `{slot}`)")))?;
+    let idx = materials.iter().position(|m| m.label == resolved).ok_or_else(|| {
+        SpecError(format!(
+            "{}.parts[{part_idx}]: unknown material `{resolved}` (from slot `{slot}`)",
+            make_at()
+        ))
+    })?;
     Ok(idx as u8)
 }
 
-/// Compiles a [`PrefabSpec`] with per-instance `palette` overrides against `materials`.
-///
-/// # Errors
-/// When any non-cutout material slot does not resolve to a material in `materials`.
-pub fn compile_prefab(
+fn compile_prefab_lazy(
     spec: &PrefabSpec,
     instance_palette: &BTreeMap<String, String>,
     materials: &[MaterialSpec],
-    at: &str,
+    make_at: &dyn Fn() -> String,
 ) -> Result<CompiledPrefab, SpecError> {
     let mut parts = Vec::with_capacity(spec.parts.len());
     for (i, part) in spec.parts.iter().enumerate() {
-        let p_at = format!("{at}.parts[{i}]");
         let res_mat = |slot: &str, cutout: bool| {
-            resolve_material(slot, cutout, instance_palette, &spec.palette, materials, &p_at)
+            resolve_material(slot, cutout, instance_palette, &spec.palette, materials, make_at, i)
         };
         let compiled = match part {
             PrefabPart::Cuboid { min, max, material, cutout, sway } => CompiledPrefabPart::cuboid(
@@ -776,6 +774,44 @@ pub fn compile_prefab(
     Ok(CompiledPrefab::new(parts))
 }
 
+fn validate_prefab_materials(
+    spec: &PrefabSpec,
+    instance_palette: &BTreeMap<String, String>,
+    materials: &[MaterialSpec],
+    make_at: &dyn Fn() -> String,
+) -> Result<(), SpecError> {
+    for (i, part) in spec.parts.iter().enumerate() {
+        let res_mat = |slot: &str, cutout: bool| {
+            resolve_material(slot, cutout, instance_palette, &spec.palette, materials, make_at, i).map(|_| ())
+        };
+        match part {
+            PrefabPart::Cuboid { material, cutout, .. }
+            | PrefabPart::RotatedBox { material, cutout, .. }
+            | PrefabPart::Cylinder { material, cutout, .. }
+            | PrefabPart::Ellipsoid { material, cutout, .. } => res_mat(material, *cutout)?,
+            PrefabPart::BoatHull { hull_material, trim_material, deck_material, cutout, .. } => {
+                res_mat(hull_material, *cutout)?;
+                res_mat(trim_material, *cutout)?;
+                res_mat(deck_material, *cutout)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Compiles a [`PrefabSpec`] with per-instance `palette` overrides against `materials`.
+///
+/// # Errors
+/// When any non-cutout material slot does not resolve to a material in `materials`.
+pub fn compile_prefab(
+    spec: &PrefabSpec,
+    instance_palette: &BTreeMap<String, String>,
+    materials: &[MaterialSpec],
+    at: &str,
+) -> Result<CompiledPrefab, SpecError> {
+    compile_prefab_lazy(spec, instance_palette, materials, &|| at.to_string())
+}
+
 /// Validates all `prefabs` and `instances` of a [`super::WorldSpec`].
 ///
 /// # Errors
@@ -797,25 +833,38 @@ pub fn validate_world_prefabs(
             instances.len()
         )));
     }
-    let mut cache: BTreeMap<String, PrefabSpec> = BTreeMap::new();
+    let mut spec_cache: HashMap<&str, PrefabSpec> = HashMap::new();
+    let mut compiled_cache: HashSet<(&str, &BTreeMap<String, String>)> = HashSet::new();
     for (n, inst) in instances.iter().enumerate() {
-        let at = format!("world.instances[{n}]");
-        crate::spec::short(&format!("{at}.label"), &inst.label, limits::LABEL)?;
-        crate::spec::finite(&format!("{at}.position"), &inst.position)?;
-        if let Some(off) = inst.ground_offset_m {
-            crate::spec::finite(&format!("{at}.ground_offset_m"), &[off])?;
+        if inst.label.chars().count() > limits::LABEL {
+            return crate::spec::short(&format!("world.instances[{n}].label"), &inst.label, limits::LABEL);
         }
-        crate::spec::finite(&format!("{at}.yaw_deg"), &[inst.yaw_deg])?;
-        crate::spec::within(&format!("{at}.scale"), inst.scale, (0.01, 100.0))?;
-        let prefab_spec = if let Some(cached) = cache.get(&inst.prefab) {
-            cached.clone()
-        } else {
-            let loaded =
-                load_prefab(&inst.prefab, prefabs).map_err(|e| SpecError(format!("{at}.prefab: {}", e.0)))?;
-            cache.insert(inst.prefab.clone(), loaded.clone());
-            loaded
-        };
-        compile_prefab(&prefab_spec, &inst.palette, materials, &at)?;
+        if inst.position.iter().any(|v| !(v.is_finite() && v.abs() <= limits::POSITION)) {
+            return crate::spec::finite(&format!("world.instances[{n}].position"), &inst.position);
+        }
+        if let Some(off) = inst.ground_offset_m
+            && !(off.is_finite() && off.abs() <= limits::POSITION)
+        {
+            return crate::spec::finite(&format!("world.instances[{n}].ground_offset_m"), &[off]);
+        }
+        if !(inst.yaw_deg.is_finite() && inst.yaw_deg.abs() <= limits::POSITION) {
+            return crate::spec::finite(&format!("world.instances[{n}].yaw_deg"), &[inst.yaw_deg]);
+        }
+        if !(inst.scale.is_finite() && (0.01..=100.0).contains(&inst.scale)) {
+            return crate::spec::within(&format!("world.instances[{n}].scale"), inst.scale, (0.01, 100.0));
+        }
+        let prefab_name = inst.prefab.as_str();
+        if !spec_cache.contains_key(prefab_name) {
+            let loaded = load_prefab(prefab_name, prefabs)
+                .map_err(|e| SpecError(format!("world.instances[{n}].prefab: {}", e.0)))?;
+            spec_cache.insert(prefab_name, loaded);
+        }
+        if compiled_cache.insert((prefab_name, &inst.palette)) {
+            let prefab_spec = &spec_cache[prefab_name];
+            validate_prefab_materials(prefab_spec, &inst.palette, materials, &|| {
+                format!("world.instances[{n}]")
+            })?;
+        }
     }
     Ok(())
 }
@@ -832,18 +881,27 @@ pub fn build_world_prefab_index(
     if instances.is_empty() {
         return None;
     }
+    type CompiledPrefabKey<'a> = (&'a str, &'a BTreeMap<String, String>);
+    let mut spec_cache: HashMap<&str, Option<PrefabSpec>> = HashMap::new();
+    let mut compiled_cache: HashMap<CompiledPrefabKey<'_>, Option<Arc<CompiledPrefab>>> = HashMap::new();
     let mut compiled = Vec::with_capacity(instances.len());
     for (n, inst) in instances.iter().enumerate() {
-        let Ok(spec) = load_prefab(&inst.prefab, prefabs) else { continue };
-        let Ok(cp) = compile_prefab(&spec, &inst.palette, materials, &format!("world.instances[{n}]")) else {
-            continue;
-        };
+        let prefab_name = inst.prefab.as_str();
+        let spec_opt =
+            spec_cache.entry(prefab_name).or_insert_with(|| load_prefab(prefab_name, prefabs).ok());
+        let Some(spec) = spec_opt.as_ref() else { continue };
+        let cp_opt = compiled_cache.entry((prefab_name, &inst.palette)).or_insert_with(|| {
+            compile_prefab_lazy(spec, &inst.palette, materials, &|| format!("world.instances[{n}]"))
+                .ok()
+                .map(Arc::new)
+        });
+        let Some(cp) = cp_opt.as_ref() else { continue };
         let z = match inst.ground_offset_m {
             Some(off) => sample_ground(inst.position[0], inst.position[1]).unwrap_or(inst.position[2]) + off,
             None => inst.position[2],
         };
         let pos = [inst.position[0], inst.position[1], z];
-        compiled.push(Arc::new(PrefabInstanceSolid::new(Arc::new(cp), pos, inst.yaw_deg, inst.scale)));
+        compiled.push(Arc::new(PrefabInstanceSolid::new(Arc::clone(cp), pos, inst.yaw_deg, inst.scale)));
     }
     if compiled.is_empty() { None } else { Some(Arc::new(PrefabSpatialIndex::new(compiled))) }
 }

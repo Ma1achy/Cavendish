@@ -1581,3 +1581,114 @@ fn eval_box_encloses_eval_and_is_tight_on_warped_ridged() {
         Cover::Outside
     );
 }
+
+#[test]
+fn prefab_cover_inside_eval_cache_and_cutout_parity() {
+    use crate::prefab::{
+        CompiledPrefab, CompiledPrefabPart, PrefabInstanceSolid, PrefabMaterialSolid, PrefabSpatialIndex,
+    };
+    use crate::voxel::world::{ChunkCells, brick_of_pieces};
+
+    // Prefab A: solid wall cuboid + carved doorway cutout + 35-deg rotated roof + second material trim.
+    let prefab_a = Arc::new(CompiledPrefab::new(vec![
+        CompiledPrefabPart::cuboid([-4.0, -4.0, 0.0], [4.0, 4.0, 4.0], 1, false, None),
+        CompiledPrefabPart::cuboid([-1.0, -4.5, 0.0], [1.0, -1.5, 2.5], 1, true, None),
+        CompiledPrefabPart::cuboid([1.5, 1.5, 1.0], [3.5, 3.5, 3.0], 2, false, None),
+        CompiledPrefabPart::rotated_box([0.0, 0.0, 6.0], [6.0, 6.0, 2.0], [0.0, 0.0, 35.0], 3, false, None),
+    ]));
+    // Prefab B: overlapping cuboid placed ahead in precedence order.
+    let prefab_b = Arc::new(CompiledPrefab::new(vec![CompiledPrefabPart::cuboid(
+        [-2.0, -2.0, 0.5],
+        [2.0, 2.0, 3.5],
+        4,
+        false,
+        None,
+    )]));
+
+    let inst_b = Arc::new(PrefabInstanceSolid::new(Arc::clone(&prefab_b), [3.0, 3.0, 0.0], 0.0, 1.0));
+    let inst_a_aligned =
+        Arc::new(PrefabInstanceSolid::new(Arc::clone(&prefab_a), [0.0, 0.0, 0.0], 90.0, 1.0));
+    let inst_a_rotated =
+        Arc::new(PrefabInstanceSolid::new(Arc::clone(&prefab_a), [20.0, 0.0, 0.0], 37.0, 1.25));
+
+    let index = Arc::new(PrefabSpatialIndex::new(vec![
+        Arc::clone(&inst_b),
+        Arc::clone(&inst_a_aligned),
+        Arc::clone(&inst_a_rotated),
+    ]));
+
+    let chunk_box = Aabb::new(Vec3::new(-6.0, -6.0, 0.0), Vec3::new(10.0, 10.0, 10.0));
+    let local_slices = index.local_slices(&chunk_box);
+    let mat1_local = &local_slices.iter().find(|(_, m)| *m == 1).unwrap().0;
+
+    // 1. Exact Cover::Inside strictly inside solid part away from cutouts, other materials, and inst_b.
+    assert_eq!(
+        mat1_local.cover(&Aabb::new(Vec3::new(-3.0, -3.0, 0.5), Vec3::new(-1.5, -1.5, 2.0))),
+        Cover::Inside
+    );
+    // 2. Cutout doorway must report Outside when wholly inside, Mixed across boundary.
+    assert_eq!(
+        mat1_local.cover(&Aabb::new(Vec3::new(2.0, -0.5, 0.5), Vec3::new(3.5, 0.5, 2.0))),
+        Cover::Outside
+    );
+    // 3. Box overlapping inst_b (higher precedence material 4) must NOT claim Cover::Inside for mat 1.
+    assert_eq!(
+        mat1_local.cover(&Aabb::new(Vec3::new(1.5, 1.5, 1.0), Vec3::new(2.5, 2.5, 2.0))),
+        Cover::Mixed
+    );
+    // 4. Rotated yaw=37 deg roof at (20, 0, 0), scale=1.25: box strictly inside roof core is Cover::Inside.
+    let rot_box = Aabb::new(Vec3::new(14.0, -6.0, 0.0), Vec3::new(26.0, 6.0, 10.0));
+    let rot_slices = index.local_slices(&rot_box);
+    let mat3_rot = &rot_slices.iter().find(|(_, m)| *m == 3).unwrap().0;
+    assert_eq!(
+        mat3_rot.cover(&Aabb::new(Vec3::new(19.2, -0.8, 6.6), Vec3::new(20.8, 0.8, 8.2))),
+        Cover::Inside
+    );
+
+    // 5. Point-eval TLS cache + Cover::Inside L0 chunk parity vs brute-force eval_at.
+    let grid = WorldGrid { origin: Vec3::ZERO, pitch: 0.5, supersample: 1 };
+    let key = ChunkKey::new(0, 0, 0);
+    let cbox = grid.chunk_box(key).grown(grid.pitch * 2.0);
+    let slices = index.local_slices(&cbox);
+    let pieces: Vec<Piece<'_>> = slices.iter().map(|(s, m)| Piece { solid: s, material: *m }).collect();
+    let chunk = Generator::voxelise_pieces(&pieces, &grid, key).unwrap().expect("non-empty chunk");
+    let got_mats = ChunkCells::of(&chunk).materials();
+
+    let mut brute_mats = vec![0u8; crate::voxel::world::CHUNK_CELLS];
+    for z in 0..crate::voxel::world::CHUNK_SIDE {
+        for y in 0..crate::voxel::world::CHUNK_SIDE {
+            for x in 0..crate::voxel::world::CHUNK_SIDE {
+                let p = Vec3::new(
+                    sample_coordinate(grid.origin.x, grid.pitch, i64::from(x), 0, 1),
+                    sample_coordinate(grid.origin.y, grid.pitch, i64::from(y), 0, 1),
+                    sample_coordinate(grid.origin.z, grid.pitch, i64::from(z), 0, 1),
+                );
+                // Force uncached local evaluation directly per instance to verify cache + Cover::Inside.
+                let mut hit_mat = None;
+                for inst in index.instances() {
+                    let lp = inst.world_to_local(p);
+                    if let Some((m, _)) = inst.compiled().eval_local(lp) {
+                        // Also assert TLS cached eval_world matches bit-for-bit twice in a row.
+                        assert_eq!(inst.eval_world(p).map(|(cm, _)| cm), Some(m));
+                        assert_eq!(inst.eval_world(p).map(|(cm, _)| cm), Some(m));
+                        hit_mat = Some(m);
+                        break;
+                    }
+                    assert_eq!(inst.eval_world(p), None);
+                }
+                if let Some(m) = hit_mat {
+                    brute_mats[crate::voxel::world::cell_index([x, y, z])] = m.saturating_add(1);
+                }
+            }
+        }
+    }
+    assert_eq!(got_mats, brute_mats, "L0 chunk with Cover::Inside + TLS cache must match brute-force");
+
+    // 6. Coarse L1 brick parity with PrefabMaterialSolid::slices.
+    let global_slices = PrefabMaterialSolid::slices(&index);
+    let global_pieces: Vec<Piece<'_>> =
+        global_slices.iter().map(|(s, m)| Piece { solid: s, material: *m }).collect();
+    let brick = brick_of_pieces(&global_pieces, &grid, 1, ChunkKey::new(0, 0, 0)).expect("L1 brick");
+    assert_ne!(brick.mask, 0);
+    assert!(!brick.cells.leaves.is_empty());
+}

@@ -3620,15 +3620,33 @@ impl PartialEq for LayerSolid {
     }
 }
 
+type SurfaceCompileEntry = (Expr, (f64, f64), f64, Arc<CompiledExpr>);
+
 impl LayerSolid {
     /// The layer `layer` of a recipe with seed `seed`.
     #[must_use]
     pub fn new(layer: Layer, seed: u64) -> Self {
+        Self::new_with_surface_cache(layer, seed, &mut Vec::new())
+    }
+
+    fn new_with_surface_cache(layer: Layer, seed: u64, surface_cache: &mut Vec<SurfaceCompileEntry>) -> Self {
+        let lookup_or_compile =
+            |expr: &Expr, cache: &mut Vec<SurfaceCompileEntry>| -> ((f64, f64), f64, Arc<CompiledExpr>) {
+                if let Some((_, range, rounding, compiled)) = cache.iter().find(|(e, _, _, _)| e == expr) {
+                    return (*range, *rounding, Arc::clone(compiled));
+                }
+                let c = expr.summary();
+                let range = (c.lo, c.hi);
+                let rounding = c.rounding;
+                let compiled = Arc::new(expr.compile());
+                cache.push((expr.clone(), range, rounding, Arc::clone(&compiled)));
+                (range, rounding, compiled)
+            };
         let (range, rounding, compiled, forest) = match &layer {
             Layer::Slab { .. } | Layer::Structure { .. } => ((0.0, 0.0), 0.0, None, None),
             Layer::HeightField { height, .. } => {
-                let c = height.summary();
-                ((c.lo, c.hi), c.rounding, Some(Arc::new(height.compile())), None)
+                let (range, rounding, compiled) = lookup_or_compile(height, surface_cache);
+                (range, rounding, Some(compiled), None)
             }
             Layer::Forest {
                 bark_material,
@@ -3648,10 +3666,14 @@ impl LayerSolid {
             } => {
                 let shade = foliage_shade_material.filter(|&m| m != *foliage_material);
                 let tip = foliage_tip_material.filter(|&m| m != *foliage_material);
-                let eval = Arc::new(ForestEvaluator::new(
+                let (range, rounding, surface_compiled) = lookup_or_compile(surface, surface_cache);
+                let s_bounds = (range.0 - 2.0 * rounding, range.1 + 2.0 * rounding);
+                let eval = Arc::new(ForestEvaluator::with_compiled_surface(
                     *lo,
                     *hi,
                     surface.clone(),
+                    s_bounds,
+                    surface_compiled,
                     *density_per_ha,
                     *min_elevation,
                     *max_elevation,
@@ -3720,6 +3742,12 @@ impl LayerSolid {
             Layer::Forest { .. } => self.forest.as_ref().expect("forest").wood.eval.cover(b),
             _ => self.cover(b),
         }
+    }
+
+    /// The underlying [`Layer`] specification.
+    #[must_use]
+    pub const fn layer(&self) -> &Layer {
+        &self.layer
     }
 
     /// The world material.
@@ -3973,8 +4001,12 @@ impl Generator {
     /// When the recipe is out of bounds ([`Recipe::validate`]).
     pub fn new(recipe: &Recipe) -> Result<Self, VoxelError> {
         recipe.validate()?;
-        let mut solids: Vec<LayerSolid> =
-            recipe.layers.iter().map(|l| LayerSolid::new(l.clone(), recipe.seed)).collect();
+        let mut surface_cache = Vec::new();
+        let mut solids: Vec<LayerSolid> = recipe
+            .layers
+            .iter()
+            .map(|l| LayerSolid::new_with_surface_cache(l.clone(), recipe.seed, &mut surface_cache))
+            .collect();
         let hf_indices: Vec<usize> = solids
             .iter()
             .enumerate()

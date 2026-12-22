@@ -939,8 +939,20 @@ impl CachedTree {
         for b in &self.apex_boughs[..self.apex_count] {
             tone = merge_tone(
                 tone,
-                in_noisy_bough_toned(p, b.c, b.r, self.wavelength, self.amp, self.noise_seed, crown_frac_z),
+                in_noisy_bough_toned_if_above(
+                    p,
+                    b.c,
+                    b.r,
+                    self.wavelength,
+                    self.amp,
+                    self.noise_seed,
+                    crown_frac_z,
+                    tone,
+                ),
             );
+            if tone == Some(FoliageTone::Tip) {
+                return tone;
+            }
         }
         for br in &self.branch_boughs {
             if lx < br.min[0]
@@ -955,7 +967,7 @@ impl CachedTree {
             for b in &self.boughs[br.start..br.start + br.len] {
                 tone = merge_tone(
                     tone,
-                    in_noisy_bough_toned(
+                    in_noisy_bough_toned_if_above(
                         p,
                         b.c,
                         b.r,
@@ -963,11 +975,12 @@ impl CachedTree {
                         self.amp,
                         self.noise_seed,
                         crown_frac_z,
+                        tone,
                     ),
                 );
-            }
-            if tone == Some(FoliageTone::Tip) {
-                return tone;
+                if tone == Some(FoliageTone::Tip) {
+                    return tone;
+                }
             }
         }
         tone
@@ -1128,10 +1141,48 @@ impl ForestEvaluator {
         foliage_shade_material: Option<u8>,
         foliage_tip_material: Option<u8>,
     ) -> Self {
-        let cell_m = (10_000.0 / density_per_ha.max(1.0e-3)).sqrt();
         let summary = surface.summary();
-        let s_lo = summary.lo - 2.0 * summary.rounding;
-        let s_hi = summary.hi + 2.0 * summary.rounding;
+        let s_bounds = (summary.lo - 2.0 * summary.rounding, summary.hi + 2.0 * summary.rounding);
+        let surface_compiled = Arc::new(surface.compile());
+        Self::with_compiled_surface(
+            lo,
+            hi,
+            surface,
+            s_bounds,
+            surface_compiled,
+            density_per_ha,
+            min_elevation,
+            max_elevation,
+            max_slope,
+            size_weights,
+            species,
+            surface_seed,
+            seed,
+            foliage_shade_material,
+            foliage_tip_material,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn with_compiled_surface(
+        lo: [f64; 2],
+        hi: [f64; 2],
+        surface: Expr,
+        surface_bounds: (f64, f64),
+        surface_compiled: Arc<CompiledExpr>,
+        density_per_ha: f64,
+        min_elevation: f64,
+        max_elevation: f64,
+        max_slope: f64,
+        size_weights: [f64; 3],
+        species: Vec<ForestSpecies>,
+        surface_seed: u64,
+        seed: u64,
+        foliage_shade_material: Option<u8>,
+        foliage_tip_material: Option<u8>,
+    ) -> Self {
+        let cell_m = (10_000.0 / density_per_ha.max(1.0e-3)).sqrt();
+        let (s_lo, s_hi) = surface_bounds;
         let z_base_lo = s_lo.max(min_elevation);
         let z_base_hi = s_hi.min(max_elevation);
         let has_valid_z = z_base_lo <= z_base_hi;
@@ -1159,7 +1210,6 @@ impl ForestEvaluator {
                 max_h = max_h.max(h + pad);
             }
         }
-        let surface_compiled = Arc::new(surface.compile());
         Self {
             forest_id: NEXT_FOREST_ID.fetch_add(1, Ordering::Relaxed),
             lo,
@@ -1712,6 +1762,10 @@ fn bough_overlaps_box(lmin: [f64; 3], lmax: [f64; 3], c: [f64; 3], r: [f64; 3], 
     } else {
         0.0
     };
+    let dx2 = dx * dx;
+    if dx2 > max_lim2 {
+        return false;
+    }
     let dy = if lmin[1] > c[1] {
         (lmin[1] - c[1]) / r[1]
     } else if lmax[1] < c[1] {
@@ -1719,6 +1773,10 @@ fn bough_overlaps_box(lmin: [f64; 3], lmax: [f64; 3], c: [f64; 3], r: [f64; 3], 
     } else {
         0.0
     };
+    let dxy2 = dx2 + dy * dy;
+    if dxy2 > max_lim2 {
+        return false;
+    }
     let dz = if lmin[2] > c[2] {
         (lmin[2] - c[2]) / r[2]
     } else if lmax[2] < c[2] {
@@ -1726,7 +1784,7 @@ fn bough_overlaps_box(lmin: [f64; 3], lmax: [f64; 3], c: [f64; 3], r: [f64; 3], 
     } else {
         0.0
     };
-    dx * dx + dy * dy + dz * dz <= max_lim2
+    dxy2 + dz * dz <= max_lim2
 }
 
 fn pick_species(species: &[ForestSpecies], u: f64) -> Option<ForestSpecies> {
@@ -1851,8 +1909,10 @@ fn in_noisy_bough_hit(p: [f64; 3], c: [f64; 3], r: [f64; 3], wavelength: f64, am
 /// Ellipsoid bough centred at `c` with semi-axes `r`, modulated along its boundary by smooth 3-D
 /// lattice value noise (`0.5..2.0 m` wavelength). Evaluating the noise on the radial boundary
 /// projection keeps every bough strictly star-convex around `c`, preventing detached leaf dust.
-/// Returns `Some(FoliageTone)` for multi-tone depth (`Shade` core/underside, `Mid`, `Tip` sunlit).
-fn in_noisy_bough_toned(
+/// Returns `Some(FoliageTone)` only when the resulting tone can strictly improve `cur_tone`.
+#[allow(clippy::too_many_arguments)]
+#[inline]
+fn in_noisy_bough_toned_if_above(
     p: [f64; 3],
     c: [f64; 3],
     r: [f64; 3],
@@ -1860,10 +1920,17 @@ fn in_noisy_bough_toned(
     amp: f64,
     seed: u64,
     crown_frac_z: f64,
+    cur_tone: Option<FoliageTone>,
 ) -> Option<FoliageTone> {
+    let dz = (p[2] - c[2]) / r[2];
+    if cur_tone.is_some() && (dz < -0.22 || (crown_frac_z < 0.35 && dz < 0.05)) {
+        return None;
+    }
+    if cur_tone == Some(FoliageTone::Mid) && dz <= 0.10 && (crown_frac_z <= 0.78 || dz <= -0.02) {
+        return None;
+    }
     let dx = (p[0] - c[0]) / r[0];
     let dy = (p[1] - c[1]) / r[1];
-    let dz = (p[2] - c[2]) / r[2];
     let d2 = dx * dx + dy * dy + dz * dz;
     let max_lim = 1.0 + amp;
     if d2 > max_lim * max_lim {
@@ -1895,6 +1962,20 @@ fn in_noisy_bough_toned(
         FoliageTone::Mid
     };
     Some(tone)
+}
+
+#[allow(clippy::too_many_arguments)]
+#[inline]
+fn in_noisy_bough_toned(
+    p: [f64; 3],
+    c: [f64; 3],
+    r: [f64; 3],
+    wavelength: f64,
+    amp: f64,
+    seed: u64,
+    crown_frac_z: f64,
+) -> Option<FoliageTone> {
+    in_noisy_bough_toned_if_above(p, c, r, wavelength, amp, seed, crown_frac_z, None)
 }
 
 fn merge_tone(cur: Option<FoliageTone>, next: Option<FoliageTone>) -> Option<FoliageTone> {
