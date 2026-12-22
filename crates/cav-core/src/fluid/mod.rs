@@ -20,10 +20,15 @@
 //! - Differentially heated square cavity benchmark (`heated_cavity` / [`cavity`]) validated against
 //!   de Vahl Davis (1983) and Hortmann, Peric & Scheuerer (1990).
 //! - 2:1 balanced Morton octree grid with conservative level transfers (`TASK-S9-01`, [`octree`]).
+//! - Well-balanced buoyancy and Multigrid-PCG pressure projection on 2:1 balanced octrees
+//!   (`TASK-S9-02`, [`octree_projection`]).
+//! - Goal-oriented adaptive refinement by tower response (`TASK-S9-03`, [`octree_refine`]).
 
 pub mod cavity;
 pub mod gravity;
 pub mod octree;
+pub mod octree_projection;
+pub mod octree_refine;
 mod pressure;
 pub mod response;
 pub mod stamp;
@@ -47,6 +52,17 @@ pub use octree::{
     BalanceRule, CoarseSide, CoarsenResult, FaceAxis, FaceKind, FaceNeighbour, MAX_OCTREE_LEAVES,
     MAX_OCTREE_LEVEL, OctreeControl, OctreeDims, OctreeFace, OctreeFaces, OctreeGrid, OctreeIndexTable,
     OctreeLeaf, OctreePackedGpu, RefinementRegion, TJunctionFace,
+};
+pub use octree_projection::{
+    DomainPressureBcs, HydrostaticReference, OctreeFluidParams, OctreeFluidState, OctreeMgHierarchy,
+    OctreePoissonOperator, OctreePressureBc, OctreeProjectionControl, OctreeSolidMask, OctreeSolverKind,
+    OctreeStepReport, UniformMacVelocities,
+};
+pub use octree_refine::{
+    GoalIndicatorBreakdown, GoalRefinementConfig, GoalRefinementControl, GoalRefinementReport,
+    MultiTowerResponseMap, OctreeContributionMap, OctreeResponseMap, ResponseCombineMode,
+    build_goal_oriented_grid_for_field, compute_goal_indicators, compute_goal_indicators_with_solid,
+    regrid_fluid_state_by_response,
 };
 pub use pressure::{MultigridLevel, PressureStats};
 pub use response::{

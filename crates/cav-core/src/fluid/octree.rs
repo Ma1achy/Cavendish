@@ -686,6 +686,27 @@ impl OctreeGrid {
         Self { dims, rule, control, leaves, table }
     }
 
+    /// Wraps pre-sorted, 2:1 balanced octree leaves into an [`OctreeGrid`].
+    #[must_use]
+    pub(crate) fn from_balanced_leaves(
+        dims: OctreeDims,
+        rule: BalanceRule,
+        control: OctreeControl,
+        leaves: Vec<OctreeLeaf>,
+    ) -> Self {
+        debug_assert!(
+            leaves.windows(2).all(|w| w[0].key < w[1].key),
+            "OctreeGrid::from_balanced_leaves requires strictly Morton-sorted leaves"
+        );
+        let table = OctreeIndexTable::from_leaves(&leaves);
+        let grid = Self { dims, rule, control, leaves, table };
+        debug_assert!(
+            control == OctreeControl::SkipBalanceControl || grid.check_balanced().is_ok(),
+            "OctreeGrid::from_balanced_leaves requires 2:1 balanced leaves"
+        );
+        grid
+    }
+
     /// Constructs a uniform octree where every leaf sits at `level in 0..=dims.max_level`.
     ///
     /// # Errors
@@ -2116,7 +2137,7 @@ fn restrict_siblings(child_vals: &[f64], child_vf: Option<&[f64]>, control: Octr
 }
 
 /// Solves 3x3 weighted normal equations `(sum w d d^T) g = sum w d df` via partial pivoting.
-fn solve_linear_gradient(samples: &[(Vec3, f64)]) -> Vec3 {
+pub(super) fn solve_linear_gradient(samples: &[(Vec3, f64)]) -> Vec3 {
     let mut a = [[0.0_f64; 3]; 3];
     let mut b = [0.0_f64; 3];
     for &(d, df) in samples {

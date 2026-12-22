@@ -986,7 +986,7 @@ impl TemporalContributionMap {
     }
 }
 
-fn collect_flight_nodes(instrument: &Instrument, breaks: &[f64]) -> Vec<(f64, f64, f64, f64)> {
+pub(super) fn collect_flight_nodes(instrument: &Instrument, breaks: &[f64]) -> Vec<(f64, f64, f64, f64)> {
     let mut nodes = Vec::new();
     Reader::new(*instrument).visit(0, breaks, &mut |n| {
         nodes.push((n.tau, n.weight, n.lower, n.upper));
@@ -1021,7 +1021,7 @@ fn eval_node_difference(
     cube_difference_paired(1.0, side, [-at.x, -at.y], below, above, gap)
 }
 
-fn eval_cell_response(
+pub(super) fn eval_cell_response(
     centre: Vec3,
     side: f64,
     tower: Vec3,
