@@ -102,8 +102,8 @@ fn small_world_frame(spec: &SceneSpec) -> WorldFrame {
         ring: ring(world_spec.lod.error_px),
         levels: 2,
         extent: world.extent(),
-        chunks,
-        bricks,
+        chunks: Arc::new(chunks),
+        bricks: Arc::new(bricks),
         world: world_spec.hash(),
         pending: 0,
         waiting: HashSet::new(),
@@ -150,7 +150,7 @@ fn flat_ground_and_wall_frame(with_wall: bool) -> WorldFrame {
         ring: 16,
         levels: 1,
         world: 888,
-        chunks,
+        chunks: Arc::new(chunks),
         ..WorldFrame::default()
     }
 }

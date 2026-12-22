@@ -684,12 +684,20 @@ fn ls_in(root: &Value, whole: &Value, path: &str) -> Result<Vec<Entry>, String> 
     Ok(out)
 }
 
+/// The field at `path` of a pre-serialised scene JSON `whole`, described.
+///
+/// # Errors
+/// When there is no such field, or it lies inside a part the scene does not have.
+pub fn entry_from_value(whole: &Value, path: &str) -> Result<Entry, String> {
+    entry_in(SceneSpec::schema_ref(), whole, path)
+}
+
 /// The field at `path` of `spec`, described.
 ///
 /// # Errors
 /// When there is no such field, or it lies inside a part the scene does not have.
 pub fn entry(spec: &SceneSpec, path: &str) -> Result<Entry, String> {
-    entry_in(SceneSpec::schema_ref(), &spec.to_value(), path)
+    entry_from_value(&spec.to_value(), path)
 }
 
 /// What is directly inside the field at `path` of `spec`: a struct's fields in the order they are
@@ -702,22 +710,20 @@ pub fn ls(spec: &SceneSpec, path: &str) -> Result<Vec<Entry>, String> {
     ls_in(SceneSpec::schema_ref(), &spec.to_value(), path)
 }
 
-/// Every field of `spec` under `path` that holds one value (a number, a vector, text, a flag, a
-/// plain choice), depth first, in `ls` order: what the property editors show for a selection.
-/// At most `limit` of them: a list of a thousand bodies is not a panel. The scene is turned
-/// into a value once, however many fields there are.
+/// Every field under `path` in a pre-serialised scene JSON `whole` that holds one value (a number,
+/// a vector, text, a flag, a plain choice), depth first, in `ls` order. At most `limit` of them.
 ///
 /// # Errors
-/// As [`entry`].
-pub fn leaves(spec: &SceneSpec, path: &str, limit: usize) -> Result<Vec<Entry>, String> {
-    let (root, whole) = (SceneSpec::schema_ref(), spec.to_value());
+/// As [`entry_from_value`].
+pub fn leaves_from_value(whole: &Value, path: &str, limit: usize) -> Result<Vec<Entry>, String> {
+    let root = SceneSpec::schema_ref();
     let mut out = Vec::new();
     let mut stack = vec![path.to_owned()];
     while let Some(at) = stack.pop() {
         if out.len() >= limit {
             break;
         }
-        let own = entry_in(root, &whole, &at)?;
+        let own = entry_in(root, whole, &at)?;
         let plain_choice = matches!(own.kind, Kind::Choice(_)) && !own.value.is_object();
         if own.kind.is_leaf() || plain_choice || own.value.is_null() || own.whole {
             out.push(own);
@@ -727,7 +733,7 @@ pub fn leaves(spec: &SceneSpec, path: &str, limit: usize) -> Result<Vec<Entry>, 
         if matches!(own.kind, Kind::Choice(_)) {
             out.push(own);
         }
-        let mut inside = ls_in(root, &whole, &at)?;
+        let mut inside = ls_in(root, whole, &at)?;
         // An empty list (a body's parts before it has any) holds nothing but itself: it is shown
         // as itself, once (walked again it would never end).
         if inside.len() == 1 && inside[0].path == at {
@@ -737,6 +743,17 @@ pub fn leaves(spec: &SceneSpec, path: &str, limit: usize) -> Result<Vec<Entry>, 
         stack.extend(inside.into_iter().rev().map(|child| child.path));
     }
     Ok(out)
+}
+
+/// Every field of `spec` under `path` that holds one value (a number, a vector, text, a flag, a
+/// plain choice), depth first, in `ls` order: what the property editors show for a selection.
+/// At most `limit` of them: a list of a thousand bodies is not a panel. The scene is turned
+/// into a value once, however many fields there are.
+///
+/// # Errors
+/// As [`entry`].
+pub fn leaves(spec: &SceneSpec, path: &str, limit: usize) -> Result<Vec<Entry>, String> {
+    leaves_from_value(&spec.to_value(), path, limit)
 }
 
 /// The earliest stage that must be done again to go from scene `a` to scene `b`: the latest

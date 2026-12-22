@@ -93,8 +93,8 @@ fn small_world_frame(spec: &SceneSpec) -> WorldFrame {
         ring: ring(world_spec.lod.error_px),
         levels: 2,
         extent: world.extent(),
-        chunks,
-        bricks,
+        chunks: Arc::new(chunks),
+        bricks: Arc::new(bricks),
         world: world_spec.hash(),
         pending: 0,
         waiting: std::collections::HashSet::new(),
@@ -121,7 +121,7 @@ fn wall_at_400m_frame(albedo: [u8; 3]) -> WorldFrame {
         ring: 16,
         levels: 1,
         world: 213_901,
-        chunks,
+        chunks: Arc::new(chunks),
         ..WorldFrame::default()
     }
 }
@@ -145,7 +145,7 @@ fn horizontal_floor_frame(albedo: [u8; 3]) -> WorldFrame {
         ring: 16,
         levels: 1,
         world: 213_902,
-        chunks,
+        chunks: Arc::new(chunks),
         ..WorldFrame::default()
     }
 }

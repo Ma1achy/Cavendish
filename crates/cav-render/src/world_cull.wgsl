@@ -414,6 +414,27 @@ fn write_scan_outputs(
         compact_indirect[26] = total_vis;
         compact_indirect[27] = total_extra;
         compact_indirect[29] = total_c;
+        // Indirect workgroup counts for end-of-frame Hi-Z rebuild (16 mips starting at u32 word 4).
+        // When Phase 2 rescued 0 clusters, zero-workgroup dispatch avoids redundant depth resolve
+        // and pyramid downsampling because `gpu.hiz_phase1` already built the exact pyramid.
+        let run_end_hiz = total_c > 0u;
+        let base_w = max(cull.curr_hiz.x, 1u);
+        let base_h = max(cull.curr_hiz.y, 1u);
+        for (var m = 0u; m < 16u; m = m + 1u) {
+            let off = 4u + m * 4u;
+            if run_end_hiz {
+                let mw = max(base_w >> m, 1u);
+                let mh = max(base_h >> m, 1u);
+                dispatch_indirect[off] = (mw + 7u) / 8u;
+                dispatch_indirect[off + 1u] = (mh + 7u) / 8u;
+                dispatch_indirect[off + 2u] = 1u;
+            } else {
+                dispatch_indirect[off] = 0u;
+                dispatch_indirect[off + 1u] = 1u;
+                dispatch_indirect[off + 2u] = 1u;
+            }
+            dispatch_indirect[off + 3u] = 0u;
+        }
     } else {
         compact_indirect[24] = total_vis + total_extra;
         compact_indirect[25] = total_extra;

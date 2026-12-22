@@ -298,21 +298,24 @@ pub fn show_in_cards(
     skip: &[&str],
     own: Option<&str>,
 ) {
-    let spec = shell.engine.spec().clone();
-    let entries = match paths::leaves(&spec, prefix, MAX_FIELDS) {
-        Ok(entries) => entries
-            .into_iter()
-            .filter(|e| !skip.iter().any(|s| e.path == format!("{prefix}.{s}")))
-            .collect::<Vec<_>>(),
+    let spec = shell.engine.spec_arc();
+    let cached_entries = match shell.cached_leaves(prefix, MAX_FIELDS) {
+        Ok(entries) => entries,
         Err(why) => {
             ui.label(RichText::new(why).size(theme::SMALL_PT).color(theme::WARN));
             return;
         }
     };
+    let entries: Vec<&Entry> = if skip.is_empty() {
+        cached_entries.iter().collect()
+    } else {
+        cached_entries.iter().filter(|e| !skip.iter().any(|s| e.path == format!("{prefix}.{s}"))).collect()
+    };
     let mut commands: Vec<Command> = Vec::new();
     // The scene as it was opened or saved: a field that differs from it is marked (gold) and
     // has a reset that puts its value back (S18 E7).
-    let baseline = shell.engine.baseline().to_value();
+    let baseline = shell.baseline_value();
+    let spec_value = shell.spec_value();
     // Sections: the fields straight under the selection first, then one section for each part
     // of it (`shape`, `motion`, …) in the schema's order, each a scope of the keyboard's tree
     // that folds (`docs/research/editor-ux.md` §3.6).
@@ -331,13 +334,13 @@ pub fn show_in_cards(
         }
     }
     for section in sections {
-        let in_section: Vec<&Entry> = entries.iter().filter(|e| section_of(e) == section).collect();
+        let in_section: Vec<&Entry> = entries.iter().copied().filter(|e| section_of(e) == section).collect();
         // One grid for every card: the label column's width the panel's (S19's panels), so the
         // value column starts at the same x on every row.
         let draw = |shell: &mut Shell, ui: &mut egui::Ui, scope: &str, commands: &mut Vec<Command>| {
             let mut gates: Vec<String> = Vec::new();
             for entry in &in_section {
-                gate(shell, ui, &spec, scope, prefix, entry, &mut gates, commands);
+                gate(shell, ui, &spec_value, scope, prefix, entry, &mut gates, commands);
                 row(shell, ui, &spec, &baseline, scope, prefix, entry, commands);
             }
         };
@@ -395,12 +398,13 @@ pub fn show_in_cards(
 /// on the panel's one grid; and applies what they change. What a card of chosen fields is drawn
 /// with (a body's Transform, Shape, Material, Motion and Lifetime: S19's review, I5).
 pub fn draw_rows(shell: &mut Shell, ui: &mut egui::Ui, scope: &str, prefix: &str, entries: &[Entry]) {
-    let spec = shell.engine.spec().clone();
-    let baseline = shell.engine.baseline().to_value();
+    let spec = shell.engine.spec_arc();
+    let baseline = shell.baseline_value();
+    let spec_value = shell.spec_value();
     let mut commands = Vec::new();
     let mut gates = Vec::new();
     for entry in entries {
-        gate(shell, ui, &spec, scope, prefix, entry, &mut gates, &mut commands);
+        gate(shell, ui, &spec_value, scope, prefix, entry, &mut gates, &mut commands);
         row(shell, ui, &spec, &baseline, scope, prefix, entry, &mut commands);
     }
     for command in commands {
@@ -478,7 +482,7 @@ pub fn choice_row(
 fn gate(
     shell: &mut Shell,
     ui: &mut egui::Ui,
-    spec: &cav_sim::SceneSpec,
+    spec_value: &Value,
     scope: &str,
     prefix: &str,
     entry: &Entry,
@@ -492,11 +496,11 @@ fn gate(
         if at == entry.path || gates.contains(&at) {
             continue;
         }
-        let Ok(part_entry) = paths::entry(spec, &at) else { continue };
+        gates.push(at.clone());
+        let Ok(part_entry) = paths::entry_from_value(spec_value, &at) else { continue };
         if !part_entry.optional || part_entry.value.is_null() {
             continue;
         }
-        gates.push(at.clone());
         let id = format!("{}/on", field_id(&at));
         let name = part_entry.label();
         let mut on = true;

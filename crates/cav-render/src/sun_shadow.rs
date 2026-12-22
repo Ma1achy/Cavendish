@@ -345,14 +345,14 @@ impl SunShadowWindows {
                         purge_stamp_ptr(stamp_cache, c_ptr);
                     }
                 }
-                for (&ck, cells) in &frame.chunks {
+                for (&ck, cells) in frame.chunks.iter() {
                     let ptr = Arc::as_ptr(cells) as usize;
                     if self.prev_chunks.get(&ck).copied() != Some(ptr) {
                         new_chunks.push((ck, cells));
                     }
                 }
                 if !omit_coarse_bricks {
-                    for (&(lvl, bk), brick) in &frame.bricks {
+                    for (&(lvl, bk), brick) in frame.bricks.iter() {
                         if lvl > 0 {
                             let ptr = Arc::as_ptr(brick) as usize;
                             if self.prev_bricks.get(&(lvl, bk)).map(|&(bp, _)| bp) != Some(ptr) {
@@ -409,11 +409,11 @@ impl SunShadowWindows {
 
         if occ_changed {
             if reset {
-                for (&ck, cells) in &frame.chunks {
+                for (&ck, cells) in frame.chunks.iter() {
                     self.prev_chunks.insert(ck, Arc::as_ptr(cells) as usize);
                 }
                 if !omit_coarse_bricks {
-                    for (&(lvl, bk), brick) in &frame.bricks {
+                    for (&(lvl, bk), brick) in frame.bricks.iter() {
                         if lvl > 0 {
                             self.prev_bricks.insert(
                                 (lvl, bk),
@@ -685,12 +685,12 @@ fn frame_occ_fingerprint(frame: &WorldFrame, omit_coarse_bricks: bool) -> u64 {
     frame.chunks.len().hash(&mut h);
     frame.bricks.len().hash(&mut h);
     frame.empty.len().hash(&mut h);
-    for (&ck, c) in &frame.chunks {
+    for (&ck, c) in frame.chunks.iter() {
         ck.hash(&mut h);
         (Arc::as_ptr(c) as usize).hash(&mut h);
     }
     if !omit_coarse_bricks {
-        for (&(lvl, bk), b) in &frame.bricks {
+        for (&(lvl, bk), b) in frame.bricks.iter() {
             lvl.hash(&mut h);
             bk.hash(&mut h);
             (Arc::as_ptr(b) as usize).hash(&mut h);
@@ -1079,7 +1079,7 @@ fn stamp_boxes(
         return;
     };
     let shift = grid.level();
-    for (&ck, cells) in &frame.chunks {
+    for (&ck, cells) in frame.chunks.iter() {
         if !chunk_overlaps_box(ck, shift, union) {
             continue;
         }
@@ -1090,7 +1090,7 @@ fn stamp_boxes(
         }
     }
     if !omit_coarse_bricks {
-        for (&(lvl, bk), brick) in &frame.bricks {
+        for (&(lvl, bk), brick) in frame.bricks.iter() {
             if lvl > 0 && brick_overlaps_box(lvl, bk, shift, union) {
                 for &b in boxes {
                     if brick_overlaps_box(lvl, bk, shift, b) {
@@ -2258,7 +2258,7 @@ mod tests {
             let cells = Arc::new(ChunkCells { key: ck, leaves, palette: vec![1] });
             occ_bricks.push(Brick::of_cells(&cells));
             if chunk_keys.contains(&ck) {
-                frame.chunks.insert(ck, cells);
+                frame.chunks_mut().insert(ck, cells);
             }
         }
         for &(lvl, bk) in coarse_bricks {
@@ -2276,7 +2276,7 @@ mod tests {
                     b.set([lx, ly, lz]);
                 }
             }
-            frame.bricks.insert((lvl, bk), Arc::new(b));
+            frame.bricks_mut().insert((lvl, bk), Arc::new(b));
         }
 
         let occupancy = Occupancy::new(grid, occ_bricks);
@@ -2580,7 +2580,7 @@ mod tests {
                 brick_neg.set([8, ly, lz]);
             }
         }
-        frame.bricks.insert((2, ChunkKey::new(-14, 0, 0)), Arc::new(brick_neg));
+        frame.bricks_mut().insert((2, ChunkKey::new(-14, 0, 0)), Arc::new(brick_neg));
         let target = [0.0, 0.0, 0.0];
         let mut windows = SunShadowWindows::new();
         windows.sync_world_frame(&frame, target, 20.0, false);
@@ -2695,7 +2695,7 @@ mod tests {
             ..WorldFrame::default()
         };
         let k0 = ChunkKey::new(0, 0, 0);
-        frame.chunks.insert(
+        frame.chunks_mut().insert(
             k0,
             Arc::new(ChunkCells {
                 key: k0,
@@ -2724,7 +2724,7 @@ mod tests {
 
         // Bumping revision on a new chunk arrival must sync the new chunk identically.
         let k1 = ChunkKey::new(1, 0, 0);
-        frame.chunks.insert(
+        frame.chunks_mut().insert(
             k1,
             Arc::new(ChunkCells {
                 key: k1,
