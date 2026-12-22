@@ -23,14 +23,7 @@ const DRAG_SITE: &str = "sky_panel/site";
 const DRAG_GLARE: &str = "sky_panel/glare";
 
 fn sky_seed(look: &LookSpec) -> SkySpec {
-    if let Some(s) = look.sky_spec {
-        return s;
-    }
-    let mut base = SkySpec::default();
-    if let Some(w) = look.weather {
-        base.weather = w;
-    }
-    base
+    SkySpec::seed_from_look(look)
 }
 
 fn commit_sky(shell: &mut Shell, next: SkySpec, continues: bool) {
@@ -189,6 +182,7 @@ pub fn draw(shell: &mut Shell, ui: &mut egui::Ui) {
         edited.tod = TimeOfDayPreset::Custom;
         edited.date = cav_sim::SkyDateSpec { year, month, day: clamped_day };
         edited.time = cav_sim::SkyTimeSpec { hour, minute, second };
+        edited.preserve_solar = false;
     }
 
     section_heading(ui, "Site");
@@ -229,6 +223,7 @@ pub fn draw(shell: &mut Shell, ui: &mut egui::Ui) {
     });
     if site_changed {
         edited.site = cav_sim::SiteSpec { latitude_deg: lat, longitude_deg: lon, elevation_m: elev };
+        edited.preserve_solar = false;
     }
 
     section_heading(ui, "Weather");
@@ -300,16 +295,16 @@ pub fn draw(shell: &mut Shell, ui: &mut egui::Ui) {
 
     section_heading(ui, "Ephemeris");
     let sky_state = edited.sky_state();
+    let (sun_alt, sun_az, moon_alt) = if edited.preserve_solar
+        && let Some(sol) = effective_look.solar
+    {
+        (f64::from(sol.sun_altitude_deg), f64::from(sol.sun_azimuth_deg), f64::from(sol.moon_altitude_deg))
+    } else {
+        (sky_state.sun.altitude_deg, sky_state.sun.azimuth_deg, sky_state.moon.position.altitude_deg)
+    };
     let info_rows = [
-        ("Sun", format!("{:+.1}° alt, {:.0}° az", sky_state.sun.altitude_deg, sky_state.sun.azimuth_deg)),
-        (
-            "Moon",
-            format!(
-                "{:+.1}° alt ({:.0}% lit)",
-                sky_state.moon.position.altitude_deg,
-                sky_state.moon.illuminated_fraction * 100.0
-            ),
-        ),
+        ("Sun", format!("{sun_alt:+.1}° alt, {sun_az:.0}° az")),
+        ("Moon", format!("{moon_alt:+.1}° alt ({:.0}% lit)", sky_state.moon.illuminated_fraction * 100.0)),
         ("Visibility", format!("{:.0} m", edited.weather.visibility_m)),
     ];
     crate::inspector::info_rows(shell, ui, &info_rows);

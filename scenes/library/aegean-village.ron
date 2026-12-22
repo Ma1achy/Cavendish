@@ -638,7 +638,6 @@
                 density: 15.0,
                 colour: "#6d8946",
                 colour_rule: Some((jitter: 0.14)),
-                sway: Some((kind: Grass, amplitude_m: 0.05, frequency_hz: 0.8, stiffness: 1.0, wavenumber_rad_per_m: 0.35, flutter_amplitude_m: 0.02, flutter_frequency_hz: 2.5, fade_distance_m: 140.0, height_scale_m: 1.5)),
             ),
             (
                 label: "cobble-street",
@@ -842,6 +841,13 @@
                 colour: "#25a7b8",
                 colour_rule: Some((jitter: 0.06)),
                 sway: Some((kind: ClothSail, amplitude_m: 0.24, frequency_hz: 1.35, stiffness: 1.2, wavenumber_rad_per_m: 1.45, flutter_amplitude_m: 0.055, flutter_frequency_hz: 4.3, fade_distance_m: 240.0, height_scale_m: 3.0)),
+            ),
+            (
+                label: "coastal-tuft",
+                density: 15.0,
+                colour: "#6d8946",
+                colour_rule: Some((jitter: 0.14)),
+                sway: Some((kind: Grass, amplitude_m: 0.05, frequency_hz: 0.8, stiffness: 1.0, wavenumber_rad_per_m: 0.35, flutter_amplitude_m: 0.02, flutter_frequency_hz: 2.5, fade_distance_m: 140.0, height_scale_m: 1.5)),
             ),
         ],
         pieces: [
@@ -3579,7 +3585,7 @@
                 position: (-28.0, 25.0, 0.0),
                 ground_offset_m: Some(0.0),
                 yaw_deg: 15.0,
-                palette: {"grass": "coastal-grass", "flower-a": "wildflower-gold", "flower-b": "flower", "flower-c": "wildflower-purple"},
+                palette: {"grass": "coastal-tuft", "flower-a": "wildflower-gold", "flower-b": "flower", "flower-c": "wildflower-purple"},
             ),
             (
                 label: "wildflower patch west hill 2",
@@ -3587,7 +3593,7 @@
                 position: (-41.0, 22.0, 0.0),
                 ground_offset_m: Some(0.0),
                 yaw_deg: 75.0,
-                palette: {"grass": "coastal-grass", "flower-a": "flower", "flower-b": "wildflower-gold", "flower-c": "wildflower-purple"},
+                palette: {"grass": "coastal-tuft", "flower-a": "flower", "flower-b": "wildflower-gold", "flower-c": "wildflower-purple"},
             ),
             (
                 label: "wildflower patch west slope",
@@ -3595,7 +3601,7 @@
                 position: (-19.0, 19.0, 0.0),
                 ground_offset_m: Some(0.0),
                 yaw_deg: 135.0,
-                palette: {"grass": "coastal-grass", "flower-a": "wildflower-purple", "flower-b": "wildflower-gold", "flower-c": "flower"},
+                palette: {"grass": "coastal-tuft", "flower-a": "wildflower-purple", "flower-b": "wildflower-gold", "flower-c": "flower"},
             ),
             (
                 label: "wildflower patch chapel west",
@@ -3603,7 +3609,7 @@
                 position: (-4.5, 31.0, 0.0),
                 ground_offset_m: Some(0.0),
                 yaw_deg: 205.0,
-                palette: {"grass": "coastal-grass", "flower-a": "wildflower-gold", "flower-b": "wildflower-purple", "flower-c": "flower"},
+                palette: {"grass": "coastal-tuft", "flower-a": "wildflower-gold", "flower-b": "wildflower-purple", "flower-c": "flower"},
             ),
             (
                 label: "wildflower patch chapel east",
@@ -3611,7 +3617,7 @@
                 position: (15.5, 35.0, 0.0),
                 ground_offset_m: Some(0.0),
                 yaw_deg: 290.0,
-                palette: {"grass": "coastal-grass", "flower-a": "flower", "flower-b": "wildflower-purple", "flower-c": "wildflower-gold"},
+                palette: {"grass": "coastal-tuft", "flower-a": "flower", "flower-b": "wildflower-purple", "flower-c": "wildflower-gold"},
             ),
             (
                 label: "wildflower patch mid terrace",
@@ -3619,7 +3625,7 @@
                 position: (13.0, 24.5, 0.0),
                 ground_offset_m: Some(0.0),
                 yaw_deg: 48.0,
-                palette: {"grass": "coastal-grass", "flower-a": "wildflower-gold", "flower-b": "flower", "flower-c": "wildflower-purple"},
+                palette: {"grass": "coastal-tuft", "flower-a": "wildflower-gold", "flower-b": "flower", "flower-c": "wildflower-purple"},
             ),
             (
                 label: "wildflower patch east ridge 1",
@@ -3627,7 +3633,7 @@
                 position: (38.0, 28.0, 0.0),
                 ground_offset_m: Some(0.0),
                 yaw_deg: 112.0,
-                palette: {"grass": "coastal-grass", "flower-a": "wildflower-purple", "flower-b": "flower", "flower-c": "wildflower-gold"},
+                palette: {"grass": "coastal-tuft", "flower-a": "wildflower-purple", "flower-b": "flower", "flower-c": "wildflower-gold"},
             ),
             (
                 label: "wildflower patch east ridge 2",
@@ -3635,7 +3641,7 @@
                 position: (43.0, 17.0, 0.0),
                 ground_offset_m: Some(0.0),
                 yaw_deg: 245.0,
-                palette: {"grass": "coastal-grass", "flower-a": "flower", "flower-b": "wildflower-gold", "flower-c": "wildflower-purple"},
+                palette: {"grass": "coastal-tuft", "flower-a": "flower", "flower-b": "wildflower-gold", "flower-c": "wildflower-purple"},
             ),
             (
                 label: "clifftop monastery",

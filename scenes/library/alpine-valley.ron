@@ -932,14 +932,12 @@
                 density: 1800.0,
                 colour: "#4d8532",
                 colour_rule: Some((jitter: 0.14, blend: Some((to: "alpine-rock", faces: Steep)))),
-                sway: Some((kind: Grass, amplitude_m: 0.045, frequency_hz: 0.72, stiffness: 1.0, wavenumber_rad_per_m: 0.24, flutter_amplitude_m: 0.015, flutter_frequency_hz: 2.4, fade_distance_m: 120.0, height_scale_m: 1.0)),
             ),
             (
                 label: "meadow-grass",
                 density: 1800.0,
                 colour: "#5a9638",
                 colour_rule: Some((jitter: 0.15, blend: Some((to: "alpine-grass", height: Some((8.0, 18.0)), faces: Flat)))),
-                sway: Some((kind: Grass, amplitude_m: 0.075, frequency_hz: 0.78, stiffness: 1.0, wavenumber_rad_per_m: 0.30, flutter_amplitude_m: 0.022, flutter_frequency_hz: 2.7, fade_distance_m: 145.0, height_scale_m: 1.2)),
             ),
             (
                 label: "alpine-rock",
@@ -1162,6 +1160,13 @@
                 colour_rule: Some((jitter: 0.06)),
                 sway: Some((kind: ClothSail, amplitude_m: 0.24, frequency_hz: 1.35, stiffness: 1.2, wavenumber_rad_per_m: 1.4, flutter_amplitude_m: 0.055, flutter_frequency_hz: 4.2, fade_distance_m: 240.0, height_scale_m: 3.0)),
             ),
+            (
+                label: "grass-tuft",
+                density: 15.0,
+                colour: "#5a9638",
+                colour_rule: Some((jitter: 0.15)),
+                sway: Some((kind: Grass, amplitude_m: 0.075, frequency_hz: 0.78, stiffness: 1.0, wavenumber_rad_per_m: 0.30, flutter_amplitude_m: 0.022, flutter_frequency_hz: 2.7, fade_distance_m: 145.0, height_scale_m: 1.2)),
+            ),
         ],
         pieces: [],
         stream: (
@@ -1290,7 +1295,7 @@
                 ground_offset_m: Some(0.0),
                 yaw_deg: 165.0,
                 scale: 0.88,
-                palette: {},
+                palette: {"grass": "grass-tuft"},
             ),
             (
                 label: "barn_farmland_windmill_se",
@@ -1299,7 +1304,7 @@
                 ground_offset_m: Some(0.0),
                 yaw_deg: 165.0,
                 scale: 0.88,
-                palette: {"roof-terracotta": "roof-slate"},
+                palette: {"grass": "grass-tuft", "roof-terracotta": "roof-slate"},
             ),
             (
                 label: "barn_farmland_windmill_nw",
@@ -1308,7 +1313,7 @@
                 ground_offset_m: Some(0.0),
                 yaw_deg: -145.0,
                 scale: 0.92,
-                palette: {},
+                palette: {"grass": "grass-tuft"},
             ),
             (
                 label: "river_bridge",
@@ -2055,7 +2060,7 @@
                 ground_offset_m: Some(0.0),
                 yaw_deg: 12.0,
                 scale: 1.0,
-                palette: {"flower-a": "wildflower-gold", "flower-b": "flower", "flower-c": "wildflower-blue"},
+                palette: {"grass": "grass-tuft", "flower-a": "wildflower-gold", "flower-b": "flower", "flower-c": "wildflower-blue"},
             ),
             (
                 label: "wildflower_fg_east_1",
@@ -2064,7 +2069,7 @@
                 ground_offset_m: Some(0.0),
                 yaw_deg: 55.0,
                 scale: 1.0,
-                palette: {"flower-a": "flower", "flower-b": "wildflower-blue", "flower-c": "wildflower-gold"},
+                palette: {"grass": "grass-tuft", "flower-a": "flower", "flower-b": "wildflower-blue", "flower-c": "wildflower-gold"},
             ),
             (
                 label: "wildflower_fg_meadow_west",
@@ -2073,7 +2078,7 @@
                 ground_offset_m: Some(0.0),
                 yaw_deg: 128.0,
                 scale: 1.1,
-                palette: {"flower-a": "wildflower-blue", "flower-b": "wildflower-gold", "flower-c": "flower"},
+                palette: {"grass": "grass-tuft", "flower-a": "wildflower-blue", "flower-b": "wildflower-gold", "flower-c": "flower"},
             ),
             (
                 label: "wildflower_inn_meadow",
@@ -2082,7 +2087,7 @@
                 ground_offset_m: Some(0.0),
                 yaw_deg: 210.0,
                 scale: 1.05,
-                palette: {"flower-a": "wildflower-gold", "flower-b": "flower", "flower-c": "wildflower-blue"},
+                palette: {"grass": "grass-tuft", "flower-a": "wildflower-gold", "flower-b": "flower", "flower-c": "wildflower-blue"},
             ),
             (
                 label: "wildflower_village_west",
@@ -2091,7 +2096,7 @@
                 ground_offset_m: Some(0.0),
                 yaw_deg: 82.0,
                 scale: 1.1,
-                palette: {"flower-a": "flower", "flower-b": "wildflower-gold", "flower-c": "wildflower-blue"},
+                palette: {"grass": "grass-tuft", "flower-a": "flower", "flower-b": "wildflower-gold", "flower-c": "wildflower-blue"},
             ),
             (
                 label: "wildflower_village_east",
@@ -2100,7 +2105,7 @@
                 ground_offset_m: Some(0.0),
                 yaw_deg: 165.0,
                 scale: 1.1,
-                palette: {"flower-a": "wildflower-blue", "flower-b": "flower", "flower-c": "wildflower-gold"},
+                palette: {"grass": "grass-tuft", "flower-a": "wildflower-blue", "flower-b": "flower", "flower-c": "wildflower-gold"},
             ),
             (
                 label: "wildflower_river_sw",
@@ -2109,7 +2114,7 @@
                 ground_offset_m: Some(0.0),
                 yaw_deg: 34.0,
                 scale: 1.05,
-                palette: {"flower-a": "wildflower-gold", "flower-b": "wildflower-blue", "flower-c": "flower"},
+                palette: {"grass": "grass-tuft", "flower-a": "wildflower-gold", "flower-b": "wildflower-blue", "flower-c": "flower"},
             ),
             (
                 label: "wildflower_river_se",
@@ -2118,7 +2123,7 @@
                 ground_offset_m: Some(0.0),
                 yaw_deg: 248.0,
                 scale: 1.05,
-                palette: {"flower-a": "flower", "flower-b": "wildflower-gold", "flower-c": "wildflower-blue"},
+                palette: {"grass": "grass-tuft", "flower-a": "flower", "flower-b": "wildflower-gold", "flower-c": "wildflower-blue"},
             ),
             (
                 label: "wildflower_meadow_north_center",
@@ -2127,7 +2132,7 @@
                 ground_offset_m: Some(0.0),
                 yaw_deg: 102.0,
                 scale: 1.15,
-                palette: {"flower-a": "wildflower-gold", "flower-b": "flower", "flower-c": "wildflower-blue"},
+                palette: {"grass": "grass-tuft", "flower-a": "wildflower-gold", "flower-b": "flower", "flower-c": "wildflower-blue"},
             ),
             (
                 label: "wildflower_windmill_slope_1",
@@ -2136,7 +2141,7 @@
                 ground_offset_m: Some(0.0),
                 yaw_deg: 188.0,
                 scale: 1.15,
-                palette: {"flower-a": "flower", "flower-b": "wildflower-blue", "flower-c": "wildflower-gold"},
+                palette: {"grass": "grass-tuft", "flower-a": "flower", "flower-b": "wildflower-blue", "flower-c": "wildflower-gold"},
             ),
             (
                 label: "wildflower_windmill_slope_2",
@@ -2145,7 +2150,7 @@
                 ground_offset_m: Some(0.0),
                 yaw_deg: 274.0,
                 scale: 1.15,
-                palette: {"flower-a": "wildflower-blue", "flower-b": "wildflower-gold", "flower-c": "flower"},
+                palette: {"grass": "grass-tuft", "flower-a": "wildflower-blue", "flower-b": "wildflower-gold", "flower-c": "flower"},
             ),
             (
                 label: "wildflower_castle_approach",
@@ -2154,7 +2159,7 @@
                 ground_offset_m: Some(0.0),
                 yaw_deg: 42.0,
                 scale: 1.1,
-                palette: {"flower-a": "wildflower-gold", "flower-b": "flower", "flower-c": "wildflower-blue"},
+                palette: {"grass": "grass-tuft", "flower-a": "wildflower-gold", "flower-b": "flower", "flower-c": "wildflower-blue"},
             ),
             (
                 label: "wildflower_church_west",
@@ -2163,7 +2168,7 @@
                 ground_offset_m: Some(0.0),
                 yaw_deg: 96.0,
                 scale: 1.1,
-                palette: {"flower-a": "wildflower-blue", "flower-b": "wildflower-gold", "flower-c": "flower"},
+                palette: {"grass": "grass-tuft", "flower-a": "wildflower-blue", "flower-b": "wildflower-gold", "flower-c": "flower"},
             ),
             (
                 label: "wildflower_farm_sw",
@@ -2172,7 +2177,7 @@
                 ground_offset_m: Some(0.0),
                 yaw_deg: 144.0,
                 scale: 1.1,
-                palette: {"flower-a": "wildflower-gold", "flower-b": "flower", "flower-c": "wildflower-blue"},
+                palette: {"grass": "grass-tuft", "flower-a": "wildflower-gold", "flower-b": "flower", "flower-c": "wildflower-blue"},
             ),
             (
                 label: "wildflower_river_nw",
@@ -2181,7 +2186,7 @@
                 ground_offset_m: Some(0.0),
                 yaw_deg: 222.0,
                 scale: 1.05,
-                palette: {"flower-a": "flower", "flower-b": "wildflower-blue", "flower-c": "wildflower-gold"},
+                palette: {"grass": "grass-tuft", "flower-a": "flower", "flower-b": "wildflower-blue", "flower-c": "wildflower-gold"},
             ),
             (
                 label: "wildflower_windmill_east",
@@ -2190,7 +2195,7 @@
                 ground_offset_m: Some(0.0),
                 yaw_deg: 310.0,
                 scale: 1.1,
-                palette: {"flower-a": "wildflower-gold", "flower-b": "wildflower-blue", "flower-c": "flower"},
+                palette: {"grass": "grass-tuft", "flower-a": "wildflower-gold", "flower-b": "wildflower-blue", "flower-c": "flower"},
             ),
         ],
         recipe: Some((

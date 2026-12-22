@@ -75,6 +75,9 @@ impl Default for AudioHost {
 }
 
 impl AudioHost {
+    /// Whether this platform host supports `R4` full traced propagation (`true` on desktop).
+    pub const SUPPORTS_R4: bool = true;
+
     /// Creates an audio host in `R0` ([`AudioHostState::Off`]), opening no hardware device.
     #[must_use]
     pub fn new() -> Self {
