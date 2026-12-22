@@ -499,6 +499,11 @@ fn footer(shell: &mut Shell, ui: &mut egui::Ui) {
             };
             let sonify_compact = shell.audio.sonification_compact_badge();
             for (name, whole, colour) in parts.iter().rev() {
+                if *name == "audio" {
+                    // `footer_audio_control` already displays live audio status beside `console`;
+                    // keep `"audio"` in `shell.layout.status_bar` without painting duplicate footer text.
+                    continue;
+                }
                 ui.separator();
                 let painted = match (*name, &world_badge, &sway_badge, &sonify_compact) {
                     ("world", Some(badge), _, _) => badge.clone(),
@@ -614,11 +619,16 @@ fn footer(shell: &mut Shell, ui: &mut egui::Ui) {
 }
 
 /// Clickable live audio toggle (`R3` reverb on/off in one click) and quality/output-mode popup menu
-/// in the footer, routing through [`Shell::run`] so web `AudioContext` creation/resumption runs
-/// inside the user's click gesture.
+/// in the footer, routing through [`Shell::run`] so web `AudioContext` creation/resumption uses
+/// sticky user activation established by the click across `eframe`'s `requestAnimationFrame` loop.
 fn footer_audio_control(shell: &mut Shell, ui: &mut egui::Ui) {
+    let menu_tip = if crate::audio::AudioHost::SUPPORTS_R4 {
+        "choose live audio quality (R0-R4) and output mode"
+    } else {
+        "choose live audio quality (R0-R3) and output mode"
+    };
     let (menu_rect, menu_btn) = ui.allocate_exact_size(vec2(14.0, theme::HIT), Sense::click());
-    let menu_btn = menu_btn.on_hover_text("choose live audio quality (R0-R4) and output mode");
+    let menu_btn = menu_btn.on_hover_text(menu_tip);
     if menu_btn.hovered() {
         ui.painter().rect_filled(menu_rect, 2.0, theme::HOVER);
     }

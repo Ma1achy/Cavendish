@@ -95,7 +95,9 @@ impl ResolvedLook {
         let mut clouds = key_light && look.clouds;
         if let Some(s) = sky_spec {
             weather = Some(s.weather);
-            solar = Some(s.to_solar_spec());
+            if solar.is_none() || !s.preserve_solar {
+                solar = Some(s.to_solar_spec());
+            }
             clouds = s.cloud_rung != CloudRungSpec::Off;
             if let Some(ref mut p) = post {
                 p.bloom.sun_glare = s.sun_glare;
@@ -638,5 +640,18 @@ mod tests {
             resolved.solar.unwrap().sun_altitude_deg < 0.0,
             "midnight sky_spec must override midday look.solar"
         );
+
+        // When `preserve_solar` is set (e.g. weather-only edit seeded from a scene with `look.solar`),
+        // `look.solar` is preserved instead of snapping to midday.
+        let weather_only = SkySpec {
+            preserve_solar: true,
+            ..SkySpec::from_presets(TimeOfDayPreset::Midday, WeatherPreset::Overcast)
+        };
+        let preserved = ResolvedLook::of(&view(
+            DrawStyle::Shaded,
+            LookSpec { solar: Some(existing_solar), sky_spec: Some(weather_only), ..LookSpec::beauty() },
+        ));
+        assert_eq!(preserved.solar, Some(existing_solar));
+        assert_eq!(preserved.weather.unwrap().preset, WeatherPreset::Overcast);
     }
 }

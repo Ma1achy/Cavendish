@@ -10,19 +10,20 @@ use std::io::Read as _;
 use std::sync::Arc;
 
 use cav_audio::{
-    AcousticMaterial, AcousticWorld, AirMedium, AudioOutputMode, AudioRenderer, BodyOccluder,
-    DEFAULT_AIR_TEMPERATURE_C, DEFAULT_RELATIVE_HUMIDITY_PCT, DEFAULT_TYRE_SPEED_EXPONENT, DirectConfig,
-    DirectModel, Directivity, EAR_BANDS, GainLaw, Generator, HrtfInterpolation, HrtfSet, INFRA_BANDS,
-    MAX_DYNAMIC_BODY_OCCLUDERS, MAX_HRTF_FILE_BYTES, MAX_OFFLINE_FRAMES, MAX_SOURCES, QualityRung,
-    SAMPLE_RATE_HZ, STANDARD_PRESSURE_KPA, SampleClock, SoundSource, SourceAttachment, SourceId, SpatialMode,
-    TonePartial, VehicleEngineSpec, VehicleTyreSpec, WindNoiseSpec, listener_pose_from_camera_basis,
+    AcousticMaterial, AcousticWorld, AeolianSpec, AirMedium, AudioOutputMode, AudioRenderer,
+    BluffBodyFlowSpec, BodyOccluder, DEFAULT_AIR_TEMPERATURE_C, DEFAULT_RELATIVE_HUMIDITY_PCT,
+    DEFAULT_TYRE_SPEED_EXPONENT, DirectConfig, DirectModel, Directivity, EAR_BANDS, FanNoiseSpec, FanType,
+    FoliageWindSpec, GainLaw, Generator, HrtfInterpolation, HrtfSet, INFRA_BANDS, MAX_DYNAMIC_BODY_OCCLUDERS,
+    MAX_HRTF_FILE_BYTES, MAX_OFFLINE_FRAMES, MAX_SOURCES, ProudmanSpec, QualityRung, SAMPLE_RATE_HZ,
+    STANDARD_PRESSURE_KPA, SampleClock, SoundSource, SourceAttachment, SourceId, SpatialMode, TonePartial,
+    VehicleEngineSpec, VehicleTyreSpec, WindNoiseSpec, listener_pose_from_camera_basis,
     material::MAX_SLAB_DENSITY_KG_M3,
 };
 use cav_core::maths::{Pose, Vec3};
 use cav_core::time::Time;
 use cav_core::voxel::Aabb;
 use cav_sim::{
-    EmitterDirectivity, EmitterGainLaw, EmitterPlacement, Poses, SceneSpec, SoundEmitterKind,
+    EmitterDirectivity, EmitterGainLaw, EmitterPlacement, FanTypeSpec, Poses, SceneSpec, SoundEmitterKind,
     SoundEmitterSpec,
 };
 
@@ -610,5 +611,152 @@ fn compile_emitter_source(
             Generator::Silence,
         )
         .map_err(|e| e.to_string()),
+        SoundEmitterKind::Aeolian {
+            diameter_m,
+            span_m,
+            flow_velocity_m_s,
+            axis,
+            strouhal,
+            lift_rms_coeff,
+        } => {
+            let src = SoundSource::from_aeolian(
+                id,
+                attachment,
+                &AeolianSpec {
+                    diameter_m: *diameter_m,
+                    span_m: *span_m,
+                    flow_velocity_m_s: Vec3::from_array(*flow_velocity_m_s),
+                    axis: Vec3::from_array(*axis),
+                    strouhal: *strouhal,
+                    lift_rms_coeff: *lift_rms_coeff,
+                    ..AeolianSpec::default()
+                },
+            )
+            .map_err(|e| e.to_string())?;
+            let eff_dir = if emitter.directivity == EmitterDirectivity::Monopole {
+                src.directivity()
+            } else {
+                directivity
+            };
+            let src = src.with_radiation(eff_dir, gain_law);
+            if let Some(explicit) = emitter.infra_power_w {
+                src.with_infra_power_watts(explicit).map_err(|e| e.to_string())
+            } else {
+                Ok(src)
+            }
+        }
+        SoundEmitterKind::Foliage { wind_speed_m_s, leaf_area_m2, seed } => {
+            let src = SoundSource::from_foliage_wind(
+                id,
+                attachment,
+                &FoliageWindSpec {
+                    wind_speed_m_s: *wind_speed_m_s,
+                    leaf_area_m2: *leaf_area_m2,
+                    seed: *seed,
+                    ..FoliageWindSpec::default()
+                },
+            )
+            .map_err(|e| e.to_string())?
+            .with_radiation(directivity, gain_law);
+            if let Some(explicit) = emitter.infra_power_w {
+                src.with_infra_power_watts(explicit).map_err(|e| e.to_string())
+            } else {
+                Ok(src)
+            }
+        }
+        SoundEmitterKind::BluffBody {
+            flow_speed_m_s,
+            characteristic_width_m,
+            frontal_area_m2,
+            strouhal,
+            seed,
+        } => {
+            let src = SoundSource::from_bluff_body_flow(
+                id,
+                attachment,
+                &BluffBodyFlowSpec {
+                    flow_speed_m_s: *flow_speed_m_s,
+                    characteristic_width_m: *characteristic_width_m,
+                    frontal_area_m2: *frontal_area_m2,
+                    strouhal: *strouhal,
+                    seed: *seed,
+                    ..BluffBodyFlowSpec::default()
+                },
+            )
+            .map_err(|e| e.to_string())?
+            .with_radiation(directivity, gain_law);
+            if let Some(explicit) = emitter.infra_power_w {
+                src.with_infra_power_watts(explicit).map_err(|e| e.to_string())
+            } else {
+                Ok(src)
+            }
+        }
+        SoundEmitterKind::Fan {
+            fan_type,
+            flow_rate_m3_s,
+            pressure_rise_pa,
+            rpm,
+            blades,
+            is_passive_vent,
+            specific_power_offset_db,
+            seed,
+        } => {
+            let ft = match fan_type {
+                FanTypeSpec::CentrifugalBackward => FanType::CentrifugalBackward,
+                FanTypeSpec::CentrifugalForward => FanType::CentrifugalForward,
+                FanTypeSpec::VaneAxial => FanType::VaneAxial,
+                FanTypeSpec::TubeAxial => FanType::TubeAxial,
+                FanTypeSpec::PropellerVent => FanType::PropellerVent,
+            };
+            let src = SoundSource::from_fan_vent(
+                id,
+                attachment,
+                &FanNoiseSpec {
+                    fan_type: ft,
+                    flow_rate_m3_s: *flow_rate_m3_s,
+                    pressure_rise_pa: *pressure_rise_pa,
+                    rpm: *rpm,
+                    blades: *blades,
+                    is_passive_vent: *is_passive_vent,
+                    specific_power_offset_db: *specific_power_offset_db,
+                    seed: *seed,
+                    ..FanNoiseSpec::default()
+                },
+            )
+            .map_err(|e| e.to_string())?
+            .with_radiation(directivity, gain_law);
+            if let Some(explicit) = emitter.infra_power_w {
+                src.with_infra_power_watts(explicit).map_err(|e| e.to_string())
+            } else {
+                Ok(src)
+            }
+        }
+        SoundEmitterKind::Proudman {
+            turbulent_velocity_m_s,
+            length_scale_m,
+            volume_m3,
+            alpha_epsilon,
+            seed,
+        } => {
+            let src = SoundSource::from_proudman_turbulence(
+                id,
+                attachment,
+                &ProudmanSpec {
+                    turbulent_velocity_m_s: *turbulent_velocity_m_s,
+                    length_scale_m: *length_scale_m,
+                    volume_m3: *volume_m3,
+                    alpha_epsilon: *alpha_epsilon,
+                    seed: *seed,
+                    ..ProudmanSpec::default()
+                },
+            )
+            .map_err(|e| e.to_string())?
+            .with_radiation(directivity, gain_law);
+            if let Some(explicit) = emitter.infra_power_w {
+                src.with_infra_power_watts(explicit).map_err(|e| e.to_string())
+            } else {
+                Ok(src)
+            }
+        }
     }
 }
