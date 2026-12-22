@@ -7,8 +7,10 @@
 //! clean). Yaw and Euler rotations use [`crate::trig::sin_cos_turns`] and IEEE-754 arithmetic
 //! (`+ - * / sqrt floor ceil abs min max clamp`) so native and wasm32 produce identical bits.
 
+use std::cell::Cell;
 use std::collections::BTreeMap;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::Vec3;
 use crate::trig::sin_cos_turns;
@@ -416,6 +418,18 @@ impl CompiledPrefabPart {
         }
     }
 
+    fn only_material(&self, m: u8) -> bool {
+        match self.kind {
+            CompiledPartKind::Cuboid { material, .. }
+            | CompiledPartKind::RotatedBox { material, .. }
+            | CompiledPartKind::Cylinder { material, .. }
+            | CompiledPartKind::Ellipsoid { material, .. } => material == m,
+            CompiledPartKind::BoatHull { hull_material, trim_material, deck_material, .. } => {
+                hull_material == m && trim_material == m && deck_material == m
+            }
+        }
+    }
+
     fn accumulate_material_bounds(&self, boxes: &mut [Option<Aabb>; MAX_MATERIALS]) {
         if self.cutout {
             return;
@@ -531,15 +545,21 @@ fn boat_hull_material(
 pub struct CompiledPrefab {
     /// Parts in evaluation order (`cutout` carves out parts before it).
     pub parts: Vec<CompiledPrefabPart>,
+    part_bounds: Vec<Aabb>,
     local_bounds: Aabb,
     materials: Vec<u8>,
     material_local_bounds: Vec<(u8, Aabb)>,
+    material_slots: [u16; MAX_MATERIALS],
+    material_parts: Vec<Vec<usize>>,
+    occluders_after: Vec<Vec<usize>>,
+    max_solid_box_min_dim: f64,
 }
 
 impl CompiledPrefab {
     /// Compiles `parts` into a bounding-volume-accelerated local prefab.
     #[must_use]
     pub fn new(parts: Vec<CompiledPrefabPart>) -> Self {
+        let part_bounds: Vec<Aabb> = parts.iter().map(|p| *p.bounds()).collect();
         let local_bounds = parts
             .iter()
             .filter(|p| !p.cutout)
@@ -552,14 +572,104 @@ impl CompiledPrefab {
         }
         let mut materials = Vec::new();
         let mut material_local_bounds = Vec::new();
+        let mut material_slots = [u16::MAX; MAX_MATERIALS];
         for (m, boxed) in mat_boxes.into_iter().enumerate() {
             if let Some(b) = boxed {
-                let m = m as u8;
-                materials.push(m);
-                material_local_bounds.push((m, b));
+                let slot = materials.len() as u16;
+                let m_u8 = m as u8;
+                material_slots[m] = slot;
+                materials.push(m_u8);
+                material_local_bounds.push((m_u8, b));
             }
         }
-        Self { parts, local_bounds, materials, material_local_bounds }
+        let mut material_parts = vec![Vec::new(); materials.len()];
+        for (idx, part) in parts.iter().enumerate() {
+            if part.cutout {
+                continue;
+            }
+            match part.kind {
+                CompiledPartKind::Cuboid { material, .. }
+                | CompiledPartKind::RotatedBox { material, .. }
+                | CompiledPartKind::Cylinder { material, .. }
+                | CompiledPartKind::Ellipsoid { material, .. } => {
+                    let slot = material_slots[usize::from(material)];
+                    if slot != u16::MAX {
+                        material_parts[usize::from(slot)].push(idx);
+                    }
+                }
+                CompiledPartKind::BoatHull { hull_material, trim_material, deck_material, .. } => {
+                    for (k, m) in [hull_material, trim_material, deck_material].into_iter().enumerate() {
+                        if (k == 1 && m == hull_material)
+                            || (k == 2 && (m == hull_material || m == trim_material))
+                        {
+                            continue;
+                        }
+                        let slot = material_slots[usize::from(m)];
+                        if slot != u16::MAX {
+                            material_parts[usize::from(slot)].push(idx);
+                        }
+                    }
+                }
+            }
+        }
+        let mut occluders_after = vec![Vec::new(); parts.len()];
+        for (i, part) in parts.iter().enumerate() {
+            if part.cutout {
+                continue;
+            }
+            let single_mat = match part.kind {
+                CompiledPartKind::Cuboid { material, .. }
+                | CompiledPartKind::RotatedBox { material, .. }
+                | CompiledPartKind::Cylinder { material, .. }
+                | CompiledPartKind::Ellipsoid { material, .. } => Some(material),
+                CompiledPartKind::BoatHull { .. } => None,
+            };
+            let b_i = &part_bounds[i];
+            let list = &mut occluders_after[i];
+            for (j, later) in parts.iter().enumerate().skip(i + 1) {
+                if !part_bounds[j].overlaps(b_i) {
+                    continue;
+                }
+                let can_interfere = match single_mat {
+                    Some(m_i) => later.cutout || !later.only_material(m_i),
+                    None => true,
+                };
+                if can_interfere {
+                    list.push(j);
+                }
+            }
+        }
+        let mut max_solid_box_min_dim = 0.0_f64;
+        for part in &parts {
+            if part.cutout {
+                continue;
+            }
+            let min_dim = match part.kind {
+                CompiledPartKind::Cuboid { min, max, .. } => {
+                    (max[0] - min[0]).min(max[1] - min[1]).min(max[2] - min[2])
+                }
+                CompiledPartKind::RotatedBox { half, .. } => 2.0 * half[0].min(half[1]).min(half[2]),
+                _ => 0.0,
+            };
+            max_solid_box_min_dim = max_solid_box_min_dim.max(min_dim);
+        }
+        Self {
+            parts,
+            part_bounds,
+            local_bounds,
+            materials,
+            material_local_bounds,
+            material_slots,
+            material_parts,
+            occluders_after,
+            max_solid_box_min_dim,
+        }
+    }
+
+    #[inline]
+    fn parts_for_material(&self, material: u8) -> &[usize] {
+        let slot = self.material_slots[usize::from(material)];
+        if slot == u16::MAX { &[] } else { &self.material_parts[usize::from(slot)] }
     }
 
     /// Conservative local AABB of all solid parts.
@@ -587,22 +697,20 @@ impl CompiledPrefab {
         if !aabb_contains(&self.local_bounds, local_p) {
             return None;
         }
-        let mut hit: Option<(u8, usize)> = None;
-        for (idx, part) in self.parts.iter().enumerate() {
-            if !aabb_contains(&part.local_bounds, local_p) {
+        for idx in (0..self.part_bounds.len()).rev() {
+            if !aabb_contains(&self.part_bounds[idx], local_p) {
                 continue;
             }
+            let part = &self.parts[idx];
             if let Some(mat) = part.contains(local_p) {
-                if part.cutout {
-                    hit = None;
-                } else {
-                    hit = Some((mat, idx));
-                }
+                return if part.cutout { None } else { Some((mat, idx)) };
             }
         }
-        hit
+        None
     }
 }
+
+static NEXT_PREFAB_INSTANCE_ID: AtomicU64 = AtomicU64::new(1);
 
 fn transform_aabb(lb: &Aabb, pos: Vec3, sin_yaw: f64, cos_yaw: f64, scale: f64) -> Aabb {
     let lc = lb.centre();
@@ -621,8 +729,9 @@ fn transform_aabb(lb: &Aabb, pos: Vec3, sin_yaw: f64, cos_yaw: f64, scale: f64) 
 }
 
 /// Placed prefab instance compiled into world space, implementing [`Solid`].
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug)]
 pub struct PrefabInstanceSolid {
+    id: u64,
     prefab: Arc<CompiledPrefab>,
     position: Vec3,
     sin_yaw: f64,
@@ -631,6 +740,19 @@ pub struct PrefabInstanceSolid {
     inv_scale: f64,
     world_bounds: Aabb,
     material_bounds: Vec<(u8, Aabb)>,
+}
+
+impl PartialEq for PrefabInstanceSolid {
+    fn eq(&self, other: &Self) -> bool {
+        self.prefab == other.prefab
+            && self.position == other.position
+            && self.sin_yaw == other.sin_yaw
+            && self.cos_yaw == other.cos_yaw
+            && self.scale == other.scale
+            && self.inv_scale == other.inv_scale
+            && self.world_bounds == other.world_bounds
+            && self.material_bounds == other.material_bounds
+    }
 }
 
 fn aabb_contains_aabb(outer: &Aabb, inner: &Aabb) -> bool {
@@ -808,6 +930,42 @@ fn obb_overlaps_part(
     }
 }
 
+fn part_strictly_contains_obb(
+    part: &CompiledPrefabPart,
+    local_box: &Aabb,
+    corners: &[Vec3; 8],
+    pad: f64,
+) -> bool {
+    match part.kind {
+        CompiledPartKind::Cuboid { min, max, .. } => {
+            min[0] + pad <= local_box.lo.x
+                && local_box.hi.x <= max[0] - pad
+                && min[1] + pad <= local_box.lo.y
+                && local_box.hi.y <= max[1] - pad
+                && min[2] + pad <= local_box.lo.z
+                && local_box.hi.z <= max[2] - pad
+        }
+        CompiledPartKind::RotatedBox { centre, half, rot_cols, .. } => {
+            let hx = half[0] - pad;
+            let hy = half[1] - pad;
+            let hz = half[2] - pad;
+            if hx <= 0.0 || hy <= 0.0 || hz <= 0.0 {
+                return false;
+            }
+            corners.iter().all(|&pt| {
+                let q = [pt.x - centre[0], pt.y - centre[1], pt.z - centre[2]];
+                let lx = rot_cols[0][0] * q[0] + rot_cols[0][1] * q[1] + rot_cols[0][2] * q[2];
+                let ly = rot_cols[1][0] * q[0] + rot_cols[1][1] * q[1] + rot_cols[1][2] * q[2];
+                let lz = rot_cols[2][0] * q[0] + rot_cols[2][1] * q[1] + rot_cols[2][2] * q[2];
+                lx.abs() <= hx && ly.abs() <= hy && lz.abs() <= hz
+            })
+        }
+        CompiledPartKind::Cylinder { .. }
+        | CompiledPartKind::Ellipsoid { .. }
+        | CompiledPartKind::BoatHull { .. } => false,
+    }
+}
+
 impl PrefabInstanceSolid {
     /// Compiles an instance placed at `position`, rotated by `yaw_deg` around `+Z` (counter-clockwise
     /// from `+Y` North), and uniformly scaled by `scale`.
@@ -822,7 +980,14 @@ impl PrefabInstanceSolid {
             .map(|&(m, lb)| (m, transform_aabb(&lb, pos, sin_yaw, cos_yaw, scale)))
             .collect();
         let inv_scale = 1.0 / scale;
-        Self { prefab, position: pos, sin_yaw, cos_yaw, scale, inv_scale, world_bounds, material_bounds }
+        let id = NEXT_PREFAB_INSTANCE_ID.fetch_add(1, Ordering::Relaxed);
+        Self { id, prefab, position: pos, sin_yaw, cos_yaw, scale, inv_scale, world_bounds, material_bounds }
+    }
+
+    /// Underlying shared [`CompiledPrefab`].
+    #[must_use]
+    pub const fn compiled(&self) -> &Arc<CompiledPrefab> {
+        &self.prefab
     }
 
     /// Transforms a world point `p` into this instance's local prefab frame.
@@ -844,9 +1009,23 @@ impl PrefabInstanceSolid {
         if !aabb_contains(&self.world_bounds, p) {
             return None;
         }
+        type EvalCacheSlot = Cell<(u64, [u64; 3], Option<(u8, Option<f32>)>)>;
+        thread_local! {
+            static EVAL_CACHE: [EvalCacheSlot; 8] =
+                const { [const { Cell::new((0, [0; 3], None)) }; 8] };
+        }
+        let bits = [p.x.to_bits(), p.y.to_bits(), p.z.to_bits()];
+        let slot = (self.id as usize) & 7;
+        if let Some(hit) = EVAL_CACHE.with(|c| {
+            let (id, kbits, val) = c[slot].get();
+            (id == self.id && kbits == bits).then_some(val)
+        }) {
+            return hit;
+        }
         let lp = self.world_to_local(p);
-        let (mat, idx) = self.prefab.eval_local(lp)?;
-        Some((mat, self.prefab.parts[idx].sway_weight(lp)))
+        let res = self.prefab.eval_local(lp).map(|(mat, idx)| (mat, self.prefab.parts[idx].sway_weight(lp)));
+        EVAL_CACHE.with(|c| c[slot].set((self.id, bits, res)));
+        res
     }
 
     /// Resolved world material index at world point `p`, if occupied.
@@ -879,12 +1058,18 @@ impl PrefabInstanceSolid {
         &self.material_bounds
     }
 
-    /// Whether any non-cutout part of `material` intersects `b` without being wholly occluded or
-    /// carved away by a later part in the prefab.
+    /// Conservative spatial cover of world box `b` for `material` inside this instance alone.
+    ///
+    /// Returns [`Cover::Inside`] only when every point in `b` provably evaluates to `material`
+    /// without later cutouts or different-material parts intersecting `b`.
     #[must_use]
-    pub fn overlaps_material(&self, b: &Aabb, material: u8) -> bool {
+    pub fn cover_material(&self, b: &Aabb, material: u8) -> Cover {
         if !self.material_bounds(material).is_some_and(|mb| mb.overlaps(b)) {
-            return false;
+            return Cover::Outside;
+        }
+        let part_indices = self.prefab.parts_for_material(material);
+        if part_indices.is_empty() {
+            return Cover::Outside;
         }
         let c = b.centre() - self.position;
         let h = b.size() * 0.5;
@@ -893,13 +1078,19 @@ impl PrefabInstanceSolid {
             (-self.sin_yaw * c.x + self.cos_yaw * c.y) * self.inv_scale,
             c.z * self.inv_scale,
         );
-        let pad = 1.0e-11 * (lc.length() + h.length() * self.inv_scale + 1.0);
+        let world_mag = b.lo.length().max(b.hi.length()).max(self.position.length());
+        let pad = 1.0e-11 * (lc.length() + h.length() * self.inv_scale + 1.0)
+            + 16.0 * f64::EPSILON * world_mag * self.inv_scale;
         let hs = [h.x * self.inv_scale + pad, h.y * self.inv_scale + pad, h.z * self.inv_scale + pad];
         let u0 = [self.cos_yaw, -self.sin_yaw, 0.0];
         let u1 = [self.sin_yaw, self.cos_yaw, 0.0];
         let lh = Vec3::new(
-            self.cos_yaw.abs() * h.x * self.inv_scale + self.sin_yaw.abs() * h.y * self.inv_scale + pad,
-            self.sin_yaw.abs() * h.x * self.inv_scale + self.cos_yaw.abs() * h.y * self.inv_scale + pad,
+            self.cos_yaw.abs() * h.x * self.inv_scale
+                + self.sin_yaw.abs() * h.y * self.inv_scale
+                + (self.cos_yaw.abs() + self.sin_yaw.abs()) * pad,
+            self.sin_yaw.abs() * h.x * self.inv_scale
+                + self.cos_yaw.abs() * h.y * self.inv_scale
+                + (self.cos_yaw.abs() + self.sin_yaw.abs()) * pad,
             h.z * self.inv_scale + pad,
         );
         let local_box = Aabb::new(lc - lh, lc + lh);
@@ -916,25 +1107,60 @@ impl PrefabInstanceSolid {
             lc - ux + uy + uz,
             lc + ux + uy + uz,
         ];
+        let world_contains_b = aabb_contains_aabb(&self.world_bounds, b);
+        let b_size = b.size();
+        let min_b_local = b_size.x.min(b_size.y).min(b_size.z) * self.inv_scale;
+        let might_be_inside = world_contains_b && min_b_local <= self.prefab.max_solid_box_min_dim;
         let parts = &self.prefab.parts;
-        for (idx, part) in parts.iter().enumerate() {
-            if part.cutout || !part.uses_material(material) {
-                continue;
-            }
+        let mut any_mixed = false;
+        for &idx in part_indices {
+            let part = &parts[idx];
             if !obb_overlaps_part(lc, hs, u0, u1, &local_box, part) {
                 continue;
             }
-            let occluded = parts[idx + 1..].iter().any(|later| {
-                (later.cutout || !later.uses_material(material))
+            let can_be_inside =
+                might_be_inside && part_strictly_contains_obb(part, &local_box, &corners, pad);
+            let mut occluded = false;
+            let mut any_later_interference = false;
+            for &j in &self.prefab.occluders_after[idx] {
+                let later = &parts[j];
+                if !(later.cutout || !later.only_material(material)) {
+                    continue;
+                }
+                if (later.cutout || !later.uses_material(material))
                     && !matches!(later.kind, CompiledPartKind::BoatHull { .. })
                     && aabb_contains_aabb(later.bounds(), &local_box)
                     && corners.iter().all(|&pt| later.contains(pt).is_some())
-            });
-            if !occluded {
-                return true;
+                {
+                    occluded = true;
+                    break;
+                }
+                if can_be_inside
+                    && !any_later_interference
+                    && obb_overlaps_part(lc, hs, u0, u1, &local_box, later)
+                {
+                    any_later_interference = true;
+                }
             }
+            if occluded {
+                continue;
+            }
+            if can_be_inside && !any_later_interference {
+                return Cover::Inside;
+            }
+            if !might_be_inside {
+                return Cover::Mixed;
+            }
+            any_mixed = true;
         }
-        false
+        if any_mixed { Cover::Mixed } else { Cover::Outside }
+    }
+
+    /// Whether any non-cutout part of `material` intersects `b` without being wholly occluded or
+    /// carved away by a later part in the prefab.
+    #[must_use]
+    pub fn overlaps_material(&self, b: &Aabb, material: u8) -> bool {
+        self.cover_material(b, material) != Cover::Outside
     }
 
     /// Uniform placement scale.
@@ -1171,6 +1397,74 @@ impl PrefabSpatialIndex {
         }
     }
 
+    /// Conservative spatial cover of `boxed` for `material` across all indexed instances.
+    #[must_use]
+    pub fn cover_material(&self, boxed: &Aabb, material: u8) -> Cover {
+        let Some(ext) = self.extent else { return Cover::Outside };
+        if !ext.overlaps(boxed) {
+            return Cover::Outside;
+        }
+        let Some(&(_, mb)) = self.material_bounds.iter().find(|&&(mat, _)| mat == material) else {
+            return Cover::Outside;
+        };
+        if !mb.overlaps(boxed) {
+            return Cover::Outside;
+        }
+        let query = Aabb::new(
+            Vec3::new(
+                boxed.lo.x.max(ext.lo.x).max(mb.lo.x),
+                boxed.lo.y.max(ext.lo.y).max(mb.lo.y),
+                boxed.lo.z.max(ext.lo.z).max(mb.lo.z),
+            ),
+            Vec3::new(
+                boxed.hi.x.min(ext.hi.x).min(mb.hi.x),
+                boxed.hi.y.min(ext.hi.y).min(mb.hi.y),
+                boxed.hi.z.min(ext.hi.z).min(mb.hi.z),
+            ),
+        );
+        let tx0 = tile_coord(query.lo.x, self.tile_size);
+        let tx1 = tile_coord(query.hi.x, self.tile_size);
+        let ty0 = tile_coord(query.lo.y, self.tile_size);
+        let ty1 = tile_coord(query.hi.y, self.tile_size);
+        if tx0 > tx1 || ty0 > ty1 {
+            return Cover::Outside;
+        }
+        let nx = i64::from(tx1) - i64::from(tx0) + 1;
+        let ny = i64::from(ty1) - i64::from(ty0) + 1;
+        let check_inst = |idx: usize| -> Cover {
+            match self.instances[idx].cover_material(boxed, material) {
+                Cover::Outside => Cover::Outside,
+                Cover::Mixed => Cover::Mixed,
+                Cover::Inside => {
+                    let shadowed = self.instances[..idx].iter().any(|prev| prev.bounds().overlaps(boxed));
+                    if shadowed { Cover::Mixed } else { Cover::Inside }
+                }
+            }
+        };
+        if nx.saturating_mul(ny) <= MAX_DIRECT_TILE_PROBES {
+            for ty in ty0..=ty1 {
+                for tx in tx0..=tx1 {
+                    let list = self.tiles.get(tx, ty);
+                    for &idx in list {
+                        let c = check_inst(idx);
+                        if c != Cover::Outside {
+                            return c;
+                        }
+                    }
+                }
+            }
+            Cover::Outside
+        } else {
+            for idx in 0..self.instances.len() {
+                let c = check_inst(idx);
+                if c != Cover::Outside {
+                    return c;
+                }
+            }
+            Cover::Outside
+        }
+    }
+
     /// Builds per-material disjoint [`Solid`] slices restricted to instances overlapping `boxed`.
     /// Every point `p` and sub-box `b` inside `boxed` evaluates identically to the global index,
     /// without scanning distant instances or unrelated world materials.
@@ -1287,13 +1581,20 @@ impl Solid for PrefabLocalMaterialSolid {
     }
 
     fn cover(&self, b: &Aabb) -> Cover {
-        if self.bounds.overlaps(b)
-            && self.instances.iter().any(|inst| inst.overlaps_material(b, self.material))
-        {
-            Cover::Mixed
-        } else {
-            Cover::Outside
+        if !self.bounds.overlaps(b) {
+            return Cover::Outside;
         }
+        for (i, inst) in self.instances.iter().enumerate() {
+            match inst.cover_material(b, self.material) {
+                Cover::Outside => {}
+                Cover::Mixed => return Cover::Mixed,
+                Cover::Inside => {
+                    let shadowed = self.instances[..i].iter().any(|prev| prev.bounds().overlaps(b));
+                    return if shadowed { Cover::Mixed } else { Cover::Inside };
+                }
+            }
+        }
+        Cover::Outside
     }
 }
 
@@ -1336,10 +1637,6 @@ impl Solid for PrefabMaterialSolid {
     }
 
     fn cover(&self, b: &Aabb) -> Cover {
-        if self.bounds.overlaps(b) && self.index.any_overlapping(b, Some(self.material)) {
-            Cover::Mixed
-        } else {
-            Cover::Outside
-        }
+        if self.bounds.overlaps(b) { self.index.cover_material(b, self.material) } else { Cover::Outside }
     }
 }
