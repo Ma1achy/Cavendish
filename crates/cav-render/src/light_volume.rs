@@ -593,6 +593,88 @@ pub fn texel_of(cell: [i64; 3], side: i64) -> [u32; 3] {
     cell.map(|c| (c & (side - 1)) as u32)
 }
 
+/// Coalesces strictly overlapping `Box3` regions so redundant multi-LOD chunk/brick updates
+/// covering the same shadow-window blocks are cleared and filled once.
+fn coalesce_overlapping_boxes(mut boxes: Vec<Box3>) -> Vec<Box3> {
+    if boxes.len() <= 1 {
+        return boxes;
+    }
+    let mut changed = true;
+    while changed && boxes.len() > 1 {
+        changed = false;
+        let mut i = 0;
+        while i < boxes.len() {
+            let mut j = i + 1;
+            while j < boxes.len() {
+                let a = boxes[i];
+                let b = boxes[j];
+                let overlaps = (0..3).all(|axis| a.lo[axis] < b.hi[axis] && b.lo[axis] < a.hi[axis]);
+                if overlaps {
+                    boxes[i] = Box3 {
+                        lo: [0, 1, 2].map(|axis| a.lo[axis].min(b.lo[axis])),
+                        hi: [0, 1, 2].map(|axis| a.hi[axis].max(b.hi[axis])),
+                    };
+                    boxes.swap_remove(j);
+                    changed = true;
+                } else {
+                    j += 1;
+                }
+            }
+            i += 1;
+        }
+    }
+    boxes
+}
+
+/// Updates resident `ShadowWindows` for `voxel_boxes` using per-level `shifts` and a direct
+/// `BlockGrid` filler `(block_shift, block_box, grid)`, optionally coalescing overlapping
+/// block boxes per level.
+fn update_shadow_windows_boxes_impl(
+    windows: &mut ShadowWindows,
+    shifts: [u32; LEVELS],
+    voxel_boxes: &[([i64; 3], [i64; 3])],
+    coalesce: bool,
+    mut fill_block_box: impl FnMut(u32, Box3, &mut cav_sim::world::light::shadow::BlockGrid),
+) {
+    let mut level_boxes = Vec::with_capacity(voxel_boxes.len().min(64));
+    for (k, &block_shift) in shifts.iter().enumerate() {
+        let Some(win_box) = windows.resident(k) else { continue };
+        level_boxes.clear();
+        for &(vlo, vhi) in voxel_boxes {
+            if vhi[0] <= vlo[0] || vhi[1] <= vlo[1] || vhi[2] <= vlo[2] {
+                continue;
+            }
+            let blo = vlo.map(|c| c >> block_shift);
+            let bhi = vhi.map(|c| (c.saturating_sub(1) >> block_shift).saturating_add(1));
+            if let Some(b) = (Box3 { lo: blo, hi: bhi }).intersect(&win_box) {
+                level_boxes.push(b);
+            }
+        }
+        if level_boxes.is_empty() {
+            continue;
+        }
+        if coalesce {
+            level_boxes = coalesce_overlapping_boxes(std::mem::take(&mut level_boxes));
+        }
+        let grid = windows.grid_mut_dirty(k);
+        for &b in &level_boxes {
+            grid.clear_box(b.lo, b.hi);
+            fill_block_box(block_shift, b, grid);
+        }
+    }
+}
+
+/// Updates all resident `ShadowWindows` for `voxel_boxes` using per-level `shifts` and a direct
+/// `BlockGrid` filler `(block_shift, block_box, grid)`, coalescing overlapping block boxes.
+pub(crate) fn update_shadow_windows_boxes_direct(
+    windows: &mut ShadowWindows,
+    shifts: [u32; LEVELS],
+    voxel_boxes: &[([i64; 3], [i64; 3])],
+    fill_block_box: impl FnMut(u32, Box3, &mut cav_sim::world::light::shadow::BlockGrid),
+) {
+    update_shadow_windows_boxes_impl(windows, shifts, voxel_boxes, true, fill_block_box);
+}
+
 // ---- the fetch's twin --------------------------------------------------------------------------
 
 /// What the fetch needs of the frame: where the view's target is in each level's cells and which
@@ -1445,26 +1527,20 @@ impl LightVolume {
         voxel_boxes: &[([i64; 3], [i64; 3])],
         collect: &impl Fn([i64; 3], [i64; 3]) -> Vec<[i64; 3]>,
     ) {
-        for k in 0..LEVELS {
-            let block_shift = self.clipmap.shifts()[k];
-            let Some(win_box) = self.windows.resident(k) else { continue };
-            for &(vlo, vhi) in voxel_boxes {
-                if vhi[0] <= vlo[0] || vhi[1] <= vlo[1] || vhi[2] <= vlo[2] {
-                    continue;
+        let shifts = self.clipmap.shifts();
+        update_shadow_windows_boxes_impl(
+            &mut self.windows,
+            shifts,
+            voxel_boxes,
+            false,
+            |block_shift, b, grid| {
+                let r_vlo = b.lo.map(|x| x << block_shift);
+                let r_vhi = b.hi.map(|x| x << block_shift);
+                for v in collect(r_vlo, r_vhi) {
+                    grid.mark_voxel(v);
                 }
-                let blo = vlo.map(|c| c >> block_shift);
-                let bhi = vhi.map(|c| (c.saturating_sub(1) >> block_shift).saturating_add(1));
-                if let Some(b) = (Box3 { lo: blo, hi: bhi }).intersect(&win_box) {
-                    let grid = self.windows.grid_mut_dirty(k);
-                    grid.clear_box(b.lo, b.hi);
-                    let r_vlo = b.lo.map(|x| x << block_shift);
-                    let r_vhi = b.hi.map(|x| x << block_shift);
-                    for v in collect(r_vlo, r_vhi) {
-                        grid.mark_voxel(v);
-                    }
-                }
-            }
-        }
+            },
+        );
     }
 
     /// Marks all clipmap cells pending while leaving cached shadow windows intact.
@@ -1487,6 +1563,23 @@ impl LightVolume {
     ) {
         if !occ_voxel_boxes.is_empty() {
             self.update_shadow_windows_boxes(occ_voxel_boxes, &collect);
+        }
+        if !light_voxel_boxes.is_empty() {
+            self.clipmap.invalidate_voxel_boxes(light_voxel_boxes);
+        }
+    }
+
+    /// Direct block-grid variant of [`Self::invalidate_occupancy_with_light_boxes`] that avoids
+    /// materialising intermediate `Vec<[i64; 3]>` voxel lists during streaming arrivals.
+    pub(crate) fn invalidate_occupancy_with_block_filler(
+        &mut self,
+        occ_voxel_boxes: &[([i64; 3], [i64; 3])],
+        light_voxel_boxes: &[([i64; 3], [i64; 3])],
+        fill: impl FnMut(u32, Box3, &mut cav_sim::world::light::shadow::BlockGrid),
+    ) {
+        if !occ_voxel_boxes.is_empty() {
+            let shifts = self.clipmap.shifts();
+            update_shadow_windows_boxes_direct(&mut self.windows, shifts, occ_voxel_boxes, fill);
         }
         if !light_voxel_boxes.is_empty() {
             self.clipmap.invalidate_voxel_boxes(light_voxel_boxes);
