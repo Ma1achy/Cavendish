@@ -734,7 +734,7 @@ fn vsw_7_watertight_corner_pins_canonical_rules_and_chunk_boundary() {
 
 #[test]
 fn vsw_7_library_forest_foliage_sway_is_visible_and_lipschitz_safe() {
-    for scene_name in ["alpine-valley", "aegean-village", "tree-arboretum"] {
+    for scene_name in ["alpine-valley", "aegean-village", "tree-arboretum", "lighting-plaza"] {
         let scene = cav_sim::load(scene_name).unwrap_or_else(|e| panic!("load {scene_name}: {e}"));
         let world = scene.world.as_ref().expect("world");
         let wind =
@@ -750,9 +750,10 @@ fn vsw_7_library_forest_foliage_sway_is_visible_and_lipschitz_safe() {
         let sb = pack_sway_byte(SwayKind::Foliage, 1.0);
         let disp_top = sway_displace([10.0, 12.0, 7.5], 1, sb, rule, &wind, [0.0, -40.0, 5.0], [0, 0]);
         let disp_mag = (disp_top[0] * disp_top[0] + disp_top[1] * disp_top[1]).sqrt();
+        let min_disp = if scene_name == "lighting-plaza" { 0.05 } else { 0.08 };
         assert!(
-            disp_mag >= 0.08,
-            "{scene_name}: static forest LOD foliage at 7.5 m should visibly sway (>= 8 cm), got {disp_mag:.4} m"
+            disp_mag >= min_disp,
+            "{scene_name}: static forest LOD foliage at 7.5 m should visibly sway (>= {min_disp} m), got {disp_mag:.4} m"
         );
         let (_, swap_mult) = cav_render::sway::sway_lipschitz_bound(rule, &wind, 250.0);
         assert!(

@@ -1989,6 +1989,7 @@ impl Renderer {
                     &self.rig,
                     frame.scene,
                     crate::rig::RigViewParams {
+                        pane_id: target.id(),
                         time: frame.time,
                         origin: camera.origin,
                         eye_rel: camera.eye.to_f32(),
@@ -2956,13 +2957,12 @@ impl Renderer {
         {
             let hdr_state = hdr_lock.as_mut().map(|g| g.as_ref().expect("built above"));
             if world_draw.is_some() || piece_draw.is_some() || rig_draw.is_some() {
-                let world_pipes = hdr_state.map_or(&self.world, |h| &h.world);
                 let cloud_shadow_res = clouds_prepared.and_then(|cp| clouds_lock.shadow_resources(cp));
                 let sun_shadows_on = world_draw.is_some_and(|d| d.sun_shadows);
                 let piece_shadow_ref = piece_shadow_lock.as_deref().and_then(|opt| opt.as_ref());
                 world_gpu.prepare_group3(
                     &gpu.device,
-                    world_pipes,
+                    &self.world,
                     sun_shadows_on,
                     cloud_shadow_res,
                     piece_shadow_ref,

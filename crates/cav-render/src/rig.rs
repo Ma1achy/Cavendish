@@ -44,9 +44,15 @@ pub enum RigLod {
 
 /// Selects the visual [`RigLod`] for a projected finest-voxel pixel size `voxel_px` with
 /// hysteresis around `1.2 / 1.5 px` (`L0 <-> L1`) and `0.45 / 0.60 px` (`L1 <-> L2`).
+///
+/// `NaN` and `+inf` fall back safely to full-resolution [`RigLod::L0`]; non-positive (`<= 0.0` or
+/// `-inf`) maps to [`RigLod::L2`].
 #[must_use]
 pub fn select_rig_lod(prev: Option<RigLod>, voxel_px: f64) -> RigLod {
-    if !voxel_px.is_finite() || voxel_px <= 0.0 {
+    if voxel_px.is_nan() || voxel_px == f64::INFINITY {
+        return RigLod::L0;
+    }
+    if voxel_px <= 0.0 {
         return RigLod::L2;
     }
     match prev {
@@ -163,7 +169,7 @@ const MESH_ID_MASK: u32 = 0x0000_FFFF;
 #[derive(Clone, Copy, Debug, PartialEq, Pod, Zeroable)]
 pub struct GpuRigQuad {
     /// Packed bone-local lattice coordinates:
-    /// `[plane | (u0 << 16), u1 | (v0 << 16), v1 | (face << 16), 0]`.
+    /// `[plane | (u0 << 16), u1 | (v0 << 16), v1 | (face << 16), sway_byte | (ao_byte << 8)]`.
     pub coords: [u32; 4],
     /// Linear-space RGBA colour of this greedy quad.
     pub colour: [f32; 4],
@@ -212,15 +218,14 @@ pub struct GpuRigWind {
     pub look: [f32; 4],
 }
 
-/// One per-frame instanced bone transform (`32 B`) supplied in vertex slot `0` with
-/// `VertexStepMode::Instance`.
+/// One per-frame instanced bone transform (`32 B`) stored in `rig_instances` (`@group(0) @binding(3)`).
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq, Pod, Zeroable)]
 pub struct RigInstance {
     /// Bone origin relative to the camera's target (`world_bone_origin - camera.origin`, metres,
     /// subtracted in `f64` first).
     pub pos: [f32; 3],
-    /// Low `29` bits = `mesh_id` into `rig_meshes`; upper bits = selection, paper & test flags.
+    /// Low `16` bits = `mesh_id` into `rig_meshes`; upper bits = selection, paper, sway & root height flags.
     pub mesh_and_flags: u32,
     /// World orientation quaternion `[x, y, z, w]` matching `cav_core::Quat`.
     pub rot: [f32; 4],
@@ -277,6 +282,10 @@ pub struct RigGpuStats {
     pub last_frame_quad_refs_bytes: u64,
     /// Cumulative number of `rig_quad_refs` buffer uploads performed.
     pub quad_ref_uploads: u64,
+    /// Current capacity of the `rig_quad_refs` GPU buffer, in quad references.
+    pub quad_refs_capacity: u32,
+    /// Number of allocations / capacity growths of the GPU `rig_quad_refs` buffer.
+    pub quad_refs_allocs: u64,
     /// Number of rigged bodies per [`RigLod`] tier (`[L0, L1, L2]`) on the most recent frame.
     pub last_frame_lods: [usize; 3],
 }
@@ -304,6 +313,8 @@ pub(crate) struct RigDraw<'a> {
 /// Optional camera angular-size parameters enabling distance LODs for [`RigGpu`].
 #[derive(Clone, Copy, Debug)]
 pub struct RigLodView {
+    /// Unique pane identifier (`PaneTarget::id`) isolating per-pane hysteresis history.
+    pub pane_id: u64,
     /// Camera eye in world coordinates (metres).
     pub eye_world: Vec3,
     /// Vertical focal length in pixels (`viewport_h / (2 * tan(fov_y / 2))` or ortho scale).
@@ -314,6 +325,7 @@ pub struct RigLodView {
 
 /// View parameters passed to [`RigGpu::prepare`].
 pub(crate) struct RigViewParams<'a> {
+    pub(crate) pane_id: u64,
     pub(crate) time: Time,
     pub(crate) origin: Vec3,
     pub(crate) eye_rel: [f32; 3],
@@ -1194,8 +1206,8 @@ pub(crate) struct RigGpu {
     // Cache `(bones_digest, materials_digest, paper, lod_shift)` -> list of resident `mesh_id`s per bone.
     species_cache: HashMap<(u128, u128, bool, u8), CachedSpeciesMeshes>,
 
-    // Per-body hysteresis LOD history (`body_index -> RigLod`).
-    lod_history: HashMap<usize, RigLod>,
+    // Per-pane, per-body hysteresis LOD history (`pane_id -> (body_index -> RigLod)`).
+    lod_history: HashMap<u64, HashMap<usize, RigLod>>,
 
     // Bounded LRU cache of `Arc<VoxTree>` per `(bone_part, mass, palette)` digest.
     tree_cache: HashMap<u128, (u64, Arc<VoxTree>)>,
@@ -1452,6 +1464,9 @@ impl RigGpu {
         let tree = self.get_or_build_bone_tree(bone, materials, tree_key)?;
         let local_mesh =
             get_or_build_rig_bone_mesh(&tree, &palette, &sway_palette, fallback_rgb, key_salt, lod_shift);
+        if self.free_slots.is_empty() && self.slots.len() >= MAX_RIG_MESHES as usize {
+            return Err(format!("rig mesh table full: more than {MAX_RIG_MESHES} unique bone meshes"));
+        }
         let quad_count = u32::try_from(local_mesh.quads.len())
             .map_err(|_| format!("bone `{}`: too many quads ({})", bone.name, local_mesh.quads.len()))?;
         let block = self.alloc_arena_block(quad_count)?;
@@ -1460,9 +1475,6 @@ impl RigGpu {
             id
         } else {
             let next = self.slots.len();
-            if next >= MAX_RIG_MESHES as usize {
-                return Err(format!("rig mesh table full: more than {MAX_RIG_MESHES} unique bone meshes"));
-            }
             self.slots.push(None);
             next as u32
         };
@@ -1581,13 +1593,16 @@ impl RigGpu {
         hidden: &[String],
         cached_poses: &CachedPoses,
         lod_view: Option<RigLodView>,
-    ) -> [usize; 3] {
+    ) {
         self.scratch_body_lods.clear();
-        let mut counts = [0usize; 3];
         let Some(lv) = lod_view else {
-            self.lod_history.clear();
-            return counts;
+            return;
         };
+        if self.lod_history.len() >= 64 && !self.lod_history.contains_key(&lv.pane_id) {
+            // Bound cached pane count so ephemeral offscreen targets cannot grow indefinitely.
+            self.lod_history.clear();
+        }
+        let pane_hist = self.lod_history.entry(lv.pane_id).or_default();
         let poses = &cached_poses.poses;
         for (n, body) in scene.bodies.iter().enumerate() {
             if !hidden.is_empty() && hidden.contains(&body.label) {
@@ -1612,13 +1627,11 @@ impl RigGpu {
                 lv.focal_px,
                 lv.ortho,
             );
-            let prev = self.lod_history.get(&n).copied();
+            let prev = pane_hist.get(&n).copied();
             let lod = select_rig_lod(prev, v_px);
-            self.lod_history.insert(n, lod);
+            pane_hist.insert(n, lod);
             self.scratch_body_lods.push(lod);
-            counts[lod as usize] += 1;
         }
-        counts
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1791,7 +1804,7 @@ impl RigGpu {
         if !scene_matched {
             self.lod_history.clear();
         }
-        let pre_lod_counts = self.resolve_body_lods(scene, eval_time, hidden, &cached_poses, lod_view);
+        self.resolve_body_lods(scene, eval_time, hidden, &cached_poses, lod_view);
 
         if scene_matched
             && !any_live
@@ -1812,6 +1825,7 @@ impl RigGpu {
                 self.stats.last_frame_batches = 0;
                 self.stats.last_frame_quads_drawn = 0;
                 self.stats.last_instance_bytes = 0;
+                self.stats.last_frame_quad_refs_bytes = 0;
                 self.stats.last_frame_lods = cf.lod_counts;
                 return Ok(false);
             }
@@ -1843,11 +1857,11 @@ impl RigGpu {
             self.stats.last_frame_batches = self.scratch_batches.len();
             self.stats.last_frame_quads_drawn = cf.total_quads;
             self.stats.last_instance_bytes = instance_bytes;
+            self.stats.last_frame_quad_refs_bytes = 0;
             self.stats.last_frame_lods = cf.lod_counts;
             return Ok(true);
         }
 
-        let _ = pre_lod_counts;
         self.cached_frame = None;
         self.scratch_instances.clear();
         self.scratch_instance_mesh_ids.clear();
@@ -1905,8 +1919,10 @@ impl RigGpu {
         }
 
         let total_insts = self.scratch_instances.len();
-        let total_verts = u32::try_from(total_quads * 6)
-            .map_err(|_| format!("rig batch vertex count overflow: {total_quads} quads"))?;
+        let total_verts = total_quads
+            .checked_mul(6)
+            .and_then(|v| u32::try_from(v).ok())
+            .ok_or_else(|| format!("rig batch vertex count overflow: {total_quads} quads"))?;
         self.scratch_batches.push(RigDrawBatch {
             first_instance: 0,
             instance_count: 1,
@@ -1971,6 +1987,7 @@ impl RigGpu {
         view: RigViewParams<'_>,
     ) -> Result<Option<RigDraw<'_>>, String> {
         let lod_view = view.allow_lod.then_some(RigLodView {
+            pane_id: view.pane_id,
             eye_world: view.eye_world,
             focal_px: view.focal_px,
             ortho: view.ortho,
@@ -1992,13 +2009,15 @@ impl RigGpu {
         let total_verts = self.scratch_batches.first().map_or(0, |b| b.vertex_count);
         let needed_instances = (self.scratch_instances.len() as u32).max(INITIAL_RIG_INSTANCES);
         let needed_meshes = (self.slots.len() as u32).max(INITIAL_RIG_MESHES);
-        let needed_quad_refs = total_quads.max(INITIAL_RIG_QUADS);
+        let limits = gpu.device.limits();
+        let max_binding_bytes = limits.max_storage_buffer_binding_size.min(limits.max_buffer_size);
 
         if self.buffers.is_none() {
             let quads_cap = self.quad_capacity;
             let meshes_cap = needed_meshes.next_power_of_two();
             let instances_cap = needed_instances.next_power_of_two();
-            let quad_refs_cap = needed_quad_refs.next_power_of_two();
+            let quad_refs_cap = quad_refs_capacity_for_limit(total_quads, 0, max_binding_bytes)?
+                .expect("initial quad_refs allocation must return a non-zero capacity");
             let quads = tracked::buffer(
                 gpu,
                 GpuMemoryKind::ChunkMeshes,
@@ -2046,6 +2065,8 @@ impl RigGpu {
             self.stats.quad_allocs += 1;
             self.stats.mesh_allocs += 1;
             self.stats.instance_allocs += 1;
+            self.stats.quad_refs_allocs += 1;
+            self.stats.quad_refs_capacity = quad_refs_cap;
             self.dirty_all_quads = true;
             self.meshes_dirty = true;
             self.quad_refs_dirty = true;
@@ -2106,8 +2127,9 @@ impl RigGpu {
                 self.stats.instance_allocs += 1;
                 bind_group_dirty = true;
             }
-            if bufs.quad_refs_capacity < needed_quad_refs {
-                let new_cap = needed_quad_refs.next_power_of_two();
+            if let Some(new_cap) =
+                quad_refs_capacity_for_limit(total_quads, bufs.quad_refs_capacity, max_binding_bytes)?
+            {
                 bufs.quad_refs = tracked::buffer(
                     gpu,
                     GpuMemoryKind::ChunkMeshes,
@@ -2116,6 +2138,8 @@ impl RigGpu {
                     wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
                 );
                 bufs.quad_refs_capacity = new_cap;
+                self.stats.quad_refs_allocs += 1;
+                self.stats.quad_refs_capacity = new_cap;
                 self.quad_refs_dirty = true;
                 bind_group_dirty = true;
             }
@@ -2249,6 +2273,29 @@ impl RigGpu {
         self.uploaded_quad_refs_mesh_ids.extend_from_slice(&self.scratch_instance_mesh_ids);
         true
     }
+}
+
+/// Computes a bounded `rig_quad_refs` storage capacity (in `[u32; 2]` entries) that never
+/// exceeds `max_storage_binding_bytes`, returning `Ok(None)` if `current_cap` already suffices.
+fn quad_refs_capacity_for_limit(
+    total_quads: u32,
+    current_cap: u32,
+    max_storage_binding_bytes: u64,
+) -> Result<Option<u32>, String> {
+    let entry_bytes = size_of::<[u32; 2]>() as u64;
+    let max_binding_refs = (max_storage_binding_bytes / entry_bytes).min(u64::from(u32::MAX)) as u32;
+    if total_quads > max_binding_refs {
+        return Err(format!(
+            "rig_quad_refs exceeds WebGPU storage buffer binding limit: {total_quads} quads ({} B) > {max_storage_binding_bytes} B",
+            u64::from(total_quads) * entry_bytes
+        ));
+    }
+    if current_cap >= total_quads && current_cap > 0 {
+        return Ok(None);
+    }
+    let min_needed = total_quads.max(INITIAL_RIG_QUADS).min(max_binding_refs);
+    let capped = min_needed.checked_next_power_of_two().unwrap_or(max_binding_refs).min(max_binding_refs);
+    Ok(Some(capped.max(total_quads)))
 }
 
 /// Converts a [`BodyLocalMesh`] into packed [`GpuRigQuad`] records for the shader & CPU tests.
@@ -2726,11 +2773,21 @@ mod tests {
         assert_eq!(select_rig_lod(Some(RigLod::L2), 0.59), RigLod::L2);
         assert_eq!(select_rig_lod(Some(RigLod::L2), 0.61), RigLod::L1);
 
+        // Verify non-finite `+inf` and `NaN` fall back safely to full-resolution L0 (not L2),
+        // while `<= 0.0` / `-inf` map cleanly to L2.
+        for prev in [None, Some(RigLod::L0), Some(RigLod::L1), Some(RigLod::L2)] {
+            assert_eq!(select_rig_lod(prev, f64::INFINITY), RigLod::L0);
+            assert_eq!(select_rig_lod(prev, f64::NAN), RigLod::L0);
+            assert_eq!(select_rig_lod(prev, 0.0), RigLod::L2);
+            assert_eq!(select_rig_lod(prev, f64::NEG_INFINITY), RigLod::L2);
+        }
+
         // Real `alpine-valley` distance quad reduction: close-up hero (L0) vs far valley (L1/L2).
         clear_body_mesh_cache();
         let scene = cav_sim::load("alpine-valley").expect("load alpine-valley");
         let mut rig_gpu = RigGpu::new();
-        let close_view = RigLodView { eye_world: Vec3::new(-18.0, 6.0, 6.0), focal_px: 2600.0, ortho: false };
+        let close_view =
+            RigLodView { pane_id: 1, eye_world: Vec3::new(-18.0, 6.0, 6.0), focal_px: 2600.0, ortho: false };
         let close_frame = rig_gpu
             .prepare_cpu_with_lod(
                 &scene,
@@ -2746,7 +2803,12 @@ mod tests {
         let close_stats = rig_gpu.stats();
         assert!(close_stats.last_frame_lods[0] > 0, "close camera must select L0 trees");
 
-        let far_view = RigLodView { eye_world: Vec3::new(0.0, -450.0, 180.0), focal_px: 700.0, ortho: false };
+        let far_view = RigLodView {
+            pane_id: 2,
+            eye_world: Vec3::new(0.0, -450.0, 180.0),
+            focal_px: 700.0,
+            ortho: false,
+        };
         let far_frame = rig_gpu
             .prepare_cpu_with_lod(
                 &scene,
@@ -2804,8 +2866,12 @@ mod tests {
 
         // 2. Valley overview view (~240 m back, 1080p 45 deg FOV focal_px = 1304 -> triggers L1 at distance).
         let mut gpu_mid = RigGpu::new();
-        let mid_view =
-            Some(RigLodView { eye_world: Vec3::new(-45.0, -240.0, 65.0), focal_px: 1304.0, ortho: false });
+        let mid_view = Some(RigLodView {
+            pane_id: 1,
+            eye_world: Vec3::new(-45.0, -240.0, 65.0),
+            focal_px: 1304.0,
+            ortho: false,
+        });
         let _ = gpu_mid
             .prepare_cpu_with_lod(
                 &scene,
@@ -2839,8 +2905,12 @@ mod tests {
 
         // 3. Distant panoramic view (`420 m` back, browser 720p/45 deg focal_px = 869 -> L1/L2).
         let mut gpu_far = RigGpu::new();
-        let far_view =
-            Some(RigLodView { eye_world: Vec3::new(0.0, -420.0, 140.0), focal_px: 869.0, ortho: false });
+        let far_view = Some(RigLodView {
+            pane_id: 1,
+            eye_world: Vec3::new(0.0, -420.0, 140.0),
+            focal_px: 869.0,
+            ortho: false,
+        });
         let _ = gpu_far
             .prepare_cpu_with_lod(
                 &scene,
@@ -2887,5 +2957,133 @@ mod tests {
             far_stats.last_frame_quads_drawn,
             far_stats.last_frame_lods,
         );
+    }
+
+    #[test]
+    fn rig_quad_refs_respects_webgpu_storage_binding_limit() {
+        let limit_128mib = 128u64 << 20;
+        let max_refs = (limit_128mib / 8) as u32; // 16_777_216 entries
+
+        // Initial small request allocates INITIAL_RIG_QUADS cleanly.
+        assert_eq!(quad_refs_capacity_for_limit(100, 0, limit_128mib).unwrap(), Some(INITIAL_RIG_QUADS));
+        // Already large enough -> None (no reallocation).
+        assert_eq!(
+            quad_refs_capacity_for_limit(INITIAL_RIG_QUADS, INITIAL_RIG_QUADS, limit_128mib).unwrap(),
+            None
+        );
+        // Near-limit request (10M -> next_pot would be 16M == 128 MiB) caps cleanly at max_refs.
+        assert_eq!(
+            quad_refs_capacity_for_limit(10_000_000, INITIAL_RIG_QUADS, limit_128mib).unwrap(),
+            Some(max_refs)
+        );
+        // Non-power-of-two smaller device limit (e.g. 80 MiB = 10M refs): 9M quads caps to 10M rather than doubling to 16M!
+        let limit_80mib = 80u64 << 20;
+        let max_80_refs = (limit_80mib / 8) as u32;
+        assert_eq!(quad_refs_capacity_for_limit(9_000_000, 16_384, limit_80mib).unwrap(), Some(max_80_refs));
+        // Exceeding binding limit returns clean Err instead of allocating invalid buffer.
+        assert!(quad_refs_capacity_for_limit(max_80_refs + 1, 16_384, limit_80mib).is_err());
+    }
+
+    #[test]
+    fn rig_lod_history_is_independent_per_pane_and_survives_non_lod_frames() {
+        clear_body_mesh_cache();
+        let scene = cav_sim::load("alpine-valley").expect("load alpine-valley");
+        let mut rig_gpu = RigGpu::new();
+
+        // Pane 1 starts close (all L0); Pane 2 starts at hysteresis midpoint inside L1 band (~1.35 px:
+        // stays L1 if already L1, else L0 if previously unseen; we first push Pane 2 far to enter L1, then move into 1.35 px!).
+        let pane1_close = RigLodView {
+            pane_id: 101,
+            eye_world: Vec3::new(-18.0, 6.0, 6.0),
+            focal_px: 2600.0,
+            ortho: false,
+        };
+        let pane2_far = RigLodView {
+            pane_id: 202,
+            eye_world: Vec3::new(0.0, -450.0, 180.0),
+            focal_px: 700.0,
+            ortho: false,
+        };
+
+        let _ = rig_gpu
+            .prepare_cpu_with_lod(
+                &scene,
+                Time::from_seconds(0.0),
+                Vec3::ZERO,
+                None,
+                DrawStyle::Shaded,
+                &[],
+                Some(pane1_close),
+            )
+            .unwrap()
+            .unwrap();
+        let p1_lods = rig_gpu.stats().last_frame_lods;
+        assert_eq!(p1_lods[1] + p1_lods[2], 0, "pane 1 close must be 100% L0");
+
+        let _ = rig_gpu
+            .prepare_cpu_with_lod(
+                &scene,
+                Time::from_seconds(0.0),
+                Vec3::ZERO,
+                None,
+                DrawStyle::Shaded,
+                &[],
+                Some(pane2_far),
+            )
+            .unwrap()
+            .unwrap();
+        let p2_lods = rig_gpu.stats().last_frame_lods;
+        assert!(p2_lods[1] + p2_lods[2] > 0, "pane 2 far must select coarse LODs");
+        let p2_hist_before = rig_gpu.lod_history.get(&202).cloned().unwrap();
+
+        // Run both a `Wireframe` frame (`Ok(None)`) and a `complete` / `lod_view = None` `Shaded` frame
+        // (`Ok(Some(_))`, L0): neither may wipe pane 1/2 histories!
+        assert!(
+            rig_gpu
+                .prepare_cpu_with_lod(
+                    &scene,
+                    Time::from_seconds(0.0),
+                    Vec3::ZERO,
+                    None,
+                    DrawStyle::Wireframe,
+                    &[],
+                    None,
+                )
+                .unwrap()
+                .is_none()
+        );
+        let _ = rig_gpu
+            .prepare_cpu_with_lod(
+                &scene,
+                Time::from_seconds(0.0),
+                Vec3::ZERO,
+                None,
+                DrawStyle::Shaded,
+                &[],
+                None,
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            rig_gpu.lod_history.get(&202),
+            Some(&p2_hist_before),
+            "non-LOD draw must preserve pane hysteresis"
+        );
+
+        // Interleave pane 1 close -> must remain all L0 without thrashing from pane 2.
+        let _ = rig_gpu
+            .prepare_cpu_with_lod(
+                &scene,
+                Time::from_seconds(0.1),
+                Vec3::ZERO,
+                None,
+                DrawStyle::Shaded,
+                &[],
+                Some(pane1_close),
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(rig_gpu.stats().last_frame_lods, p1_lods);
+        assert_eq!(rig_gpu.lod_history.get(&202), Some(&p2_hist_before));
     }
 }

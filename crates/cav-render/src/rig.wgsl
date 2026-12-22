@@ -405,7 +405,9 @@ fn fs_rig(in: RigOut) -> @location(0) vec4<f32> {
     } else {
         // Same directional key + camera fill + ambient lighting as `shaders.wgsl::fs_mesh`.
         let key = max(dot(n, normalize(vec3<f32>(-0.45, -0.55, 0.70))), 0.0) * sun_vis;
-        let fill = max(dot(n, normalize(rig_wind.eye_lit.xyz - in.offset)), 0.0);
+        let to_eye = rig_wind.eye_lit.xyz - in.offset;
+        let eye_len2 = dot(to_eye, to_eye);
+        let fill = select(0.0, max(dot(n, to_eye * inverseSqrt(eye_len2)), 0.0), eye_len2 > 1.0e-12);
         lit_rgb = base_rgb * (0.32 * ao_f + 0.58 * key + 0.22 * fill * ao_f);
     }
     if (rig_wind.look.y >= 0.5) && (light.on.x >= 1u) {

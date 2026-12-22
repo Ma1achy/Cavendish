@@ -408,3 +408,167 @@ fn gpu_rig_4_pr_m3_and_pr_m2a_ledger_stability() {
     assert!(!bad_pr_m3.passed, "PR-M3 control: unledgered 64 MiB buffer must fail");
     drop(unledgered);
 }
+
+#[test]
+fn gpu_rig_lighting_parity_emitter_ao_and_sun_shadows() {
+    use cav_core::Vec3;
+    use cav_core::voxel::world::{ChunkCells, ChunkKey, WorldGrid};
+    use cav_core::voxel::{Leaf, morton};
+    use cav_sim::look::{LookSpec, SolarSpec};
+    use cav_sim::world::clipmap::WorldFrame;
+    use std::collections::BTreeMap;
+    use std::sync::Arc;
+
+    let gpu = Gpu::new().expect("GPU adapter");
+    let renderer = Renderer::new(&gpu);
+
+    // 1-chunk world with a floor, tall western shadow-casting wall, and an emissive lantern beside an articulated oak.
+    let key = ChunkKey::new(0, 0, 0);
+    let colours = vec![[160, 160, 160], [255, 220, 140]];
+    let glow = vec![[0.0; 4], [2.4, 1.8, 0.9, 1.0]];
+    let mut leaves = Vec::new();
+    for y in 0..32_u32 {
+        for x in 0..32_u32 {
+            leaves.push(Leaf { key: morton::encode([x, y, 0]), level: 0, count: 1, material: 0 });
+        }
+    }
+    // Tall sun-blocker wall behind/west of tree (`x = 11..13`, `z = 1..14`).
+    for z in 1..14_u32 {
+        for y in 14..26_u32 {
+            for x in 11..13_u32 {
+                leaves.push(Leaf { key: morton::encode([x, y, z]), level: 0, count: 1, material: 0 });
+            }
+        }
+    }
+    // Bright street lantern block right beside the oak trunk (`x = 18`, `y = 20`, `z = 2..4`).
+    for z in 2..=4_u32 {
+        leaves.push(Leaf { key: morton::encode([18, 20, z]), level: 0, count: 1, material: 1 });
+    }
+    leaves.sort_by_key(|l| l.key);
+    let mut chunks = BTreeMap::new();
+    chunks.insert(key, Arc::new(ChunkCells { key, leaves, palette: vec![0, 1] }));
+    let wf = WorldFrame {
+        grid: Some(WorldGrid { origin: Vec3::ZERO, pitch: 0.5, supersample: 1 }),
+        colours,
+        glow,
+        ring: 16,
+        levels: 1,
+        world: 41_201,
+        chunks,
+        ..WorldFrame::default()
+    };
+
+    let mut spec = TreeRigSpec::sway_oak();
+    spec.stem_pieces = 3;
+    spec.branch_count = 4;
+    spec.branch_pieces = 2;
+    spec.pitch_m = 0.25;
+    spec.foliage_pitch_m = 0.25;
+    spec.wind = None;
+    let built = spec.generate(&[], &[]).expect("oak rig");
+
+    let mut scene = dev::void();
+    for m in &built.materials {
+        if !scene.materials.iter().any(|x| x.label == m.label) {
+            scene.materials.push(m.clone());
+        }
+    }
+    let mass = built.rig.mass(&scene.materials).expect("mass");
+    let mut body = BodySpec::moving("oak", mass, Motion::Static { position: [8.0, 10.0, 0.5] });
+    body.rig = Some(Box::new(built.rig));
+    scene.bodies.push(body);
+
+    let mut view_night_emit =
+        ViewSpec::framing(&scene, NamedView::East, Projection::Perspective, DrawStyle::Shaded);
+    view_night_emit.target = [8.0, 10.0, 3.0];
+    view_night_emit.distance = 8.0;
+    let night_solar = SolarSpec {
+        sun_altitude_deg: -18.0,
+        sun_azimuth_deg: 270.0,
+        moon_enabled: false,
+        moon_altitude_deg: 0.0,
+        moon_azimuth_deg: 0.0,
+        moon_phase_deg: 0.0,
+    };
+    view_night_emit.look = Some(LookSpec {
+        daylight: true,
+        sky: true,
+        sun_shadows: false,
+        emitter_light: true,
+        ambient_occlusion: true,
+        solar: Some(night_solar),
+        ..LookSpec::data()
+    });
+    let mut view_night_dark = view_night_emit.clone();
+    view_night_dark.look.as_mut().unwrap().emitter_light = false;
+
+    let frame_emit = Frame {
+        scene: &scene,
+        view: &view_night_emit,
+        highlight: None,
+        time: Time::ZERO,
+        content: PaneContent::Scene,
+        span: None,
+        voxels: None,
+        world: Some(&wf),
+        lod: None,
+    };
+    let frame_dark = Frame { view: &view_night_dark, ..frame_emit };
+    let px_emit = renderer.render_rgba(&gpu, frame_emit, SIZE_UNIT).expect("night emit");
+    let px_dark = renderer.render_rgba(&gpu, frame_dark, SIZE_UNIT).expect("night dark");
+    assert!(
+        differ(&px_emit, &px_dark, 2) > 0.005,
+        "RIG lighting parity: dynamic oak near lantern must brighten with emitter_light enabled"
+    );
+
+    // Afternoon low west sun cast onto oak through `x = 11..13` stone blocker: `sun_shadows: true` vs `false`.
+    let day_solar = SolarSpec { sun_altitude_deg: 22.0, sun_azimuth_deg: 270.0, ..night_solar };
+    let mut view_sun_shadow = view_night_emit.clone();
+    view_sun_shadow.look = Some(LookSpec {
+        daylight: true,
+        sky: true,
+        sun_shadows: true,
+        emitter_light: false,
+        ambient_occlusion: true,
+        solar: Some(day_solar),
+        ..LookSpec::data()
+    });
+    let mut view_unshadowed = view_sun_shadow.clone();
+    view_unshadowed.look.as_mut().unwrap().sun_shadows = false;
+    let px_sh = renderer
+        .render_rgba(&gpu, Frame { view: &view_sun_shadow, ..frame_emit }, SIZE_UNIT)
+        .expect("sun shadow");
+    let px_unsh = renderer
+        .render_rgba(&gpu, Frame { view: &view_unshadowed, ..frame_emit }, SIZE_UNIT)
+        .expect("unshadowed");
+    assert!(
+        differ(&px_sh, &px_unsh, 2) > 0.005,
+        "RIG shadow parity: blocker wall must cast sun shadows onto articulated oak"
+    );
+
+    // Voxel AO parity (without world blockers, isolating per-bone tree AO corners).
+    let mut view_ao = ViewSpec::framing(&scene, NamedView::Iso, Projection::Perspective, DrawStyle::Shaded);
+    view_ao.target = [8.0, 10.0, 3.0];
+    view_ao.distance = 8.0;
+    view_ao.look = Some(LookSpec { daylight: false, ambient_occlusion: true, ..LookSpec::data() });
+    let mut view_no_ao = view_ao.clone();
+    view_no_ao.look.as_mut().unwrap().ambient_occlusion = false;
+    let frame_ao = Frame {
+        scene: &scene,
+        view: &view_ao,
+        highlight: None,
+        time: Time::ZERO,
+        content: PaneContent::Scene,
+        span: None,
+        voxels: None,
+        world: None,
+        lod: None,
+    };
+    let px_ao = renderer.render_rgba(&gpu, frame_ao, SIZE_UNIT).expect("ao");
+    let px_no_ao =
+        renderer.render_rgba(&gpu, Frame { view: &view_no_ao, ..frame_ao }, SIZE_UNIT).expect("no ao");
+    assert!(
+        differ(&px_ao, &px_no_ao, 1) > 0.001,
+        "RIG AO parity: per-vertex voxel AO must darken occluded rig corners"
+    );
+}
