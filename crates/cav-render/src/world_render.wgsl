@@ -181,22 +181,13 @@ fn shade_lit_normal(
     }
     var colour = shade_ao_shadowed(eff_base, normal, occlusion, sun_vis);
     if (w.params.z > 0.5) && (light.on.x >= 1u) {
-        var irr = vec3<f32>(0.0);
-        let wx = normal.x * normal.x;
-        let wy = normal.y * normal.y;
-        let wz = normal.z * normal.z;
-        if wx > 1.0e-4 {
-            let lx = select(1u, 0u, normal.x >= 0.0);
-            irr = irr + wx * world_light_irradiance(pos, normal, lx, cell_m);
-        }
-        if wy > 1.0e-4 {
-            let ly = select(3u, 2u, normal.y >= 0.0);
-            irr = irr + wy * world_light_irradiance(pos, normal, ly, cell_m);
-        }
-        if wz > 1.0e-4 {
-            let lz = select(5u, 4u, normal.z >= 0.0);
-            irr = irr + wz * world_light_irradiance(pos, normal, lz, cell_m);
-        }
+        let lobes = vec3<u32>(
+            select(1u, 0u, normal.x >= 0.0),
+            select(3u, 2u, normal.y >= 0.0),
+            select(5u, 4u, normal.z >= 0.0),
+        );
+        let weights = normal * normal;
+        let irr = world_light_irradiance_3(pos, normal, lobes, weights, cell_m);
         let lamp_scale = select(1.0, cloud_vis, cloud_shadow_on_lamps());
         let pre_scale = select(1.0, w.forward.w, w.forward.w > 0.0);
         colour = colour + eff_base * irr * (0.3183099 * lamp_scale * pre_scale);
@@ -236,9 +227,15 @@ fn shade_lit(base: vec3<f32>, face: u32, pos: vec3<f32>, occlusion: f32, cell_m:
     return shade_lit_normal(pos, axis_normal(face), base, occlusion, cell_m);
 }
 
-// Outward normal-biased `LightVolume` fetch shared by `fs_chunk`, `fs_surface`, and `fs_piece`,
-// clearing coarse-LOD surface error and C1-fading the outermost clipmap edge.
-fn world_light_irradiance(raw_pos: vec3<f32>, normal: vec3<f32>, lobe: u32, cell_m: f32) -> vec3<f32> {
+// Outward normal-biased `LightVolume` 3-lobe fetch shared by `fs_chunk`, `fs_surface`, and
+// `fs_piece`, clearing coarse-LOD surface error and C1-fading the outermost clipmap edge.
+fn world_light_irradiance_3(
+    raw_pos: vec3<f32>,
+    normal: vec3<f32>,
+    lobes: vec3<u32>,
+    weights: vec3<f32>,
+    cell_m: f32,
+) -> vec3<f32> {
     let cell2 = light.frac[2].w;
     let lod_push = select(0.5 * cell_m, min(0.5 * cell_m, 0.5 * cell2), cell2 > 0.0);
     let pos = raw_pos + normal * lod_push;
@@ -256,7 +253,7 @@ fn world_light_irradiance(raw_pos: vec3<f32>, normal: vec3<f32>, lobe: u32, cell
     if edge_fade <= 0.0 {
         return vec3<f32>(0.0);
     }
-    return light_irradiance(pos, normal, lobe) * edge_fade;
+    return light_irradiance_3(pos, normal, lobes, weights) * edge_fade;
 }
 
 // Smooth normal variant of `shade_lit` for dual-contouring coarse surfaces (`SurfaceArena`).

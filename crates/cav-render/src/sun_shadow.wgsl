@@ -11,6 +11,8 @@ const MAX_SUN_SHADOW_STEPS: u32 = 128u;
 const MAX_LEVEL_STEPS: u32 = 64u;
 const EDGE_FADE_BLOCKS: f32 = 16.0;
 const SUN_OCC_WORDS_PER_LEVEL: u32 = 524288u;
+const SUN_MACRO_WORDS_PER_LEVEL: u32 = 1024u;
+const SUN_MACRO_WORD_OFFSET: u32 = 1572864u;
 
 struct SunShadowUniform {
     // x: 1u when active (0u = off), y: max_steps (<= MAX_SUN_SHADOW_STEPS),
@@ -87,6 +89,116 @@ fn sun_occ_get(level: u32, idx: vec3<i32>, toroid: vec3<i32>) -> bool {
     let bit = u32(m.x + 256 * (m.y + 256 * m.z));
     let word = level * SUN_OCC_WORDS_PER_LEVEL + (bit >> 5u);
     return ((sun_occ[word] >> (bit & 31u)) & 1u) == 1u;
+}
+
+fn sun_macro_is_nonempty(level: u32, idx: vec3<i32>, toroid: vec3<i32>) -> bool {
+    let m = vec3<u32>((idx + toroid) & vec3<i32>(255));
+    let mm = m >> vec3<u32>(3u);
+    let word = SUN_MACRO_WORD_OFFSET + level * SUN_MACRO_WORDS_PER_LEVEL + (mm.y + 32u * mm.z);
+    return ((sun_occ[word] >> mm.x) & 1u) != 0u;
+}
+
+fn sun_macro_axis_steps(
+    is_active: bool,
+    rem: i32,
+    tmax: f32,
+    inv_d: f32,
+    abs_d: f32,
+    t_exit: f32,
+    tie_eps: f32,
+) -> i32 {
+    if !is_active || tmax > t_exit + tie_eps {
+        return 0;
+    }
+    var s = min(rem, i32(floor((t_exit + tie_eps - tmax) * abs_d)) + 1);
+    if s < rem && (tmax + f32(s) * inv_d) <= t_exit + tie_eps {
+        s = s + 1;
+    }
+    if s > 0 && (tmax + f32(s - 1) * inv_d) > t_exit + tie_eps {
+        s = s - 1;
+    }
+    return s;
+}
+
+fn sun_macro_pair_ties(sa: i32, ta: f32, da: f32, sb: i32, tb: f32, db: f32, tie_eps: f32) -> i32 {
+    if sa <= 0 || sb <= 0 {
+        return 0;
+    }
+    if abs(ta - tb) <= tie_eps && abs(da - db) * f32(max(sa, sb)) <= tie_eps {
+        return min(sa, sb);
+    }
+    var ties = 0;
+    for (var i: i32 = 0; i < sa; i = i + 1) {
+        let t = ta + f32(i) * da;
+        let j = i32(round((t - tb) / db));
+        if j >= 0 && j < sb && abs(t - (tb + f32(j) * db)) <= tie_eps {
+            ties = ties + 1;
+        }
+    }
+    return ties;
+}
+
+fn sun_macro_yz_extra_ties(
+    sy: i32,
+    ty: f32,
+    dy: f32,
+    sz: i32,
+    tz: f32,
+    dz: f32,
+    sx: i32,
+    tx: f32,
+    dx: f32,
+    tie_eps: f32,
+) -> i32 {
+    if sy <= 0 || sz <= 0 {
+        return 0;
+    }
+    if sx > 0 && abs(tx - ty) <= tie_eps && abs(dx - dy) * f32(max(sx, sy)) <= tie_eps {
+        return 0;
+    }
+    if abs(ty - tz) <= tie_eps && abs(dy - dz) * f32(max(sy, sz)) <= tie_eps && sx == 0 {
+        return min(sy, sz);
+    }
+    var ties = 0;
+    for (var i: i32 = 0; i < sy; i = i + 1) {
+        let t = ty + f32(i) * dy;
+        let jz = i32(round((t - tz) / dz));
+        if jz >= 0 && jz < sz && abs(t - (tz + f32(jz) * dz)) <= tie_eps {
+            var tied_x = false;
+            if sx > 0 {
+                let jx = i32(round((t - tx) / dx));
+                tied_x = jx >= 0 && jx < sx && abs(t - (tx + f32(jx) * dx)) <= tie_eps;
+            }
+            if !tied_x {
+                ties = ties + 1;
+            }
+        }
+    }
+    return ties;
+}
+
+fn sun_macro_dda_steps(
+    sx: i32,
+    sy: i32,
+    sz: i32,
+    t_max: vec3<f32>,
+    inv_dir: vec3<f32>,
+    tie_eps: f32,
+) -> u32 {
+    let raw = sx + sy + sz;
+    let active_cnt = select(0, 1, sx > 0) + select(0, 1, sy > 0) + select(0, 1, sz > 0);
+    if active_cnt <= 1 {
+        return u32(raw);
+    }
+    let t_xy = sun_macro_pair_ties(sx, t_max.x, inv_dir.x, sy, t_max.y, inv_dir.y, tie_eps);
+    let t_xz = sun_macro_pair_ties(sx, t_max.x, inv_dir.x, sz, t_max.z, inv_dir.z, tie_eps);
+    let t_yz = sun_macro_yz_extra_ties(
+        sy, t_max.y, inv_dir.y,
+        sz, t_max.z, inv_dir.z,
+        sx, t_max.x, inv_dir.x,
+        tie_eps,
+    );
+    return u32(max(raw - t_xy - t_xz - t_yz, 1));
 }
 
 fn sun_shadow_block_pos(level: u32, p: vec3<f32>) -> vec3<f32> {
@@ -176,19 +288,70 @@ fn sun_shadow_visibility(pos: vec3<f32>, normal: vec3<f32>, cell_m: f32) -> f32 
     );
     var t_blocks = 0.0;
     var level_steps = 0u;
+    var logical_steps = 0u;
     let max_steps = min(sun_shadow.params.y, MAX_SUN_SHADOW_STEPS);
     let max_level_steps = sun_shadow.params.z;
 
     for (var iter: u32 = 0u; iter < MAX_SUN_SHADOW_STEPS; iter = iter + 1u) {
-        if iter >= max_steps {
+        if logical_steps >= max_steps {
             break;
         }
         let out_of_bounds = any(idx < vec3<i32>(0)) || any(idx >= vec3<i32>(256));
+        var skipped_macro = false;
         if !out_of_bounds {
-            let skip_self = !zero_offset && dot(vec3<f32>(idx - self_block), normal) <= 0.5;
-            if !skip_self && sun_occ_get(k, idx, toroid) {
-                return 1.0 - edge_fade;
+            if !sun_macro_is_nonempty(k, idx, toroid) {
+                let local = (idx + toroid) & vec3<i32>(7);
+                let m_rem = vec3<i32>(
+                    select(local.x + 1, 8 - local.x, step_dir.x > 0),
+                    select(local.y + 1, 8 - local.y, step_dir.y > 0),
+                    select(local.z + 1, 8 - local.z, step_dir.z > 0),
+                );
+                let b_rem = vec3<i32>(
+                    select(idx.x + 1, 256 - idx.x, step_dir.x > 0),
+                    select(idx.y + 1, 256 - idx.y, step_dir.y > 0),
+                    select(idx.z + 1, 256 - idx.z, step_dir.z > 0),
+                );
+                let rem = min(m_rem, b_rem);
+                let tx_exit = select(1.0e30, t_max.x + f32(rem.x - 1) * inv_dir.x, active_axes.x);
+                let ty_exit = select(1.0e30, t_max.y + f32(rem.y - 1) * inv_dir.y, active_axes.y);
+                let tz_exit = select(1.0e30, t_max.z + f32(rem.z - 1) * inv_dir.z, active_axes.z);
+                let t_exit = min(tx_exit, min(ty_exit, tz_exit));
+                let tie_eps = 1.0e-5;
+                let sx = sun_macro_axis_steps(active_axes.x, rem.x, t_max.x, inv_dir.x, abs(dir.x), t_exit, tie_eps);
+                let sy = sun_macro_axis_steps(active_axes.y, rem.y, t_max.y, inv_dir.y, abs(dir.y), t_exit, tie_eps);
+                let sz = sun_macro_axis_steps(active_axes.z, rem.z, t_max.z, inv_dir.z, abs(dir.z), t_exit, tie_eps);
+                let dda_steps = sun_macro_dda_steps(sx, sy, sz, t_max, inv_dir, tie_eps);
+                if dda_steps > 0u
+                    && (logical_steps + dda_steps <= max_steps)
+                    && (k == 2u || level_steps + dda_steps <= max_level_steps)
+                {
+                    if sx > 0 {
+                        idx.x = idx.x + step_dir.x * sx;
+                        t_max.x = t_max.x + f32(sx) * inv_dir.x;
+                    }
+                    if sy > 0 {
+                        idx.y = idx.y + step_dir.y * sy;
+                        t_max.y = t_max.y + f32(sy) * inv_dir.y;
+                    }
+                    if sz > 0 {
+                        idx.z = idx.z + step_dir.z * sz;
+                        t_max.z = t_max.z + f32(sz) * inv_dir.z;
+                    }
+                    t_blocks = t_exit;
+                    level_steps = level_steps + dda_steps;
+                    logical_steps = logical_steps + dda_steps;
+                    skipped_macro = true;
+                }
             }
+            if !skipped_macro {
+                let skip_self = !zero_offset && dot(vec3<f32>(idx - self_block), normal) <= 0.5;
+                if !skip_self && sun_occ_get(k, idx, toroid) {
+                    return 1.0 - edge_fade;
+                }
+            }
+        }
+        if skipped_macro {
+            continue;
         }
         if out_of_bounds || (k < 2u && level_steps >= max_level_steps) {
             k = k + 1u;
@@ -208,6 +371,7 @@ fn sun_shadow_visibility(pos: vec3<f32>, normal: vec3<f32>, cell_m: f32) -> f32 
             );
             t_blocks = 0.0;
             level_steps = 0u;
+            logical_steps = logical_steps + 1u;
             continue;
         }
 
@@ -227,6 +391,7 @@ fn sun_shadow_visibility(pos: vec3<f32>, normal: vec3<f32>, cell_m: f32) -> f32 
         }
         t_blocks = t_next;
         level_steps = level_steps + 1u;
+        logical_steps = logical_steps + 1u;
     }
     return 1.0;
 }

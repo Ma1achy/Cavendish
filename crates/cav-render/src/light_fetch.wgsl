@@ -68,6 +68,80 @@ fn light_level(level: u32, pos: vec3<f32>, face: u32) -> vec3<f32> {
     return select(plain, masked / kept, kept > 1.0e-4);
 }
 
+// Shared 3-lobe fetch for `light_irradiance_3`: computes trilinear coordinates, weights, and
+// toroidal indices once across up to 3 active axis lobes (`weights > 1e-4`).
+fn light_level_3(level: u32, pos: vec3<f32>, lobes: vec3<u32>, weights: vec3<f32>) -> vec3<f32> {
+    let cell = light.frac[level].w;
+    let at = light.frac[level].xyz + pos / cell - vec3<f32>(0.5);
+    let f = floor(at);
+    let t = at - f;
+    let c0 = light.base[level].xyz + vec3<i32>(f);
+    let use_x = weights.x > 1.0e-4;
+    let use_y = weights.y > 1.0e-4;
+    let use_z = weights.z > 1.0e-4;
+    var masked_x = vec3<f32>(0.0);
+    var masked_y = vec3<f32>(0.0);
+    var masked_z = vec3<f32>(0.0);
+    var plain_x = vec3<f32>(0.0);
+    var plain_y = vec3<f32>(0.0);
+    var plain_z = vec3<f32>(0.0);
+    var kept = 0.0;
+    for (var i = 0u; i < 8u; i++) {
+        let o = vec3<i32>(i32(i & 1u), i32((i >> 1u) & 1u), i32((i >> 2u) & 1u));
+        let w3 = mix(vec3<f32>(1.0) - t, t, vec3<f32>(o));
+        let w = w3.x * w3.y * w3.z;
+        let m = (c0 + o) & vec3<i32>(63);
+        var air_known = false;
+        var is_air = false;
+        if use_x {
+            let v = light_texel(level, vec3<i32>(m.x, m.y, i32(lobes.x) * 64 + m.z));
+            plain_x = plain_x + w * v.rgb;
+            is_air = v.a < 0.5;
+            air_known = true;
+            if is_air {
+                masked_x = masked_x + w * v.rgb;
+            }
+        }
+        if use_y {
+            let v = light_texel(level, vec3<i32>(m.x, m.y, i32(lobes.y) * 64 + m.z));
+            plain_y = plain_y + w * v.rgb;
+            if !air_known {
+                is_air = v.a < 0.5;
+                air_known = true;
+            }
+            if is_air {
+                masked_y = masked_y + w * v.rgb;
+            }
+        }
+        if use_z {
+            let v = light_texel(level, vec3<i32>(m.x, m.y, i32(lobes.z) * 64 + m.z));
+            plain_z = plain_z + w * v.rgb;
+            if !air_known {
+                is_air = v.a < 0.5;
+                air_known = true;
+            }
+            if is_air {
+                masked_z = masked_z + w * v.rgb;
+            }
+        }
+        if is_air {
+            kept = kept + w;
+        }
+    }
+    let inv_kept = 1.0 / max(kept, 1.0e-4);
+    var out = vec3<f32>(0.0);
+    if use_x {
+        out = out + weights.x * select(plain_x, masked_x * inv_kept, kept > 1.0e-4);
+    }
+    if use_y {
+        out = out + weights.y * select(plain_y, masked_y * inv_kept, kept > 1.0e-4);
+    }
+    if use_z {
+        out = out + weights.z * select(plain_z, masked_z * inv_kept, kept > 1.0e-4);
+    }
+    return out;
+}
+
 // Isotropic RGB flood-fill fetch (`light.on.x == 2u`, TASK-S21-14 Rung 2): raw diluted sample from
 // `light_0` (`64 x 64 x 64`, 1 layer) without outer-box fade (used by `haze.wgsl`, which applies
 // its own clip fade once).
@@ -138,6 +212,42 @@ fn light_irradiance(pos: vec3<f32>, normal: vec3<f32>, face: u32) -> vec3<f32> {
         let mine = share * (1.0 - t);
         if mine > 0.0 {
             result = result + mine * light_level(k, p, face);
+        }
+        share = share * t;
+        if share <= 0.0 {
+            break;
+        }
+    }
+    return result;
+}
+
+// Weighted 3-lobe irradiance sharing clipmap level selection, offset, and trilinear weights.
+fn light_irradiance_3(pos: vec3<f32>, normal: vec3<f32>, lobes: vec3<u32>, weights: vec3<f32>) -> vec3<f32> {
+    let active_w = select(0.0, weights.x, weights.x > 1.0e-4)
+        + select(0.0, weights.y, weights.y > 1.0e-4)
+        + select(0.0, weights.z, weights.z > 1.0e-4);
+    if active_w <= 0.0 {
+        return vec3<f32>(0.0);
+    }
+    if light.on.x == 2u {
+        let cell = light.frac[0].w;
+        return light_flood_irradiance(pos + normal * (0.5 * cell)) * active_w;
+    }
+    var result = vec3<f32>(0.0);
+    var share = 1.0;
+    for (var k = 0u; k < 3u; k++) {
+        let cell = light.frac[k].w;
+        let p = pos + normal * (0.5 * cell);
+        let centre = light.lo[k].xyz + vec3<i32>(32);
+        let rel = vec3<f32>(light.base[k].xyz - centre) + light.frac[k].xyz + p / cell;
+        let q = max(abs(rel.x), max(abs(rel.y), abs(rel.z)));
+        var t = clamp((q - RAMP_START) / (RAMP_END - RAMP_START), 0.0, 1.0);
+        if light.on.y == 1u {
+            t = select(0.0, 1.0, q >= RAMP_START);
+        }
+        let mine = share * (1.0 - t);
+        if mine > 0.0 {
+            result = result + mine * light_level_3(k, p, lobes, weights);
         }
         share = share * t;
         if share <= 0.0 {
