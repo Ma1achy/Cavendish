@@ -73,6 +73,7 @@
 
 #![warn(missing_docs)]
 
+pub mod aero;
 pub mod air;
 pub mod ambisonics;
 pub mod bands;
@@ -106,6 +107,13 @@ pub(crate) mod parallel;
 
 use std::fmt;
 
+pub use aero::{
+    ASHRAE_IP_TO_SI_OFFSET_DB, AeolianControl, AeolianSpec, AeroFlowControl, BluffBodyFlowSpec,
+    DEFAULT_AEOLIAN_CL_RMS, DEFAULT_AEOLIAN_CORRELATION_DIAMETERS, DEFAULT_AEOLIAN_STROUHAL,
+    DEFAULT_BLUFF_BODY_COEFF, DEFAULT_FOLIAGE_EFFICIENCY, DEFAULT_PROUDMAN_ALPHA_EPSILON,
+    DEFAULT_SMAGORINSKY_CS, FanControl, FanNoiseSpec, FanType, FoliageWindSpec, ProudmanControl,
+    ProudmanSpec, proudman_closed_form_power_density_w_m3,
+};
 pub use air::{
     AirMedium, DEFAULT_AIR_TEMPERATURE_C, DEFAULT_RELATIVE_HUMIDITY_PCT, MAX_AIR_PRESSURE_KPA,
     MAX_AIR_TEMPERATURE_C, MIN_AIR_PRESSURE_KPA, MIN_AIR_TEMPERATURE_C, REFERENCE_DISTANCE_M,
