@@ -125,6 +125,11 @@ pub const APP_COMMANDS: &[(&str, &str)] = &[
         "for a picture with no window: rest the pointer at a point of the active pane, as fractions from its top left (`pointer 0.5 0.7`)",
     ),
     ("about", "version and credits"),
+    ("profiler", "open or close the live Profiler & Benchmark window"),
+    (
+        "bench",
+        "open Profiler & Benchmark or run a scripted benchmark: `bench`, `bench run [scene|suite]`, `bench stop`, `bench json`",
+    ),
     ("clear", "empty the console's log"),
     ("quit", "close the application"),
 ];
@@ -647,6 +652,8 @@ pub struct Shell {
     title_said: String,
     /// The live audio output host (`R0` off at first; `audio on` opens `R1` direct sound).
     pub audio: crate::audio::AudioHost,
+    /// Live profiler telemetry collector, load tracker, and deterministic benchmark runner.
+    pub profiler: crate::profiler_bench::ProfilerBench,
 }
 
 /// A drag of the gizmo: the pane, the body, the handle, the gizmo as it was when the drag began
@@ -806,6 +813,7 @@ impl Shell {
             pending_focus: None,
             title_said: String::new(),
             audio: crate::audio::AudioHost::new(),
+            profiler: crate::profiler_bench::ProfilerBench::new(),
         }
     }
 
@@ -1310,7 +1318,16 @@ impl Shell {
             return self.run_app_command(line);
         }
         let is_command = matches!(self.engine.parse(line), Ok(Request::Do(_)));
+        let is_load = line.split_whitespace().next() == Some("load");
+        let load_start = (is_load && self.profiler.is_active()).then(web_time::Instant::now);
         let outcome = self.engine.run_line(line);
+        if let Some(started) = load_start
+            && outcome.is_ok()
+        {
+            let load_ms = started.elapsed().as_secs_f64() * 1e3;
+            let scene = self.engine.spec().name.clone();
+            self.profiler.note_load_started(&scene, load_ms);
+        }
         // A scene saved, or another opened, is no longer the wizard's unsaved one.
         if outcome.is_ok() && matches!(line.split_whitespace().next(), Some("save" | "load")) {
             self.untitled = false;
@@ -1767,6 +1784,14 @@ impl Shell {
                     self.engine.note(Level::Error, Subsystem::App, why.clone());
                     self.console_open = true;
                 }
+            }
+            return outcome;
+        }
+        if name == "bench" || name == "profiler" {
+            let outcome = crate::profiler_bench::run_command(self, line);
+            if let Err(why) = &outcome {
+                self.engine.note(Level::Error, Subsystem::App, why.clone());
+                self.console_open = true;
             }
             return outcome;
         }
@@ -2631,6 +2656,11 @@ impl Shell {
 
     fn ui_inner(&mut self, ui: &mut egui::Ui, surface: &mut dyn PaneSurface) {
         cav_prof::span!(L0, "frame");
+        let active_prof = self.profiler.is_active();
+        let frame_start = active_prof.then(web_time::Instant::now);
+        if active_prof {
+            surface.begin_frame_telemetry();
+        }
         let ctx = ui.ctx().clone();
         // The keys walk what the last frame registered and laid out (F frames the active pane as
         // it was last drawn: S18's review, U5, found it framing for no pane at all); this frame
@@ -2671,6 +2701,8 @@ impl Shell {
         }
         self.session_keys();
         self.orphaned_session();
+        let engine_start = active_prof.then(web_time::Instant::now);
+        crate::profiler_bench::step_before_draw(self, &ctx, surface);
         self.fly_frame(&ctx);
         self.advance(&ctx);
         self.sync_audio();
@@ -2682,11 +2714,13 @@ impl Shell {
         // Take whatever the forward worker has finished; while it is still at work, keep drawing so
         // that its result is shown when it comes. Nothing here waits.
         self.engine.poll();
+        let engine_step_ms = engine_start.map_or(0.0, |t| t.elapsed().as_secs_f64() * 1e3);
         if self.engine.signal().0 == cav_engine::SignalState::Stale
             || self.reading().state == cav_engine::Standing::Stale
         {
             ctx.request_repaint_after(std::time::Duration::from_millis(30));
         }
+        let ui_start = active_prof.then(web_time::Instant::now);
         crate::panels::draw(self, ui, surface);
         crate::palette::draw(self, &ctx);
         crate::dialogs::draw(self, &ctx);
@@ -2694,6 +2728,7 @@ impl Shell {
         self.fly_capture(&ctx);
         self.orphaned_session();
         self.paint_ring(&ctx);
+        let ui_total_ms = ui_start.map_or(0.0, |t| t.elapsed().as_secs_f64() * 1e3);
         // What no widget took this frame (a click of something no longer drawn) is dropped; so is
         // a layout's unfolding, once a frame has drawn what it opens.
         self.pending.clear();
@@ -2715,6 +2750,18 @@ impl Shell {
         // The world still streaming, or its meshes still being made: another frame soon.
         if self.engine.streaming().pending() > 0 || surface.busy() {
             ctx.request_repaint_after(std::time::Duration::from_millis(16));
+        }
+        if active_prof {
+            let cpu_frame_ms = frame_start.map_or(0.0, |t| t.elapsed().as_secs_f64() * 1e3);
+            crate::profiler_bench::record_after_frame(
+                self,
+                &ctx,
+                surface,
+                cpu_frame_ms,
+                engine_step_ms,
+                ui_total_ms,
+                None,
+            );
         }
     }
 

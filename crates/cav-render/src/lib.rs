@@ -57,8 +57,8 @@ pub mod world;
 pub use camera::{Camera, PaneRect, pane_rects};
 pub use pieces::{PieceGpuStats, PieceInstance, PieceLocalMesh, PieceLod, PieceShadowGpu, PieceVertex};
 pub use renderer::{
-    COLOUR_FORMAT, Frame, PaneTarget, Renderer, SceneBufferStats, decode_png, encode_png, is_float_depth,
-    reversed_z_depth_bias,
+    COLOUR_FORMAT, Frame, GpuVramSnapshot, PaneTarget, RenderFrameStats, Renderer, SceneBufferStats,
+    decode_png, encode_png, is_float_depth, reversed_z_depth_bias,
 };
 pub use rig::{RigDrawBatch, RigGpuStats, RigInstance};
 pub use scene::{

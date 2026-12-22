@@ -78,6 +78,49 @@ pub trait PaneSurface {
     ) -> bool {
         false
     }
+
+    /// Resets per-frame render phase timing accumulators at the start of a profiled frame.
+    fn begin_frame_telemetry(&mut self) {}
+
+    /// Accumulated `(render_prep_ms, render_submit_ms)` across scene panes drawn this frame.
+    fn frame_phase_ms(&self) -> (f64, f64) {
+        (0.0, 0.0)
+    }
+
+    /// Snapshot of the last drawn scene frame's GPU and world statistics, when backed by a GPU renderer.
+    fn render_stats(&self) -> Option<cav_render::RenderFrameStats> {
+        None
+    }
+
+    /// Latest GPU pass timings from the renderer's non-blocking timestamp ring, when available.
+    fn gpu_timing(&self) -> Option<cav_render::gpu_time::GpuFrameTimes> {
+        None
+    }
+
+    /// Live GPU VRAM totals by ledger kind and rendering subsystem, when backed by a GPU renderer.
+    fn gpu_vram(&self) -> Option<cav_render::GpuVramSnapshot> {
+        None
+    }
+
+    /// Cached `(adapter_name, backend)` strings, when backed by a GPU renderer.
+    fn gpu_adapter_info(&self) -> Option<(String, String)> {
+        None
+    }
+
+    /// Whether the world renderer still has chunk meshes left to upload or build.
+    fn world_incomplete(&self) -> bool {
+        false
+    }
+
+    /// Whether the automatic emissive light volume still has clipmap cells waiting to be filled.
+    fn has_pending_light_volume(&self) -> bool {
+        false
+    }
+
+    /// Total automatic emissive light-volume cells waiting to be filled.
+    fn pending_light_volume_cells(&self) -> u64 {
+        0
+    }
 }
 
 /// Logical window width threshold (points) at or below which a viewport is treated as a phone
@@ -135,6 +178,10 @@ pub struct GpuPanes {
     last_audio_overlay: Option<cav_sim::AudioOverlayFrame>,
     last_fluid_rev: Option<u64>,
     last_fluid_response_keys: std::collections::BTreeMap<usize, (u64, u64)>,
+    frame_prep_ms: f64,
+    frame_submit_ms: f64,
+    adapter_name: String,
+    adapter_backend: String,
 }
 
 impl GpuPanes {
@@ -146,6 +193,7 @@ impl GpuPanes {
         if crate::platform::DEFAULT_POST_OFF {
             renderer.set_post_caps(cav_render::hdr::PostCaps::web());
         }
+        let report = gpu.adapter_report();
         Self {
             gpu,
             renderer,
@@ -157,6 +205,10 @@ impl GpuPanes {
             last_audio_overlay: None,
             last_fluid_rev: None,
             last_fluid_response_keys: std::collections::BTreeMap::new(),
+            frame_prep_ms: 0.0,
+            frame_submit_ms: 0.0,
+            adapter_name: report.name,
+            adapter_backend: report.backend,
         }
     }
 
@@ -211,6 +263,9 @@ impl PaneSurface for GpuPanes {
             } else {
                 self.renderer.draw(&self.gpu, &slot.target, frame).err()
             };
+            let stats = self.renderer.last_frame_stats();
+            self.frame_prep_ms += stats.prep_ms;
+            self.frame_submit_ms += stats.submit_ms;
             slot.levels = self.renderer.world_levels();
             // Meshes or light-volume cells left for later frames: draw this pane again next frame.
             if self.renderer.world_incomplete() || self.renderer.has_pending_light_volume() {
@@ -290,6 +345,43 @@ impl PaneSurface for GpuPanes {
             slot.generation = slot.generation.wrapping_sub(1);
         }
         true
+    }
+
+    fn begin_frame_telemetry(&mut self) {
+        self.frame_prep_ms = 0.0;
+        self.frame_submit_ms = 0.0;
+    }
+
+    fn frame_phase_ms(&self) -> (f64, f64) {
+        (self.frame_prep_ms, self.frame_submit_ms)
+    }
+
+    fn render_stats(&self) -> Option<cav_render::RenderFrameStats> {
+        Some(self.renderer.last_frame_stats())
+    }
+
+    fn gpu_timing(&self) -> Option<cav_render::gpu_time::GpuFrameTimes> {
+        self.renderer.gpu_timing()
+    }
+
+    fn gpu_vram(&self) -> Option<cav_render::GpuVramSnapshot> {
+        Some(self.renderer.gpu_vram_snapshot(&self.gpu))
+    }
+
+    fn gpu_adapter_info(&self) -> Option<(String, String)> {
+        Some((self.adapter_name.clone(), self.adapter_backend.clone()))
+    }
+
+    fn world_incomplete(&self) -> bool {
+        self.renderer.world_incomplete()
+    }
+
+    fn has_pending_light_volume(&self) -> bool {
+        self.renderer.has_pending_light_volume()
+    }
+
+    fn pending_light_volume_cells(&self) -> u64 {
+        self.renderer.pending_light_volume_cells()
     }
 }
 

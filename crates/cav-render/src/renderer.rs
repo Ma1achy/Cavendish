@@ -590,6 +590,58 @@ pub struct SceneBufferStats {
     pub writes: u64,
 }
 
+/// Snapshot of the last drawn scene frame's GPU and world statistics (`Copy`, zero allocations).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct RenderFrameStats {
+    /// Resident level-0 chunk meshes in `WorldGpu`.
+    pub chunks_l0: usize,
+    /// Resident coarse cubic bricks in `WorldGpu`.
+    pub bricks_coarse: usize,
+    /// Resident smooth Dual Contouring coarse surfaces in `WorldGpu`.
+    pub surfaces: usize,
+    /// Resident level-0 mesh vertices in `WorldGpu`.
+    pub vertices: usize,
+    /// Total draw calls issued during the last drawn pane (scene + world).
+    pub draw_calls: u64,
+    /// Indirect draw commands issued during the last drawn pane.
+    pub indirect_draws: u64,
+    /// Level-0 chunks queued in the last world draw list.
+    pub chunks_drawn: u64,
+    /// Coarse bricks/surfaces in the last world draw list.
+    pub bricks_marched: u64,
+    /// Pending automatic light-volume clipmap cells.
+    pub pending_light_cells: u64,
+    /// Bytes uploaded to the GPU in the last drawn pane.
+    pub bytes_uploaded: u64,
+    /// CPU time spent in scene/world preparation (`draw_with_world_route_depth` before submit), ms.
+    pub prep_ms: f64,
+    /// CPU time spent encoding passes and submitting to the GPU queue (`draw_things`), ms.
+    pub submit_ms: f64,
+}
+
+/// Live GPU VRAM totals by [`cav_prof::memory::GpuMemoryKind`] and by rendering subsystem (`Copy`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct GpuVramSnapshot {
+    /// Total live GPU bytes recorded in `GpuLedger`.
+    pub total_bytes: u64,
+    /// Live GPU bytes per [`cav_prof::memory::GpuMemoryKind`] (`0..9`).
+    pub by_kind: [u64; 9],
+    /// Live GPU bytes for world chunk/surface geometry arenas.
+    pub world_bytes: u64,
+    /// Live GPU bytes for emissive lighting (flood-fill, light volume, top-K).
+    pub light_bytes: u64,
+    /// Live GPU bytes for sun-shadow occupancy and piece shadow maps.
+    pub shadow_bytes: u64,
+    /// Live GPU bytes for C1/C2 clouds.
+    pub clouds_bytes: u64,
+    /// Live GPU bytes for volumetric haze.
+    pub haze_bytes: u64,
+    /// Live GPU bytes for screen-space rain.
+    pub rain_bytes: u64,
+    /// Live GPU bytes for fluid visualisation.
+    pub fluid_vis_bytes: u64,
+}
+
 /// Computes the new capacity when a grow-only scene buffer of `current` bytes needs `needed`
 /// bytes within `max_buffer_size`; returns `None` when the existing buffer already fits.
 fn grow_capacity(needed: u64, current: u64, max_buffer_size: u64) -> Option<u64> {
@@ -864,6 +916,8 @@ pub struct Renderer {
     /// [`cav_gpu::blocking_polls`] when the last frame ended, so the next frame's counter is the
     /// blocking waits made since.
     polls_seen: std::sync::atomic::AtomicU64,
+    /// Last drawn frame's CPU prep/submit timings and draw/world counts.
+    last_frame_stats: std::sync::Mutex<RenderFrameStats>,
     /// Samples a pixel the pipelines draw (the targets must match).
     samples: u32,
 }
@@ -1053,6 +1107,7 @@ impl Renderer {
             fluid_vis: std::sync::Mutex::new(crate::fluid_vis::FluidVisState::default()),
             timer: crate::gpu_time::GpuTimer::new(gpu),
             polls_seen: std::sync::atomic::AtomicU64::new(cav_gpu::blocking_polls()),
+            last_frame_stats: std::sync::Mutex::new(RenderFrameStats::default()),
             samples,
         }
     }
@@ -1616,6 +1671,7 @@ impl Renderer {
         build_next_hiz: bool,
     ) -> Result<(), crate::hdr::HdrRouteError> {
         use crate::hdr::{HdrControl, HdrRouteError};
+        let prep_start = web_time::Instant::now();
         if target.samples != self.samples {
             return Err(HdrRouteError::SampleCountMismatch {
                 target: target.samples,
@@ -2077,34 +2133,45 @@ impl Renderer {
             } else {
                 None
             };
-            gpu.checked(|| {
-                self.draw_things(
-                    gpu,
-                    target,
-                    frame.scene,
-                    &camera,
-                    &things,
-                    frame.view.style,
-                    frame.view.projection,
-                    world_id,
-                    resolved_look,
-                    &frame.view.overlay.fluid,
-                    sun_direction,
-                    frame.time,
-                    &mut world,
-                    draw.as_ref(),
-                    rig_draw.as_ref(),
-                    piece_draw,
-                    use_hdr_route.then_some(post),
-                    haze_plan.as_ref().map(|p| (&haze_params, p)),
-                    topk_plan.as_ref(),
-                    force_depth_resolve,
-                    base_want_hiz,
-                    hiz_frame,
-                    build_next_hiz,
-                );
-            })
-            .map_err(HdrRouteError::Gpu)
+            let prep_ms = prep_start.elapsed().as_secs_f64() * 1e3;
+            let submit_start = web_time::Instant::now();
+            let result = gpu
+                .checked(|| {
+                    self.draw_things(
+                        gpu,
+                        target,
+                        frame.scene,
+                        &camera,
+                        &things,
+                        frame.view.style,
+                        frame.view.projection,
+                        world_id,
+                        resolved_look,
+                        &frame.view.overlay.fluid,
+                        sun_direction,
+                        frame.time,
+                        &mut world,
+                        draw.as_ref(),
+                        rig_draw.as_ref(),
+                        piece_draw,
+                        use_hdr_route.then_some(post),
+                        haze_plan.as_ref().map(|p| (&haze_params, p)),
+                        topk_plan.as_ref(),
+                        force_depth_resolve,
+                        base_want_hiz,
+                        hiz_frame,
+                        build_next_hiz,
+                    );
+                })
+                .map_err(HdrRouteError::Gpu);
+            let submit_ms = submit_start.elapsed().as_secs_f64() * 1e3;
+            if result.is_ok() {
+                let mut stats =
+                    self.last_frame_stats.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                stats.prep_ms = prep_ms;
+                stats.submit_ms = submit_ms;
+            }
+            result
         }
     }
 
@@ -2295,6 +2362,29 @@ impl Renderer {
     #[must_use]
     pub fn clouds_bytes(&self) -> u64 {
         self.clouds_gpu.lock().unwrap_or_else(std::sync::PoisonError::into_inner).allocated_bytes()
+    }
+
+    /// Snapshot of the last drawn frame's world counts, draw calls, and prep/submit timings.
+    #[must_use]
+    pub fn last_frame_stats(&self) -> RenderFrameStats {
+        *self.last_frame_stats.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Zero-allocation snapshot of live GPU VRAM by ledger kind and rendering subsystem.
+    #[must_use]
+    pub fn gpu_vram_snapshot(&self, gpu: &Gpu) -> GpuVramSnapshot {
+        let ledger = gpu.ledger();
+        GpuVramSnapshot {
+            total_bytes: ledger.live_bytes(),
+            by_kind: ledger.snapshot_kinds(),
+            world_bytes: self.world_gpu_bytes() as u64,
+            light_bytes: self.emissive_light_vram_bytes(),
+            shadow_bytes: self.sun_shadow_bytes(),
+            clouds_bytes: self.clouds_bytes(),
+            haze_bytes: self.haze_bytes(),
+            rain_bytes: self.rain_bytes(),
+            fluid_vis_bytes: self.fluid_vis_bytes(),
+        }
     }
 
     /// Reports CPU mesh caches (`"mesh_cache.body"`, `"mesh_cache.world"`, `"mesh_cache.rig"`,
@@ -3432,15 +3522,32 @@ impl Renderer {
             + fluid_slice_draws
             + fluid_vol_draws
             + hdr_draws;
-        cav_prof::count!(work, "gpu.draw_calls", scene_draws + world_draws * world_pass_mult);
+        let total_draws = scene_draws + world_draws * world_pass_mult;
+        cav_prof::count!(work, "gpu.draw_calls", total_draws);
         if total_indirect > 0 {
             cav_prof::count!(work, "gpu.indirect_draws", total_indirect);
         }
-        if let Some(d) = world_draw {
-            let (chunks_drawn, bricks_marched) = crate::world::WorldGpu::item_counts(d);
-            cav_prof::count!(work, "gpu.chunks_drawn", chunks_drawn);
-            cav_prof::count!(work, "gpu.bricks_marched", bricks_marched);
-        }
+        let (chunks_drawn, bricks_marched) = if let Some(d) = world_draw {
+            let counts = crate::world::WorldGpu::item_counts(d);
+            cav_prof::count!(work, "gpu.chunks_drawn", counts.0);
+            cav_prof::count!(work, "gpu.bricks_marched", counts.1);
+            counts
+        } else {
+            (0, 0)
+        };
+        let [chunks_l0, bricks_coarse, surfaces, vertices] = world_gpu.counts_detailed();
+        let pending_light_cells = world_gpu.pending_auto_light_cells();
+        let mut stats = self.last_frame_stats.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        stats.chunks_l0 = chunks_l0;
+        stats.bricks_coarse = bricks_coarse;
+        stats.surfaces = surfaces;
+        stats.vertices = vertices;
+        stats.draw_calls = total_draws;
+        stats.indirect_draws = total_indirect;
+        stats.chunks_drawn = chunks_drawn;
+        stats.bricks_marched = bricks_marched;
+        stats.pending_light_cells = pending_light_cells;
+        stats.bytes_uploaded = scene_bytes;
     }
 
     /// The GPU's own time for the newest frame whose numbers have come back (two to three frames

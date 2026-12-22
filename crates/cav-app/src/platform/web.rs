@@ -174,6 +174,7 @@ pub fn start() {
     }
     match Remote::start() {
         Ok(remote) => {
+            REMOTE.with(|slot| *slot.borrow_mut() = Some(remote.clone()));
             let remote = std::rc::Rc::new(remote);
             cav_engine::forward::wire::install(std::rc::Rc::clone(&remote) as _);
             cav_engine::world::wire::install(std::rc::Rc::clone(&remote) as _);
@@ -193,6 +194,8 @@ pub fn start() {
 thread_local! {
     /// Whether the scene has work not saved ([`Shell::unsaved`]), as of the last frame.
     static UNSAVED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Live handle to the page's Web Worker pool, for profiler telemetry.
+    static REMOTE: RefCell<Option<Remote>> = const { RefCell::new(None) };
 }
 
 /// Asks the browser to warn before the page is left (closed, reloaded, navigated away from)
@@ -486,11 +489,15 @@ fn offer(download: &cav_engine::files::Download) {
 }
 
 fn hand_over(name: &str, bytes: &[u8]) -> Result<(), eframe::wasm_bindgen::JsValue> {
+    hand_over_typed(name, bytes, "application/octet-stream")
+}
+
+fn hand_over_typed(name: &str, bytes: &[u8], mime_type: &str) -> Result<(), eframe::wasm_bindgen::JsValue> {
     let document = web_sys::window().and_then(|w| w.document()).ok_or("no document")?;
     let bytes = js_sys::Uint8Array::from(bytes);
     let parts = js_sys::Array::of1(&bytes);
     let options = web_sys::BlobPropertyBag::new();
-    options.set_type("application/octet-stream");
+    options.set_type(mime_type);
     let blob = web_sys::Blob::new_with_u8_array_sequence_and_options(&parts, &options)?;
     let url = web_sys::Url::create_object_url_with_blob(&blob)?;
     let link: web_sys::HtmlAnchorElement = document.create_element("a")?.dyn_into()?;
@@ -506,6 +513,93 @@ fn hand_over(name: &str, bytes: &[u8]) -> Result<(), eframe::wasm_bindgen::JsVal
         .ok_or("no window")?
         .set_timeout_with_callback_and_timeout_and_arguments_0(later.unchecked_ref(), 60_000)?;
     Ok(())
+}
+
+/// Platform and runtime environment metadata for profiler/benchmark JSON reports.
+#[must_use]
+pub fn environment_info(ctx: &egui::Context) -> crate::profiler_bench::PlatformInfo {
+    let navigator = js_sys::Reflect::get(&js_sys::global(), &"navigator".into()).ok();
+    let user_agent = navigator
+        .as_ref()
+        .and_then(|nav| js_sys::Reflect::get(nav, &"userAgent".into()).ok())
+        .and_then(|v| v.as_string())
+        .filter(|s| !s.is_empty());
+    let hardware_concurrency = navigator
+        .as_ref()
+        .and_then(|nav| js_sys::Reflect::get(nav, &"hardwareConcurrency".into()).ok())
+        .and_then(|v| v.as_f64())
+        .filter(|v| v.is_finite() && *v >= 1.0)
+        .map(|v| v as usize);
+    let device_pixel_ratio = web_sys::window()
+        .map(|w| w.device_pixel_ratio() as f32)
+        .filter(|dpr| dpr.is_finite() && *dpr > 0.0)
+        .unwrap_or_else(|| ctx.pixels_per_point());
+    let timestamp_iso = js_sys::Date::new_0().to_iso_string().as_string().unwrap_or_default();
+    crate::profiler_bench::PlatformInfo {
+        target: "wasm32".to_owned(),
+        user_agent,
+        hardware_concurrency,
+        device_pixel_ratio,
+        timestamp_iso,
+    }
+}
+
+/// Live Web Worker pool counters from the browser worker lane (`None` if workers did not start).
+#[must_use]
+pub fn worker_pool_stats() -> Option<crate::lane::LaneStats> {
+    REMOTE.with(|slot| slot.borrow().as_ref().map(|remote| remote.0.borrow().lane.stats()))
+}
+
+/// Copies `text` to the browser clipboard (`navigator.clipboard.writeText` with `<textarea>`
+/// `execCommand("copy")` fallback, plus egui's clipboard).
+///
+/// # Errors
+/// Returns an error if the browser environment cannot copy the text.
+pub fn copy_text_to_clipboard(ctx: &egui::Context, text: &str) -> Result<(), String> {
+    ctx.copy_text(text.to_owned());
+    if let Ok(nav) = js_sys::Reflect::get(&js_sys::global(), &"navigator".into())
+        && let Ok(clip) = js_sys::Reflect::get(&nav, &"clipboard".into())
+        && !clip.is_undefined()
+        && !clip.is_null()
+        && let Ok(write_fn) = js_sys::Reflect::get(&clip, &"writeText".into())
+        && let Ok(func) = write_fn.dyn_into::<js_sys::Function>()
+        && func.call1(&clip, &text.into()).is_ok()
+    {
+        return Ok(());
+    }
+    let Some(document) = web_sys::window().and_then(|w| w.document()) else {
+        return Err("no browser document for clipboard copy".to_owned());
+    };
+    let el = document.create_element("textarea").map_err(|e| format!("{e:?}"))?;
+    let _ = js_sys::Reflect::set(&el, &"value".into(), &text.into());
+    let _ = el.set_attribute("readonly", "");
+    let _ = el.set_attribute("style", "position:fixed;left:-9999px;top:-9999px;opacity:0;");
+    let body = document.body().ok_or_else(|| "no document body".to_owned())?;
+    body.append_child(&el).map_err(|e| format!("{e:?}"))?;
+    if let Ok(sel) = js_sys::Reflect::get(&el, &"select".into())
+        && let Ok(func) = sel.dyn_into::<js_sys::Function>()
+    {
+        let _ = func.call0(&el);
+    }
+    let copied = js_sys::Reflect::get(&document, &"execCommand".into())
+        .ok()
+        .and_then(|f| f.dyn_into::<js_sys::Function>().ok())
+        .and_then(|func| func.call1(&document, &"copy".into()).ok())
+        .is_some_and(|v| v.as_bool().unwrap_or(true));
+    el.remove();
+    if copied { Ok(()) } else { Err("clipboard copy was rejected by the browser".to_owned()) }
+}
+
+/// Triggers a browser file download (`Blob` + `<a download>`) for `filename` with `json` content.
+///
+/// # Errors
+/// Returns an error if the browser refused the Blob download.
+pub fn download_json_file(filename: &str, json: &str) -> Result<String, String> {
+    let safe_name = crate::address::download_name(filename)
+        .filter(|n| n.ends_with(".json"))
+        .unwrap_or_else(|| "cavendish-benchmark.json".to_owned());
+    hand_over_typed(&safe_name, json.as_bytes(), "application/json").map_err(|e| format!("{e:?}"))?;
+    Ok(format!("Downloaded {safe_name}"))
 }
 
 /// The forward stage's Web Workers (`web/worker.js`, each running this same module): the
