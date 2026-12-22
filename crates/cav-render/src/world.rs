@@ -5996,6 +5996,12 @@ impl WorldGpu {
         [self.meshes.len(), self.bricks.len() + self.surfaces.len(), self.vertices]
     }
 
+    /// Resident level-0 chunk meshes, coarse cubic bricks, smooth coarse surfaces, and level-0 vertices.
+    #[must_use]
+    pub fn counts_detailed(&self) -> [usize; 4] {
+        [self.meshes.len(), self.bricks.len(), self.surfaces.len(), self.vertices]
+    }
+
     /// Resident GPU geometry arena bytes held for currently uploaded level-0 chunks (`QuadArena`),
     /// fallback bricks (`QuadArena`), and smooth coarse surfaces (`SurfaceArena`).
     #[must_use]

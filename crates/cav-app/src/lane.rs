@@ -111,6 +111,21 @@ struct Slot {
     worlds: VecDeque<u64>,
 }
 
+/// Live summary counters for the browser Web Worker pool ([`Lane::stats`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct LaneStats {
+    /// Total worker slots configured in the pool.
+    pub workers: usize,
+    /// Worker slots currently ready and alive.
+    pub active_workers: usize,
+    /// Jobs currently executing on workers.
+    pub in_flight_jobs: usize,
+    /// Jobs waiting in the forward or world queues.
+    pub queued_jobs: usize,
+    /// Total jobs completed across workers or local fallback.
+    pub completed_jobs: u64,
+}
+
 /// The lane's state.
 #[derive(Debug)]
 pub struct Lane {
@@ -124,6 +139,7 @@ pub struct Lane {
     answers: HashMap<u64, Vec<u8>>,
     cancelled: std::collections::HashSet<u64>,
     next_ticket: u64,
+    completed_jobs: u64,
     /// The page may run a job itself from this time on.
     local_after: f64,
     /// The fingerprints of requests a worker failed on: never run on the page.
@@ -163,6 +179,7 @@ impl Lane {
             answers: HashMap::new(),
             cancelled: std::collections::HashSet::new(),
             next_ticket: 0,
+            completed_jobs: 0,
             local_after: f64::NEG_INFINITY,
             poisoned: std::collections::HashSet::new(),
             died_in_job: false,
@@ -176,6 +193,18 @@ impl Lane {
     #[must_use]
     pub fn workers(&self) -> usize {
         self.slots.len()
+    }
+
+    /// Snapshot of active workers, in-flight jobs, queued jobs, and completed jobs.
+    #[must_use]
+    pub fn stats(&self) -> LaneStats {
+        LaneStats {
+            workers: self.slots.len(),
+            active_workers: self.slots.iter().filter(|s| s.ready && !s.dead).count(),
+            in_flight_jobs: self.slots.iter().filter(|s| s.busy.is_some()).count(),
+            queued_jobs: self.queue.len() + self.world_queue.len() + self.mesh_queue.len(),
+            completed_jobs: self.completed_jobs,
+        }
     }
 
     /// Queues a forward job's request at `now`; returns its ticket.
@@ -231,6 +260,7 @@ impl Lane {
         if !self.cancelled.remove(&ticket) {
             self.answers.insert(ticket, answer);
         }
+        self.completed_jobs = self.completed_jobs.saturating_add(1);
     }
 
     /// The worker in `slot` says it is panicking, with the panic's message (it traps next).
@@ -449,6 +479,7 @@ impl Lane {
         if !self.cancelled.remove(&ticket) {
             self.answers.insert(ticket, answer);
         }
+        self.completed_jobs = self.completed_jobs.saturating_add(1);
         self.local_after = now + LOCAL_GAP_MS;
     }
 
@@ -1030,5 +1061,31 @@ mod tests {
         let Action::Say(msg) = &failed_mesh[1] else { panic!("{failed_mesh:?}") };
         assert!(msg.contains("world meshing worker"), "{msg}");
         assert!(msg.contains("the job it was computing is dropped"), "{msg}");
+    }
+
+    #[test]
+    fn lane_stats_track_workers_in_flight_queued_and_completed() {
+        let (mut lane, _) = Lane::with_workers(3);
+        assert_eq!(
+            lane.stats(),
+            LaneStats { workers: 3, active_workers: 0, in_flight_jobs: 0, queued_jobs: 0, completed_jobs: 0 }
+        );
+        lane.ready(0);
+        lane.ready(1);
+        let j1 = lane.send(vec![1], 0.0);
+        let j2 = lane.send(vec![2], 0.0);
+        let _j3 = lane.send(vec![3], 0.0);
+        assert_eq!(lane.stats().queued_jobs, 3);
+        lane.pump(0.0, &any, &any_world);
+        assert_eq!(
+            lane.stats(),
+            LaneStats { workers: 3, active_workers: 2, in_flight_jobs: 2, queued_jobs: 1, completed_jobs: 0 }
+        );
+        lane.answered(0, j1, vec![9]);
+        lane.answered(1, j2, vec![8]);
+        assert_eq!(
+            lane.stats(),
+            LaneStats { workers: 3, active_workers: 2, in_flight_jobs: 0, queued_jobs: 1, completed_jobs: 2 }
+        );
     }
 }

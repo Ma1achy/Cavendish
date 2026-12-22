@@ -516,8 +516,19 @@ fn footer(shell: &mut Shell, ui: &mut egui::Ui) {
                 } else {
                     FontId::proportional(theme::SMALL_PT)
                 };
-                ui.label(RichText::new(&painted).font(font).color(*colour))
-                    .on_hover_text(format!("{name}: {whole}"));
+                if *name == "frame" {
+                    let btn = ui
+                        .add(Button::new(RichText::new(&painted).font(font).color(*colour)).frame(false))
+                        .on_hover_text(format!("{name}: {whole} · click for Profiler & Benchmark"));
+                    shell.register("footer", "footer/profiler", "Profiler", Kind::Button, btn.rect);
+                    shell.layout.buttons.push(("profiler".to_owned(), btn.rect));
+                    if btn.clicked() || shell.take_click("footer/profiler") {
+                        let _ = shell.run("profiler");
+                    }
+                } else {
+                    ui.label(RichText::new(&painted).font(font).color(*colour))
+                        .on_hover_text(format!("{name}: {whole}"));
+                }
                 shell.layout.chrome.push(("status", painted));
                 shell.layout.chrome.push(("status tooltip", format!("{name}: {whole}")));
             }
@@ -2649,6 +2660,8 @@ fn windows(shell: &mut Shell, ctx: &egui::Context) {
         shell.register("about", "about/text", "About", Kind::ReadOnly, window.response.rect);
     }
     shell.about_open = about_open;
+
+    crate::profiler_bench::draw_window(shell, ctx);
 }
 
 #[cfg(test)]
