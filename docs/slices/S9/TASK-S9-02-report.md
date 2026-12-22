@@ -51,3 +51,40 @@ Let $(\mathcal{T}, \mathcal{F})$ be a 2:1 balanced octree and staggered face top
 | OB3 | Octree MGPCG convergence vs unpreconditioned CG & disconnected/mixed BCs | `MGPCG` converges on graded 2:1 octrees (including Neumann boxes, internal solid obstacles, disconnected fluid chambers, and Dirichlet/Helmholtz solves) to residual `<= 1e-12` and post-projection divergence `||D u||_inf <= 1e-11`, requiring at least `3x` fewer iterations than unpreconditioned CG on multi-level graded octrees (`max_level >= 5`). | **`UnpreconditionedCgControl`**: unpreconditioned CG requires `>= 3x` more iterations than `MGPCG` (and fails to reach `1e-12` within `MGPCG`'s iteration budget). |
 | OB4 | Exact uniform-grid parity with `MacGrid` | On a fully refined octree (`all leaves at level == 0`) matching `FluidDims::new(N, N, N, h, origin)` (both empty sealed box and with internal solid obstacles), well-balanced buoyancy + MGPCG projection reproduces `MacGrid` (`pressure.rs`) projected velocities and pressures (zero-mean) to `<= 1e-11` in `f64`. | Coarsening a sub-region or switching to `NonWellBalancedBuoyancyControl` breaks `MacGrid` parity (`> 1e-6`). |
 | OB5 | Graded 2:1 octree buoyant plume dynamics | A warm rising buoyant bubble/plume crossing a coarse–fine 2:1 T-junction interface over multiple steps remains finite (zero NaN/blowup), smooth without T-junction checkerboard kinks, achieves post-projection divergence `||D u||_inf <= 1e-11` at every step, conserves total scalar integral `sum(V_i * theta_i)` to relative error `<= 1e-12`, and exhibits positive upward transport (`max w > 0`, rising thermal centroid). | **`SkipProjectionControl`** leaves post-step divergence `>> 1e-4`; **`NonWellBalancedBuoyancyControl`** on a stratified ambient column generates spurious T-junction currents `>> 1e-6` outside the plume. |
+
+
+## 2. Implementation
+
+### Implementation summary
+- **`cav-core::fluid::octree_projection`** (`crates/cav-core/src/fluid/octree_projection.rs`, re-exported from `crates/cav-core/src/fluid/mod.rs`, with `OctreeGrid::from_balanced_leaves` in `crates/cav-core/src/fluid/octree.rs`):
+  - **SPD flux-conserving octree operator (`OctreePoissonOperator`, `OctreeSolidMask`, `DomainPressureBcs`, `OctreePressureBc`):** Builds the CSR symmetric positive-semidefinite Poisson–Helmholtz matrix $L = D_{\text{vol}} \operatorname{diag}(1/\Delta_f) D_{\text{vol}}^T - \lambda V$ with exact transmissibility $T_f = a_f A_f / \Delta_f$ ($\Delta_f = \frac{1}{2}(h_L + h_R)$ on interior `Equal`/`FineSubFace` faces, $\Delta_f = \frac{1}{2} h_{\text{adj}}$ on Dirichlet outer boundaries), solid no-penetration masking ($a_f = 0$), and BFS connected-component detection for exact per-component mean subtraction on pure-Neumann fluid chambers.
+  - **Nested octree Multigrid V-cycle + PCG (`OctreeMgHierarchy`, `OctreeSolverKind`):** Coarsens level-by-level from the current global minimum octree level $\ell_{\min} \to \ell_{\min} + 1$ (merging 8-sibling groups while preserving 2:1 balance and projecting open-face fractions onto coarse faces), pairing piecewise-constant prolongation $P$ with exact transpose restriction $R = P^T$ and symmetric forward/backward Gauss–Seidel pre/post/coarsest smoothing. Supports `Mgpcg`, `UnpreconditionedCg`, and `JacobiPcg`.
+  - **Well-balanced hydrostatic buoyancy & graded plume integration (`OctreeFluidState`, `OctreeFluidParams`, `HydrostaticReference`, `OctreeStepReport`):** Evaluates face buoyancy $b_f = g\beta \frac{\theta'_L + \theta'_R}{2} \frac{z_R - z_L}{\Delta_f}$ with $\theta' = \theta - \theta_{\text{ref}}(z)$ along the exact face-gradient stencil, plus conservative flux-form scalar advection/diffusion with Barth–Jespersen limited gradients and incremental collocated-to-staggered momentum advection/viscosity.
+  - **Uniform `MacGrid` bridge & paired failing controls (`OctreeProjectionControl`, `UniformMacVelocities`):** 1-to-1 `from_uniform_mac` / `to_uniform_mac_velocities` and `OctreeSolidMask::from_uniform_mask` parity bridge, plus `NonWellBalancedBuoyancyControl`, `UnbalancedTJunctionFluxControl`, and `SkipProjectionControl`. Zero `unsafe` code, full `missing_docs` rustdoc coverage.
+
+## 3. Verification Results
+
+### Measured results (`cav-core::fluid::octree_projection::tests`, `0.133 s` total across 6 tests)
+- **OB1 (`ob1_spd_symmetry_nullspace_t_junction_flux_and_solid_walls`, `0.013 s`):**
+  - Symmetry error `sym_err = 2.565e-16` (`<= 1e-13`), PSD check passed, pure-Neumann constant-vector nullspace `null_inf = 1.776e-15` (`<= 1e-14`), Helmholtz ($\lambda = -0.5$) strictly SPD, post-projection divergence `div_after = 1.096e-14` (`<= 1e-11`), total `D_vol` sum `<= 1e-13`, all T-junction fluxes conserved and closed solid faces identically `0.0`.
+  - Failing control `UnbalancedTJunctionFluxControl`: `bad_sym = 1.387e-1` (`> 1e-3`), `bad_tj = 1.166e0` (`> 1e-2`).
+- **OB2 (`ob2_well_balanced_hydrostatic_rest_on_graded_octree`, `0.036 s`):**
+  - Over 10 steps (`dt = 0.05 s`) on a graded 2:1 octree:
+    - Constant $\theta = 4.5$ (no background reference): `||u||_inf = 2.083e-15` m/s (`<= 1e-12`); `NonWellBalancedBuoyancyControl`: `2.635e-3` m/s.
+    - Linear $\theta(z) = 1.2 + 0.65 z$ (no background reference): `||u||_inf = 1.849e-15` m/s (`<= 1e-12`); `NonWellBalancedBuoyancyControl`: `3.000e-3` m/s.
+    - Quadratic $\theta(z) = 0.5 - 0.8 z + 0.25 z^2$ (with `HydrostaticReference::Quadratic`): `||u||_inf = 7.430e-18` m/s (`<= 1e-12`); `NonWellBalancedBuoyancyControl`: `3.822e-3` m/s.
+- **OB3 (`ob3_mgpcg_convergence_vs_cg_and_disconnected_dirichlet_bcs`, `0.031 s`):**
+  - Graded `max_level = 5` octree with internal obstacle: `MGPCG` converged in `10` iterations (`residual_inf = 2.069e-13`), vs unpreconditioned CG `210` iterations (`residual_inf = 9.588e-13`, `21x` iteration reduction). Unpreconditioned CG within `10` iterations stalled at `cg_short_res = 4.596e-1`.
+  - Disconnected two-chamber fluid domain with Dirichlet top (`z_max`) and pure-Neumann chambers (`>= 2` components): `disc_div = 1.621e-14` (`<= 1e-11`).
+- **OB4 (`ob4_uniform_octree_vs_mac_grid_exact_parity`, `0.012 s`):**
+  - `8^3` uniform grid with internal solid block and thermal blob (`dt = 0.05 s`): `uniform_vel_diff = 4.678e-15`, `uniform_p_diff = 3.096e-14` (both `<= 1e-11`); coarsening a sub-region rejects `to_uniform_mac_velocities()`.
+- **OB5 (`ob5_graded_octree_buoyant_plume_smoke_test`, `0.013 s`):**
+  - 25 steps (`dt = 0.1 s`) across z-normal and x/y-normal 2:1 T-junctions: `max_div = 6.551e-15` (`<= 1e-11`), `mass_err = 1.880e-16` (`<= 1e-12`), `max_w = 0.0716` m/s, thermal centroid rise `z = 3.4171 -> 3.4508` m, finite and smooth.
+  - Failing controls: `SkipProjectionControl` `skip_div = 2.731e-3` (`> 1e-4`), `NonWellBalancedBuoyancyControl` on ambient stratification `nonwb_u = 3.603e-3` m/s (`> 1e-5`).
+- **`validation_octree_well_balanced_buoyancy_and_mgpcg_projection` (`cav_validate::case!` `fluid.octree_well_balanced_buoyancy_and_mgpcg_projection`, `0.015 s`):**
+  - Passed (`max(rest_u, rest_div) <= 1e-11`, `NonWellBalancedBuoyancyControl` fails `> 1e-5`).
+
+### Verification ledger (via `cargo-s25.ps1`)
+- **Formatting:** `cargo fmt --all -- --check` — passed (exit `0`).
+- **Workspace clippy:** `cargo clippy --workspace --all-targets --quiet -- -D warnings` — passed (exit `0`).
+- **`cav-core` quick suite (`cargo nextest run -p cav-core -E 'not test(gpu_) and not test(slow_)'`):** `546 passed; 0 failed` (`39` skipped) in `82.114 s` (`+6` quick tests; `fluid::octree_projection::tests` `6/6` passed in `0.133 s`).

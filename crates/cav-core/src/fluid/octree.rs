@@ -686,6 +686,18 @@ impl OctreeGrid {
         Self { dims, rule, control, leaves, table }
     }
 
+    /// Wraps pre-sorted, 2:1 balanced octree leaves into an [`OctreeGrid`].
+    #[must_use]
+    pub(crate) fn from_balanced_leaves(
+        dims: OctreeDims,
+        rule: BalanceRule,
+        control: OctreeControl,
+        leaves: Vec<OctreeLeaf>,
+    ) -> Self {
+        let table = OctreeIndexTable::from_leaves(&leaves);
+        Self { dims, rule, control, leaves, table }
+    }
+
     /// Constructs a uniform octree where every leaf sits at `level in 0..=dims.max_level`.
     ///
     /// # Errors
