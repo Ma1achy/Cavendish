@@ -19,9 +19,11 @@
 //! - Grid-path displaced-air gravity read and moving-ball Archimedes oracle (`TASK-S8-05`, [`gravity`]).
 //! - Differentially heated square cavity benchmark (`heated_cavity` / [`cavity`]) validated against
 //!   de Vahl Davis (1983) and Hortmann, Peric & Scheuerer (1990).
+//! - 2:1 balanced Morton octree grid with conservative level transfers (`TASK-S9-01`, [`octree`]).
 
 pub mod cavity;
 pub mod gravity;
+pub mod octree;
 mod pressure;
 pub mod response;
 pub mod stamp;
@@ -40,6 +42,11 @@ pub use gravity::{
     ArchimedesSphereOracle, FluidGravityGrid, FluidGravitySample, MovingBallGridSource,
     MovingBallOracleControl, read_fluid_gravity_gradient, read_fluid_gravity_potential_and_accel,
     read_moving_ball_interferometer_phase,
+};
+pub use octree::{
+    BalanceRule, CoarseSide, CoarsenResult, FaceAxis, FaceKind, FaceNeighbour, MAX_OCTREE_LEAVES,
+    MAX_OCTREE_LEVEL, OctreeControl, OctreeDims, OctreeFace, OctreeFaces, OctreeGrid, OctreeIndexTable,
+    OctreeLeaf, OctreePackedGpu, RefinementRegion, TJunctionFace,
 };
 pub use pressure::{MultigridLevel, PressureStats};
 pub use response::{
