@@ -141,7 +141,7 @@ impl Maker {
 
     /// Unused natively (`can_wait() == true`); present for parity with [`super::maker_web::Maker`].
     #[allow(dead_code)]
-    pub fn take_cut_errors(&mut self) -> Vec<(Want, super::wire::CutErrorAnswer)> {
+    pub fn take_cut_errors(&mut self) -> Vec<(Want, super::wire::CutErrorWithBrickAnswer)> {
         Vec::new()
     }
 

@@ -284,6 +284,7 @@ impl PaneCuts {
             let Some(live) = &self.live else { break };
             let app_cap = self.panes[pane].app_cap_milli;
             let prev_app = self.panes[pane].tau_app_eff_milli;
+            let grid = live.world().grid;
             let run = live.cut_with_app_until(
                 &view,
                 app_cap,
@@ -294,7 +295,8 @@ impl PaneCuts {
                 0,
                 None,
             );
-            changed |= Self::keep(&mut self.panes[pane], view, None, run, &mut self.next_handover_stamp);
+            changed |=
+                Self::keep(&mut self.panes[pane], view, None, &grid, run, &mut self.next_handover_stamp);
         }
         changed
     }
@@ -362,8 +364,14 @@ impl PaneCuts {
                 0,
                 None,
             );
-            changed |=
-                Self::keep(&mut self.panes[pane], view, Some(centre), run, &mut self.next_handover_stamp);
+            changed |= Self::keep(
+                &mut self.panes[pane],
+                view,
+                Some(centre),
+                &world.grid,
+                run,
+                &mut self.next_handover_stamp,
+            );
             self.panes[pane].last_refresh_key = Some(refresh_key);
         }
         cav_prof::count!(work, "cut.nodes", self.panes.iter().map(|p| p.list.len() as u64).sum());
@@ -376,6 +384,7 @@ impl PaneCuts {
         slot: &mut PaneCut,
         view: View,
         centre: Option<Vec3>,
+        grid: &WorldGrid,
         run: LiveRun,
         stamp_cursor: &mut u64,
     ) -> bool {
@@ -398,7 +407,23 @@ impl PaneCuts {
         slot.list = list;
         slot.needed = needed;
         slot.provisional = run.provisional;
-        slot.provisional_nodes = if run.provisional == 0 { Vec::new() } else { run.provisional_nodes };
+        slot.provisional_nodes = if run.provisional == 0 {
+            Vec::new()
+        } else {
+            let mut nodes = run.provisional_nodes;
+            let eye = slot.centre;
+            nodes.sort_by(|&(la, ka), &(lb, kb)| {
+                let norm = |lvl: u8, k: ChunkKey| -> f64 {
+                    let b = grid.brick_box(lvl, k);
+                    let dx = (b.lo.x - eye.x).max(eye.x - b.hi.x).max(0.0);
+                    let dy = (b.lo.y - eye.y).max(eye.y - b.hi.y).max(0.0);
+                    let dz = (b.lo.z - eye.z).max(eye.z - b.hi.z).max(0.0);
+                    (dx * dx + dy * dy + dz * dz).sqrt() / grid.brick_side(lvl)
+                };
+                norm(la, ka).total_cmp(&norm(lb, kb)).then(lb.cmp(&la)).then(ka.cmp(&kb))
+            });
+            nodes
+        };
         slot.limited = run.cut.limited;
         slot.last_refresh_key = None;
         if payload_changed {
@@ -458,6 +483,7 @@ impl PaneCuts {
                 }
                 self.next_pane = (pane + 1) % count;
                 let remaining = deadline.map(|d| d.saturating_duration_since(web_time::Instant::now()));
+                let grid = live.world().grid;
                 let run = live.cut_with_app_until(
                     &view,
                     self.panes[pane].app_cap_milli,
@@ -470,7 +496,8 @@ impl PaneCuts {
                 );
                 made += run.built;
                 progressed |= run.built > 0 || run.provisional < prev_prov;
-                changed |= Self::keep(&mut self.panes[pane], view, None, run, &mut self.next_handover_stamp);
+                changed |=
+                    Self::keep(&mut self.panes[pane], view, None, &grid, run, &mut self.next_handover_stamp);
             }
             if !progressed {
                 // Nothing could be made (a node over its caps): what is left is drawn as it is.
@@ -516,6 +543,12 @@ impl PaneCuts {
     #[must_use]
     pub fn provisional(&self) -> u64 {
         self.panes.iter().map(|p| p.provisional).sum()
+    }
+
+    /// Whether `node`'s error metrics have already been memoized (or recalled) in `LiveCut`.
+    #[must_use]
+    pub(super) fn is_known(&self, node: Entry) -> bool {
+        self.live.as_ref().is_some_and(|l| l.is_known(node))
     }
 
     /// Collects up to `cap` distinct unknown `level > 0` nodes recorded by `LiveCut` during cut
@@ -586,6 +619,7 @@ impl PaneCuts {
             }
             let budget = self.pane_budget(pane);
             let Some(live) = &self.live else { break };
+            let grid = live.world().grid;
             let run = live.cut_with_app_until(
                 &view,
                 self.panes[pane].app_cap_milli,
@@ -596,7 +630,8 @@ impl PaneCuts {
                 0,
                 None,
             );
-            changed |= Self::keep(&mut self.panes[pane], view, None, run, &mut self.next_handover_stamp);
+            changed |=
+                Self::keep(&mut self.panes[pane], view, None, &grid, run, &mut self.next_handover_stamp);
         }
         changed
     }

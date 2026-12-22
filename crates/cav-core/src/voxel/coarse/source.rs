@@ -97,6 +97,51 @@ pub fn build_with_seed(
     Ok(made)
 }
 
+/// Returns `true` when building `(level, key)` from scratch would visit more than `limit` uncached
+/// `Probe::Mixed` level-0 chunks, avoiding voxelising `limit` full chunks before falling back to
+/// [`CoarseSource::sample`].
+fn exceeds_chunk_budget(
+    source: &dyn CoarseSource,
+    level: u8,
+    key: ChunkKey,
+    seed: &CoarseCache,
+    delta: &CoarseCache,
+    limit: u64,
+) -> bool {
+    if limit == 0 {
+        return true;
+    }
+    let mut count = 0u64;
+    let mut stack = Vec::with_capacity(64);
+    stack.push((level, key));
+    while let Some((lvl, k)) = stack.pop() {
+        if seed.contains_key(&(lvl, k)) || delta.contains_key(&(lvl, k)) {
+            continue;
+        }
+        if source.probe(lvl, k) != Probe::Mixed {
+            continue;
+        }
+        if lvl == 0 {
+            count += 1;
+            if count > limit {
+                return true;
+            }
+        } else {
+            for octant in 0..8i64 {
+                stack.push((
+                    lvl - 1,
+                    ChunkKey::new(
+                        2 * k.x + (octant & 1),
+                        2 * k.y + ((octant >> 1) & 1),
+                        2 * k.z + ((octant >> 2) & 1),
+                    ),
+                ));
+            }
+        }
+    }
+    false
+}
+
 fn build_uncached(
     source: &dyn CoarseSource,
     level: u8,
@@ -123,7 +168,8 @@ fn build_uncached(
     }
     // The chunks under a block are at most 8^level; the surface's share is far fewer, but only
     // making them says. A budget that runs out part-way leaves the rest to the sample.
-    if *budget == 0 {
+    if *budget == 0 || (level >= 3 && exceeds_chunk_budget(source, level, key, seed, delta, *budget)) {
+        *budget = 0;
         return Ok(source.sample(level, key).map(Arc::new));
     }
     if level == 1 {

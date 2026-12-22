@@ -18,33 +18,58 @@ static SERIAL: Mutex<()> = Mutex::new(());
 #[test]
 fn alloc_zeroed_realloc_and_per_thread_counters_are_exact() {
     let _g = SERIAL.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    let baseline_live = live();
-    let (b0, c0) = thread_counters();
+    // Warm up thread-local CRT/std structures (`std::thread::current`, formatting, snapshot,
+    // initial Vec shard) inside a dedicated thread and defer formatted assertions until after the
+    // outer `after.live_bytes == before.live_bytes` snapshot so lazy 144-byte Windows TLS init
+    // never contaminates the live-byte delta.
+    std::thread::spawn(|| {
+        let _ = std::thread::current();
+        let _ = std::hint::black_box(format!("{:?}", snapshot()));
+        drop(std::hint::black_box(vec![0u8; 64]));
 
-    // 1. `alloc` + `realloc` via `Vec::with_capacity` + `reserve_exact`.
-    let mut buf: Vec<u8> = Vec::with_capacity(8_192);
-    buf.extend(std::iter::repeat_n(0x5au8, 8_192));
-    let (b1, c1) = thread_counters();
-    assert_eq!(b1 - b0, 8_192);
-    assert_eq!(c1 - c0, 1);
-    assert_eq!(live() - baseline_live, 8_192);
+        let before = snapshot();
+        let baseline_live = before.live_bytes as usize;
+        let full_before = thread_full_counters();
+        let (b0, c0) = thread_counters();
 
-    // Grow via `realloc` (`8 KiB` -> `32 KiB`).
-    buf.reserve_exact(24_576);
-    let cap_after_grow = buf.capacity();
-    assert!(cap_after_grow >= 32_768);
-    assert_eq!(live() - baseline_live, cap_after_grow);
-    let full = thread_full_counters();
-    assert!(full.alloc_count >= c0 + 2 && full.free_count >= 1);
+        // 1. `alloc` + `realloc` via `Vec::with_capacity` + `reserve_exact`.
+        let mut buf: Vec<u8> = Vec::with_capacity(8_192);
+        buf.extend(std::iter::repeat_n(0x5au8, 8_192));
+        let (b1, c1) = thread_counters();
+        let live_after_alloc = live();
 
-    // 2. `alloc_zeroed` via `vec![0u8; n]`.
-    let zeroed = std::hint::black_box(vec![0u8; 16_384]);
-    assert!(zeroed.iter().all(|&x| x == 0));
-    assert_eq!(live() - baseline_live, cap_after_grow + 16_384);
+        // Grow via `realloc` (`8 KiB` -> `32 KiB`).
+        buf.reserve_exact(24_576);
+        let cap_after_grow = buf.capacity();
+        let live_after_grow = live();
+        let full = thread_full_counters();
 
-    drop(zeroed);
-    drop(buf);
-    assert_eq!(live(), baseline_live, "all live bytes returned after dealloc");
+        // 2. `alloc_zeroed` via `vec![0u8; n]`.
+        let zeroed = std::hint::black_box(vec![0u8; 16_384]);
+        let all_zero = zeroed.iter().all(|&x| x == 0);
+        let live_after_zeroed = live();
+
+        drop(zeroed);
+        drop(buf);
+        let after = snapshot();
+        let full_after = thread_full_counters();
+
+        assert_eq!(b1 - b0, 8_192);
+        assert_eq!(c1 - c0, 1);
+        assert_eq!(live_after_alloc - baseline_live, 8_192);
+        assert!(cap_after_grow >= 32_768);
+        assert_eq!(live_after_grow - baseline_live, cap_after_grow);
+        assert!(full.alloc_count >= c0 + 2 && full.free_count >= 1);
+        assert!(all_zero);
+        assert_eq!(live_after_zeroed - baseline_live, cap_after_grow + 16_384);
+        assert_eq!(
+            full_after.alloc_bytes - full_before.alloc_bytes,
+            full_after.free_bytes - full_before.free_bytes
+        );
+        assert_eq!(after.live_bytes, before.live_bytes, "all live bytes returned after dealloc");
+    })
+    .join()
+    .expect("allocator_behaviour worker thread");
 }
 
 #[test]

@@ -2819,8 +2819,13 @@ impl Shell {
         // that its result is shown when it comes. Nothing here waits.
         self.engine.poll();
         let engine_step_ms = engine_start.map_or(0.0, |t| t.elapsed().as_secs_f64() * 1e3);
-        if self.engine.signal().0 == cav_engine::SignalState::Stale
-            || self.reading().state == cav_engine::Standing::Stale
+        let active_frame = self.playing
+            || self.profiler.is_benchmarking()
+            || self.engine.streaming().pending() > 0
+            || surface.busy();
+        if !active_frame
+            && (self.engine.signal().0 == cav_engine::SignalState::Stale
+                || self.reading().state == cav_engine::Standing::Stale)
         {
             ctx.request_repaint_after(std::time::Duration::from_millis(30));
         }
@@ -2851,9 +2856,9 @@ impl Shell {
                 );
             }
         }
-        // The world still streaming, or its meshes still being made: another frame soon.
+        // The world still streaming, or its meshes still being made: draw next vsync immediately.
         if self.engine.streaming().pending() > 0 || surface.busy() {
-            ctx.request_repaint_after(std::time::Duration::from_millis(16));
+            ctx.request_repaint();
         }
         if active_prof {
             let cpu_frame_ms = frame_start.map_or(0.0, |t| t.elapsed().as_secs_f64() * 1e3);
@@ -3081,5 +3086,86 @@ mod cache_tests {
         assert!(!Arc::ptr_eq(&v_redo, &v_load), "Load must invalidate spec_value");
         assert!(!Arc::ptr_eq(&b1, &b_load), "Load must invalidate baseline_value");
         assert_eq!(v_load["name"], "void");
+    }
+
+    #[test]
+    fn shell_repaint_requests_immediate_vsync_when_streaming_or_surface_busy() {
+        use std::time::Duration;
+
+        struct BusySurface {
+            busy: bool,
+        }
+        impl PaneSurface for BusySurface {
+            fn texture(
+                &mut self,
+                _pane: usize,
+                _size: [u32; 2],
+                _generation: u64,
+                _frame: cav_render::Frame<'_>,
+            ) -> Option<egui::TextureId> {
+                None
+            }
+            fn busy(&self) -> bool {
+                self.busy
+            }
+        }
+
+        let mut shell = Shell::new();
+        shell.engine.hold_workers(true);
+        shell.engine.set_background_streaming(false);
+        shell.run("load point").expect("load point");
+        let ctx = crate::headless::context();
+        let mut clock = 0.0;
+        let mut surface = BusySurface { busy: false };
+
+        // Wait for forward signal to settle or run warm-up frames.
+        for _ in 0..4 {
+            let _ = crate::headless::run_frames(
+                &ctx,
+                &mut shell,
+                &mut surface,
+                [800, 600],
+                &mut clock,
+                vec![Vec::new()],
+            );
+        }
+
+        // When surface is busy (meshing/uploading), repaint must be immediate (`Duration::ZERO`),
+        // NOT delayed by a 16 ms timer that misses browser 60 Hz vsync.
+        surface.busy = true;
+        let out_busy = crate::headless::run_frames(
+            &ctx,
+            &mut shell,
+            &mut surface,
+            [800, 600],
+            &mut clock,
+            vec![Vec::new()],
+        );
+        let delay_busy = out_busy.viewport_output[&egui::ViewportId::ROOT].repaint_delay;
+        assert_eq!(
+            delay_busy,
+            Duration::ZERO,
+            "surface.busy() must request immediate vsync repaint, got {delay_busy:?}"
+        );
+
+        // When streaming has pending items, repaint must also be immediate (`Duration::ZERO`).
+        surface.busy = false;
+        shell.engine.set_background_streaming(true);
+        shell.run("load town").expect("load town");
+        assert!(shell.engine.streaming().pending() > 0, "town must start with pending streaming items");
+        let out_stream = crate::headless::run_frames(
+            &ctx,
+            &mut shell,
+            &mut surface,
+            [800, 600],
+            &mut clock,
+            vec![Vec::new()],
+        );
+        let delay_stream = out_stream.viewport_output[&egui::ViewportId::ROOT].repaint_delay;
+        assert_eq!(
+            delay_stream,
+            Duration::ZERO,
+            "streaming().pending() > 0 must request immediate vsync repaint, got {delay_stream:?}"
+        );
     }
 }

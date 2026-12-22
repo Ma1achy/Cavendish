@@ -126,16 +126,24 @@ pub struct LaneStats {
     pub completed_jobs: u64,
 }
 
+#[derive(Debug)]
+struct QueuedJob {
+    ticket: u64,
+    queued_at: f64,
+    request: Vec<u8>,
+    affinity: Option<u64>,
+}
+
 /// The lane's state.
 #[derive(Debug)]
 pub struct Lane {
     slots: Vec<Slot>,
-    /// Waiting forward-stage jobs: ticket, when it was sent, its request.
-    queue: VecDeque<(u64, f64, Vec<u8>)>,
-    /// Waiting world streaming / auto-light jobs: ticket, when it was sent, its request.
-    world_queue: VecDeque<(u64, f64, Vec<u8>)>,
-    /// Waiting chunk/brick meshing jobs: ticket, when it was sent, its request.
-    mesh_queue: VecDeque<(u64, f64, Vec<u8>)>,
+    /// Waiting forward-stage jobs.
+    queue: VecDeque<QueuedJob>,
+    /// Waiting world streaming / auto-light jobs.
+    world_queue: VecDeque<QueuedJob>,
+    /// Waiting chunk/brick meshing jobs.
+    mesh_queue: VecDeque<QueuedJob>,
     answers: HashMap<u64, Vec<u8>>,
     cancelled: std::collections::HashSet<u64>,
     next_ticket: u64,
@@ -214,11 +222,24 @@ impl Lane {
 
     /// Queues a job of `kind` at `now`; returns its ticket.
     pub fn send_kind(&mut self, kind: JobKind, request: Vec<u8>, now: f64) -> u64 {
+        self.send_kind_with_affinity(kind, request, now, None)
+    }
+
+    /// Queues a job of `kind` at `now` with an optional spatial `affinity` key preferring
+    /// `(affinity as usize) % self.workers()` when that worker slot is idle; returns its ticket.
+    pub fn send_kind_with_affinity(
+        &mut self,
+        kind: JobKind,
+        request: Vec<u8>,
+        now: f64,
+        affinity: Option<u64>,
+    ) -> u64 {
         self.next_ticket += 1;
+        let job = QueuedJob { ticket: self.next_ticket, queued_at: now, request, affinity };
         match kind {
-            JobKind::Forward => self.queue.push_back((self.next_ticket, now, request)),
-            JobKind::World => self.world_queue.push_back((self.next_ticket, now, request)),
-            JobKind::Mesh => self.mesh_queue.push_back((self.next_ticket, now, request)),
+            JobKind::Forward => self.queue.push_back(job),
+            JobKind::World => self.world_queue.push_back(job),
+            JobKind::Mesh => self.mesh_queue.push_back(job),
         }
         self.next_ticket
     }
@@ -226,9 +247,9 @@ impl Lane {
     /// Cancels `ticket`, discarding any queued or completed answer.
     pub fn cancel(&mut self, ticket: u64) {
         self.answers.remove(&ticket);
-        self.queue.retain(|(t, _, _)| *t != ticket);
-        self.world_queue.retain(|(t, _, _)| *t != ticket);
-        self.mesh_queue.retain(|(t, _, _)| *t != ticket);
+        self.queue.retain(|j| j.ticket != ticket);
+        self.world_queue.retain(|j| j.ticket != ticket);
+        self.mesh_queue.retain(|j| j.ticket != ticket);
         if self.slots.iter().any(|s| s.busy.is_some_and(|(t, _, _)| t == ticket)) {
             self.cancelled.insert(ticket);
         }
@@ -349,11 +370,11 @@ impl Lane {
         // to fail on too (S4's third review, minor 1).
         let poisoned = &self.poisoned;
         let answers = &mut self.answers;
-        let mut retain_unpoisoned = |queue: &mut VecDeque<(u64, f64, Vec<u8>)>| {
-            queue.retain(|(ticket, _, request)| {
-                let keep = !poisoned.contains(&fingerprint(request));
+        let mut retain_unpoisoned = |queue: &mut VecDeque<QueuedJob>| {
+            queue.retain(|job| {
+                let keep = !poisoned.contains(&fingerprint(&job.request));
                 if !keep {
-                    answers.insert(*ticket, Vec::new());
+                    answers.insert(job.ticket, Vec::new());
                 }
                 keep
             });
@@ -363,36 +384,47 @@ impl Lane {
         retain_unpoisoned(&mut self.world_queue);
         let ready_slots = self.slots.iter().filter(|s| s.ready).count();
         let mut busy_ready = self.slots.iter().filter(|s| s.ready && s.busy.is_some()).count();
-        for (index, slot) in self.slots.iter_mut().enumerate() {
-            if !slot.ready || slot.busy.is_some() {
-                continue;
-            }
-            let (kind, ticket, request) = if let Some((t, _, r)) = self.queue.pop_front() {
+        let mut idle_slots: Vec<usize> = self
+            .slots
+            .iter()
+            .enumerate()
+            .filter_map(|(i, s)| (s.ready && s.busy.is_none()).then_some(i))
+            .collect();
+        let slot_count = self.slots.len();
+        while !idle_slots.is_empty() {
+            let (kind, job, index) = if let Some(job) = self.queue.pop_front() {
                 busy_ready += 1;
-                (JobKind::Forward, t, r)
+                (JobKind::Forward, job, idle_slots.remove(0))
             } else if ready_slots < 2 || busy_ready < ready_slots - 1 {
                 let first_world = self.prefer_world_next;
                 let picked = if first_world {
                     self.world_queue
                         .pop_front()
-                        .map(|(t, _, r)| (JobKind::World, t, r))
-                        .or_else(|| self.mesh_queue.pop_front().map(|(t, _, r)| (JobKind::Mesh, t, r)))
+                        .map(|j| (JobKind::World, j))
+                        .or_else(|| self.mesh_queue.pop_front().map(|j| (JobKind::Mesh, j)))
                 } else {
                     self.mesh_queue
                         .pop_front()
-                        .map(|(t, _, r)| (JobKind::Mesh, t, r))
-                        .or_else(|| self.world_queue.pop_front().map(|(t, _, r)| (JobKind::World, t, r)))
+                        .map(|j| (JobKind::Mesh, j))
+                        .or_else(|| self.world_queue.pop_front().map(|j| (JobKind::World, j)))
                 };
-                if let Some((kind, t, r)) = picked {
+                if let Some((kind, job)) = picked {
                     busy_ready += 1;
                     self.prefer_world_next = matches!(kind, JobKind::Mesh);
-                    (kind, t, r)
+                    let slot_pos = job
+                        .affinity
+                        .map(|key| (key as usize) % slot_count)
+                        .and_then(|pref| idle_slots.iter().position(|&s| s == pref))
+                        .unwrap_or(0);
+                    (kind, job, idle_slots.remove(slot_pos))
                 } else {
                     break;
                 }
             } else {
                 break;
             };
+            let QueuedJob { ticket, request, .. } = job;
+            let slot = &mut self.slots[index];
             slot.busy = Some((ticket, kind, fingerprint(&request)));
             let (assets, world_hash) = match kind {
                 JobKind::Forward => {
@@ -439,10 +471,9 @@ impl Lane {
                         .into(),
                 ));
             }
-            for (ticket, _, _) in
-                self.queue.drain(..).chain(self.mesh_queue.drain(..)).chain(self.world_queue.drain(..))
+            for job in self.queue.drain(..).chain(self.mesh_queue.drain(..)).chain(self.world_queue.drain(..))
             {
-                self.answers.insert(ticket, Vec::new());
+                self.answers.insert(job.ticket, Vec::new());
             }
             return actions;
         }
@@ -450,25 +481,25 @@ impl Lane {
         let oldest_since = [self.queue.front(), self.mesh_queue.front(), self.world_queue.front()]
             .into_iter()
             .flatten()
-            .map(|(_, at, _)| *at)
+            .map(|j| j.queued_at)
             .min_by(f64::total_cmp);
         let waited = oldest_since.is_some_and(|since| now - since >= READY_WITHIN_MS);
         if none_ready && waited && !self.died_in_job && now >= self.local_after {
-            let (kind, ticket, request) = if let Some((t, _, r)) = self.queue.pop_front() {
-                (JobKind::Forward, t, r)
-            } else if let Some((t, _, r)) = self.mesh_queue.pop_front() {
-                (JobKind::Mesh, t, r)
+            let (kind, job) = if let Some(j) = self.queue.pop_front() {
+                (JobKind::Forward, j)
+            } else if let Some(j) = self.mesh_queue.pop_front() {
+                (JobKind::Mesh, j)
             } else {
-                let (t, _, r) = self.world_queue.pop_front().expect("a job waits");
-                (JobKind::World, t, r)
+                let j = self.world_queue.pop_front().expect("a job waits");
+                (JobKind::World, j)
             };
-            if self.poisoned.contains(&fingerprint(&request)) {
+            if self.poisoned.contains(&fingerprint(&job.request)) {
                 // (Not reached while no worker has died in a job; kept as the rule's own guard.)
-                self.answers.insert(ticket, Vec::new());
+                self.answers.insert(job.ticket, Vec::new());
             } else {
                 // Until it is reported done, no other: a pump within the job's own frame runs none.
                 self.local_after = f64::INFINITY;
-                actions.push(Action::RunHere { ticket, kind, request });
+                actions.push(Action::RunHere { ticket: job.ticket, kind, request: job.request });
             }
         }
         actions
@@ -507,10 +538,11 @@ impl Lane {
         // Not tried again: a request that cannot be posted is answered with nothing next pump
         // (S4's third review, minor 2).
         self.poisoned.insert(fingerprint(&request));
+        let job = QueuedJob { ticket, queued_at: now, request, affinity: None };
         match kind {
-            JobKind::Forward => self.queue.push_front((ticket, now, request)),
-            JobKind::World => self.world_queue.push_front((ticket, now, request)),
-            JobKind::Mesh => self.mesh_queue.push_front((ticket, now, request)),
+            JobKind::Forward => self.queue.push_front(job),
+            JobKind::World => self.world_queue.push_front(job),
+            JobKind::Mesh => self.mesh_queue.push_front(job),
         }
         self.failed(slot, "a job could not be posted to it", now)
     }
@@ -1086,6 +1118,58 @@ mod tests {
         assert_eq!(
             lane.stats(),
             LaneStats { workers: 3, active_workers: 2, in_flight_jobs: 0, queued_jobs: 1, completed_jobs: 2 }
+        );
+    }
+
+    #[test]
+    fn spatial_affinity_routes_to_warm_worker_and_falls_back_when_busy() {
+        use cav_core::voxel::world::ChunkKey;
+        use cav_engine::world::wire;
+
+        let (mut lane, _) = Lane::with_workers(4);
+        for slot in 0..4 {
+            lane.ready(slot);
+        }
+
+        // An L2 brick and its L1/L0 descendants share the exact same spatial affinity key.
+        let l2_key = ChunkKey::new(1, -2, 0);
+        let l1_child = ChunkKey::new(2, -4, 0);
+        let l0_child = ChunkKey::new(5, -7, 1);
+        let req_l2 = wire::cut_error_with_brick_request(0xABCD, 4, (2, l2_key));
+        let req_l1 = wire::cut_error_with_brick_request(0xABCD, 4, (1, l1_child));
+        let req_l0 = wire::make_request(0xABCD, true, 4, (0, l0_child));
+
+        let aff_l2 = wire::request_affinity(&req_l2).expect("L2 affinity");
+        let aff_l1 = wire::request_affinity(&req_l1).expect("L1 affinity");
+        let aff_l0 = wire::request_affinity(&req_l0).expect("L0 affinity");
+        assert_eq!(aff_l2, aff_l1, "L1 child must share L2 ancestor affinity");
+        assert_eq!(aff_l2, aff_l0, "L0 child must share L2 ancestor affinity");
+
+        // Pick an explicit affinity targeting slot 2 (not slot 0!) so we prove routing isn't index-0 default.
+        let preferred_slot = 2usize;
+        let t1 = lane.send_kind_with_affinity(JobKind::World, vec![1], 0.0, Some(preferred_slot as u64));
+        let first = lane.pump(0.0, &any, &any_world);
+        assert!(
+            matches!(first[..], [Action::Post { slot, ticket, .. }] if slot == preferred_slot && ticket == t1),
+            "idle preferred worker {preferred_slot} must be chosen: {first:?}"
+        );
+
+        // Second job with the SAME affinity while slot 2 is still busy must immediately fall back to
+        // an idle worker (`slot 0`) so workers never sit idle.
+        let t2 = lane.send_kind_with_affinity(JobKind::World, vec![2], 1.0, Some(preferred_slot as u64));
+        let fallback = lane.pump(1.0, &any, &any_world);
+        assert!(
+            matches!(fallback[..], [Action::Post { slot, ticket, .. }] if slot != preferred_slot && ticket == t2),
+            "busy preferred worker must fall back to an idle worker: {fallback:?}"
+        );
+
+        // Once slot 2 finishes `t1`, a third sibling job routes right back to warm slot 2.
+        lane.answered(preferred_slot, t1, vec![99]);
+        let t3 = lane.send_kind_with_affinity(JobKind::World, vec![3], 2.0, Some(preferred_slot as u64));
+        let warm_hit = lane.pump(2.0, &any, &any_world);
+        assert!(
+            matches!(warm_hit[..], [Action::Post { slot, ticket, .. }] if slot == preferred_slot && ticket == t3),
+            "warm preferred worker must reclaim affinity once idle: {warm_hit:?}"
         );
     }
 }

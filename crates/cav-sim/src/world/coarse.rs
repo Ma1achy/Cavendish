@@ -351,8 +351,7 @@ impl CoarseSource for CoarseWorld<'_> {
 
     fn sample(&self, level: u8, key: ChunkKey) -> Option<CoarseBrick> {
         let world = self.world;
-        let cell = world.grid.pitch * f64::from(1u32 << level);
-        let query = world.grid.brick_box(level, key).grown(cell * 2.0);
+        let query = world.grid.brick_box(level, key);
         let local_prefabs =
             world.prefab_index.as_ref().map(|idx| idx.local_slices(&query)).unwrap_or_default();
         let mut pieces: Vec<Piece<'_>> = Vec::with_capacity(
@@ -446,6 +445,17 @@ impl World {
         self
     }
 
+    /// Chunk budget for [`Self::coarse_brick`] at `level`: `L1`..`L3` use [`COARSE_CHUNK_BUDGET`]
+    /// (preserving 100% of `LT-5`/`LT-6`/`LT-12` exactness), while `L4+` is directly sampled when
+    /// `base.is_none()` (avoiding voxelising 256-320 L0 chunks per coarse cut node).
+    #[must_use]
+    fn coarse_chunk_budget(&self, level: u8) -> u64 {
+        if self.base.is_none() && level >= 4 {
+            return 0;
+        }
+        COARSE_CHUNK_BUDGET
+    }
+
     /// The coarse brick of `level` and `key` ([`CoarseBrick`]: fractions, masses, materials,
     /// normals, quadrics and error), using and filling `cache` so a pyramid is built once, or
     /// `None` when it holds nothing. At most [`COARSE_CHUNK_BUDGET`] chunks are made for it.
@@ -458,7 +468,7 @@ impl World {
         key: ChunkKey,
         cache: &mut CoarseCache,
     ) -> Result<Option<Arc<CoarseBrick>>, String> {
-        let mut budget = COARSE_CHUNK_BUDGET;
+        let mut budget = self.coarse_chunk_budget(level);
         build(&CoarseWorld::new(self), level, key, cache, &mut budget)
     }
 
@@ -474,7 +484,7 @@ impl World {
         seed: &CoarseCache,
         delta: &mut CoarseCache,
     ) -> Result<Option<Arc<CoarseBrick>>, String> {
-        let mut budget = COARSE_CHUNK_BUDGET;
+        let mut budget = self.coarse_chunk_budget(level);
         build_with_seed(&CoarseWorld::new(self), level, key, seed, delta, &mut budget)
     }
 
@@ -489,7 +499,7 @@ impl World {
         key: ChunkKey,
         cache: &mut CoarseCache,
     ) -> Result<Option<Arc<CoarseBrick>>, String> {
-        let mut budget = COARSE_CHUNK_BUDGET;
+        let mut budget = self.coarse_chunk_budget(level);
         build(source, level, key, cache, &mut budget)
     }
 
@@ -505,7 +515,7 @@ impl World {
         seed: &CoarseCache,
         delta: &mut CoarseCache,
     ) -> Result<Option<Arc<CoarseBrick>>, String> {
-        let mut budget = COARSE_CHUNK_BUDGET;
+        let mut budget = self.coarse_chunk_budget(level);
         build_with_seed(source, level, key, seed, delta, &mut budget)
     }
 

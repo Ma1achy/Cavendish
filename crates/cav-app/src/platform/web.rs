@@ -876,7 +876,13 @@ impl cav_engine::forward::wire::Remote for Remote {
 
 impl cav_engine::world::wire::Remote for Remote {
     fn send(&self, request: Vec<u8>) -> u64 {
-        let ticket = self.0.borrow_mut().lane.send_kind(crate::lane::JobKind::World, request, now_ms());
+        let affinity = cav_engine::world::wire::request_affinity(&request);
+        let ticket = self.0.borrow_mut().lane.send_kind_with_affinity(
+            crate::lane::JobKind::World,
+            request,
+            now_ms(),
+            affinity,
+        );
         self.pump();
         ticket
     }
