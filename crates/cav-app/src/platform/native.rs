@@ -62,15 +62,27 @@ pub fn dropped(ctx: &egui::Context) -> Vec<(String, Option<Vec<u8>>)> {
     })
 }
 
-/// Platform and runtime environment metadata for profiler/benchmark JSON reports.
+/// Current pixel-to-point scaling reported by egui.
+#[must_use]
+pub fn device_pixel_ratio(ctx: &egui::Context) -> f32 {
+    ctx.pixels_per_point()
+}
+
+/// Current UTC ISO-8601 timestamp from the system clock.
+#[must_use]
+pub fn timestamp_iso() -> String {
+    utc_iso_now()
+}
+
+/// Static runtime environment metadata for profiler/benchmark JSON reports (queried once).
 #[must_use]
 pub fn environment_info(ctx: &egui::Context) -> crate::profiler_bench::PlatformInfo {
     crate::profiler_bench::PlatformInfo {
         target: format!("native-{}-{}", std::env::consts::OS, std::env::consts::ARCH),
         user_agent: None,
         hardware_concurrency: std::thread::available_parallelism().ok().map(std::num::NonZeroUsize::get),
-        device_pixel_ratio: ctx.pixels_per_point(),
-        timestamp_iso: utc_iso_now(),
+        device_pixel_ratio: device_pixel_ratio(ctx),
+        timestamp_iso: String::new(),
     }
 }
 

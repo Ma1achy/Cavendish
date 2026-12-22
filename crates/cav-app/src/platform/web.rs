@@ -515,7 +515,22 @@ fn hand_over_typed(name: &str, bytes: &[u8], mime_type: &str) -> Result<(), efra
     Ok(())
 }
 
-/// Platform and runtime environment metadata for profiler/benchmark JSON reports.
+/// Current browser device pixel ratio (`window.devicePixelRatio`), falling back to `ctx.pixels_per_point()`.
+#[must_use]
+pub fn device_pixel_ratio(ctx: &egui::Context) -> f32 {
+    web_sys::window()
+        .map(|w| w.device_pixel_ratio() as f32)
+        .filter(|dpr| dpr.is_finite() && *dpr > 0.0)
+        .unwrap_or_else(|| ctx.pixels_per_point())
+}
+
+/// Current UTC ISO-8601 timestamp from `Date.prototype.toISOString()`.
+#[must_use]
+pub fn timestamp_iso() -> String {
+    js_sys::Date::new_0().to_iso_string().as_string().unwrap_or_default()
+}
+
+/// Static browser environment metadata for profiler/benchmark JSON reports (queried once).
 #[must_use]
 pub fn environment_info(ctx: &egui::Context) -> crate::profiler_bench::PlatformInfo {
     let navigator = js_sys::Reflect::get(&js_sys::global(), &"navigator".into()).ok();
@@ -530,17 +545,12 @@ pub fn environment_info(ctx: &egui::Context) -> crate::profiler_bench::PlatformI
         .and_then(|v| v.as_f64())
         .filter(|v| v.is_finite() && *v >= 1.0)
         .map(|v| v as usize);
-    let device_pixel_ratio = web_sys::window()
-        .map(|w| w.device_pixel_ratio() as f32)
-        .filter(|dpr| dpr.is_finite() && *dpr > 0.0)
-        .unwrap_or_else(|| ctx.pixels_per_point());
-    let timestamp_iso = js_sys::Date::new_0().to_iso_string().as_string().unwrap_or_default();
     crate::profiler_bench::PlatformInfo {
         target: "wasm32".to_owned(),
         user_agent,
         hardware_concurrency,
-        device_pixel_ratio,
-        timestamp_iso,
+        device_pixel_ratio: device_pixel_ratio(ctx),
+        timestamp_iso: String::new(),
     }
 }
 
@@ -550,23 +560,7 @@ pub fn worker_pool_stats() -> Option<crate::lane::LaneStats> {
     REMOTE.with(|slot| slot.borrow().as_ref().map(|remote| remote.0.borrow().lane.stats()))
 }
 
-/// Copies `text` to the browser clipboard (`navigator.clipboard.writeText` with `<textarea>`
-/// `execCommand("copy")` fallback, plus egui's clipboard).
-///
-/// # Errors
-/// Returns an error if the browser environment cannot copy the text.
-pub fn copy_text_to_clipboard(ctx: &egui::Context, text: &str) -> Result<(), String> {
-    ctx.copy_text(text.to_owned());
-    if let Ok(nav) = js_sys::Reflect::get(&js_sys::global(), &"navigator".into())
-        && let Ok(clip) = js_sys::Reflect::get(&nav, &"clipboard".into())
-        && !clip.is_undefined()
-        && !clip.is_null()
-        && let Ok(write_fn) = js_sys::Reflect::get(&clip, &"writeText".into())
-        && let Ok(func) = write_fn.dyn_into::<js_sys::Function>()
-        && func.call1(&clip, &text.into()).is_ok()
-    {
-        return Ok(());
-    }
+fn copy_via_textarea(text: &str) -> Result<(), String> {
     let Some(document) = web_sys::window().and_then(|w| w.document()) else {
         return Err("no browser document for clipboard copy".to_owned());
     };
@@ -585,9 +579,44 @@ pub fn copy_text_to_clipboard(ctx: &egui::Context, text: &str) -> Result<(), Str
         .ok()
         .and_then(|f| f.dyn_into::<js_sys::Function>().ok())
         .and_then(|func| func.call1(&document, &"copy".into()).ok())
-        .is_some_and(|v| v.as_bool().unwrap_or(true));
+        .is_some_and(|v| v.as_bool().unwrap_or(false));
     el.remove();
     if copied { Ok(()) } else { Err("clipboard copy was rejected by the browser".to_owned()) }
+}
+
+/// Copies `text` to the browser clipboard (`navigator.clipboard.writeText` with `<textarea>`
+/// `execCommand("copy")` rejection/unavailable fallback, and egui clipboard as last resort).
+///
+/// # Errors
+/// Returns an error if the synchronous clipboard path fails in the browser.
+pub fn copy_text_to_clipboard(ctx: &egui::Context, text: &str) -> Result<(), String> {
+    if let Ok(nav) = js_sys::Reflect::get(&js_sys::global(), &"navigator".into())
+        && let Ok(clip) = js_sys::Reflect::get(&nav, &"clipboard".into())
+        && !clip.is_undefined()
+        && !clip.is_null()
+        && let Ok(write_fn) = js_sys::Reflect::get(&clip, &"writeText".into())
+        && let Ok(func) = write_fn.dyn_into::<js_sys::Function>()
+        && let Ok(ret) = func.call1(&clip, &text.into())
+        && let Ok(promise) = ret.dyn_into::<js_sys::Promise>()
+    {
+        let text_owned = text.to_owned();
+        let ctx_clone = ctx.clone();
+        wasm_bindgen_futures::spawn_local(async move {
+            if wasm_bindgen_futures::JsFuture::from(promise).await.is_err()
+                && copy_via_textarea(&text_owned).is_err()
+            {
+                ctx_clone.copy_text(text_owned);
+            }
+        });
+        return Ok(());
+    }
+    match copy_via_textarea(text) {
+        Ok(()) => Ok(()),
+        Err(why) => {
+            ctx.copy_text(text.to_owned());
+            Err(why)
+        }
+    }
 }
 
 /// Triggers a browser file download (`Blob` + `<a download>`) for `filename` with `json` content.

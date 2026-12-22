@@ -1670,6 +1670,34 @@ impl Renderer {
         force_depth_resolve: bool,
         build_next_hiz: bool,
     ) -> Result<(), crate::hdr::HdrRouteError> {
+        let result = self.draw_with_world_route_depth_inner(
+            gpu,
+            target,
+            frame,
+            complete,
+            explicit_hdr,
+            force_depth_resolve,
+            build_next_hiz,
+        );
+        if result.is_err() {
+            let mut stats = self.last_frame_stats.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            stats.prep_ms = 0.0;
+            stats.submit_ms = 0.0;
+        }
+        result
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn draw_with_world_route_depth_inner(
+        &self,
+        gpu: &Gpu,
+        target: &PaneTarget,
+        frame: &Frame<'_>,
+        complete: bool,
+        explicit_hdr: Option<crate::hdr::HdrPost>,
+        force_depth_resolve: bool,
+        build_next_hiz: bool,
+    ) -> Result<(), crate::hdr::HdrRouteError> {
         use crate::hdr::{HdrControl, HdrRouteError};
         let prep_start = web_time::Instant::now();
         if target.samples != self.samples {
@@ -2135,43 +2163,36 @@ impl Renderer {
             };
             let prep_ms = prep_start.elapsed().as_secs_f64() * 1e3;
             let submit_start = web_time::Instant::now();
-            let result = gpu
-                .checked(|| {
-                    self.draw_things(
-                        gpu,
-                        target,
-                        frame.scene,
-                        &camera,
-                        &things,
-                        frame.view.style,
-                        frame.view.projection,
-                        world_id,
-                        resolved_look,
-                        &frame.view.overlay.fluid,
-                        sun_direction,
-                        frame.time,
-                        &mut world,
-                        draw.as_ref(),
-                        rig_draw.as_ref(),
-                        piece_draw,
-                        use_hdr_route.then_some(post),
-                        haze_plan.as_ref().map(|p| (&haze_params, p)),
-                        topk_plan.as_ref(),
-                        force_depth_resolve,
-                        base_want_hiz,
-                        hiz_frame,
-                        build_next_hiz,
-                    );
-                })
-                .map_err(HdrRouteError::Gpu);
-            let submit_ms = submit_start.elapsed().as_secs_f64() * 1e3;
-            if result.is_ok() {
-                let mut stats =
-                    self.last_frame_stats.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-                stats.prep_ms = prep_ms;
-                stats.submit_ms = submit_ms;
-            }
-            result
+            gpu.checked(|| {
+                self.draw_things(
+                    gpu,
+                    target,
+                    frame.scene,
+                    &camera,
+                    &things,
+                    frame.view.style,
+                    frame.view.projection,
+                    world_id,
+                    resolved_look,
+                    &frame.view.overlay.fluid,
+                    sun_direction,
+                    frame.time,
+                    &mut world,
+                    draw.as_ref(),
+                    rig_draw.as_ref(),
+                    piece_draw,
+                    use_hdr_route.then_some(post),
+                    haze_plan.as_ref().map(|p| (&haze_params, p)),
+                    topk_plan.as_ref(),
+                    force_depth_resolve,
+                    base_want_hiz,
+                    hiz_frame,
+                    build_next_hiz,
+                    prep_ms,
+                    submit_start,
+                );
+            })
+            .map_err(HdrRouteError::Gpu)
         }
     }
 
@@ -2608,6 +2629,8 @@ impl Renderer {
         base_want_hiz: bool,
         hiz_frame: crate::world::HizCullFrame,
         build_next_hiz: bool,
+        prep_ms: f64,
+        submit_start: web_time::Instant,
     ) {
         let [width, height] = target.size;
         let xray = style == DrawStyle::XRay;
@@ -3537,6 +3560,7 @@ impl Renderer {
         };
         let [chunks_l0, bricks_coarse, surfaces, vertices] = world_gpu.counts_detailed();
         let pending_light_cells = world_gpu.pending_auto_light_cells();
+        let submit_ms = submit_start.elapsed().as_secs_f64() * 1e3;
         let mut stats = self.last_frame_stats.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         stats.chunks_l0 = chunks_l0;
         stats.bricks_coarse = bricks_coarse;
@@ -3548,6 +3572,8 @@ impl Renderer {
         stats.bricks_marched = bricks_marched;
         stats.pending_light_cells = pending_light_cells;
         stats.bytes_uploaded = scene_bytes;
+        stats.prep_ms = prep_ms;
+        stats.submit_ms = submit_ms;
     }
 
     /// The GPU's own time for the newest frame whose numbers have come back (two to three frames

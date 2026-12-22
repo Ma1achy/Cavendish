@@ -2703,7 +2703,9 @@ impl Shell {
         self.orphaned_session();
         let engine_start = active_prof.then(web_time::Instant::now);
         crate::profiler_bench::step_before_draw(self, &ctx, surface);
-        self.fly_frame(&ctx);
+        if !self.profiler.is_benchmarking() {
+            self.fly_frame(&ctx);
+        }
         self.advance(&ctx);
         self.sync_audio();
         self.sync_audio_overlays(surface);

@@ -258,14 +258,17 @@ impl PaneSurface for GpuPanes {
             // Whether it worked or not, this generation has been tried: no retry every frame.
             slot.generation = generation;
             self.draws += 1;
-            self.problems[pane] = if self.complete {
-                self.renderer.draw_complete(&self.gpu, &slot.target, frame).err()
+            let draw_res = if self.complete {
+                self.renderer.draw_complete(&self.gpu, &slot.target, frame)
             } else {
-                self.renderer.draw(&self.gpu, &slot.target, frame).err()
+                self.renderer.draw(&self.gpu, &slot.target, frame)
             };
-            let stats = self.renderer.last_frame_stats();
-            self.frame_prep_ms += stats.prep_ms;
-            self.frame_submit_ms += stats.submit_ms;
+            if draw_res.is_ok() {
+                let stats = self.renderer.last_frame_stats();
+                self.frame_prep_ms += stats.prep_ms;
+                self.frame_submit_ms += stats.submit_ms;
+            }
+            self.problems[pane] = draw_res.err();
             slot.levels = self.renderer.world_levels();
             // Meshes or light-volume cells left for later frames: draw this pane again next frame.
             if self.renderer.world_incomplete() || self.renderer.has_pending_light_volume() {

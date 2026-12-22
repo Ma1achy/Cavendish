@@ -497,6 +497,15 @@ pub struct ProfilerBench {
     feedback: Option<(String, Instant)>,
     /// Cached environment info updated during `record_frame`.
     last_env: EnvironmentReport,
+    /// Whether static environment metadata (`target`, `user_agent`, `hardware_concurrency`, GPU
+    /// adapter/backend, `build_revision`) has been captured once.
+    env_initialized: bool,
+    /// Monotonic counter bumped whenever `latest_report` changes.
+    report_seq: u64,
+    /// Monotonic counter bumped whenever a frame sample enters `live_frames`.
+    live_frame_seq: u64,
+    /// Cached pretty-printed JSON for live snapshot preview (`(report_seq, live_frame_seq, json)`).
+    preview_cache: Option<(u64, u64, String)>,
 }
 
 impl Default for ProfilerBench {
@@ -532,6 +541,10 @@ impl ProfilerBench {
                 build_revision: String::new(),
                 timestamp_iso: String::new(),
             },
+            env_initialized: false,
+            report_seq: 0,
+            live_frame_seq: 0,
+            preview_cache: None,
         }
     }
 
@@ -544,8 +557,14 @@ impl ProfilerBench {
 
     /// Whether a scripted benchmark run is currently in progress.
     #[must_use]
-    pub const fn is_running(&self) -> bool {
+    pub const fn is_benchmarking(&self) -> bool {
         self.job.is_some()
+    }
+
+    /// Alias for [`Self::is_benchmarking`].
+    #[must_use]
+    pub const fn is_running(&self) -> bool {
+        self.is_benchmarking()
     }
 
     /// Opens or closes the floating Profiler & Benchmark window.
@@ -625,10 +644,12 @@ impl ProfilerBench {
             .unwrap_or_else(|| "active".to_owned());
         let run = compute_run_report(&scene, &samples, self.latest_load_report.clone());
         let pass = run.target_60fps_pass;
+        let mut environment = self.last_env.clone();
+        environment.timestamp_iso = crate::platform::timestamp_iso();
         Some(BenchmarkReport {
             schema_version: SCHEMA_VERSION,
             kind: "live_snapshot".to_owned(),
-            environment: self.last_env.clone(),
+            environment,
             runs: vec![run],
             target_60fps_pass: pass,
         })
@@ -641,20 +662,45 @@ impl ProfilerBench {
         serde_json::to_string_pretty(&report).ok()
     }
 
-    /// Starts a scripted benchmark run for `mode`.
+    /// Cached pretty-printed JSON for the window's collapsible preview (rebuilt only when
+    /// expanded and `report_seq`/`live_frame_seq` advance).
+    pub fn cached_preview_json(&mut self) -> Option<&str> {
+        if let Some(ref json) = self.latest_json {
+            return Some(json.as_str());
+        }
+        if self.live_frames.is_empty() {
+            return None;
+        }
+        let stale = self
+            .preview_cache
+            .as_ref()
+            .is_none_or(|(r_seq, f_seq, _)| *r_seq != self.report_seq || *f_seq != self.live_frame_seq);
+        if stale {
+            let json = self.live_snapshot_json()?;
+            self.preview_cache = Some((self.report_seq, self.live_frame_seq, json));
+        }
+        self.preview_cache.as_ref().map(|(_, _, s)| s.as_str())
+    }
+
+    /// Starts a scripted benchmark run for `mode`, restoring any interrupted run's saved camera first.
     ///
     /// # Errors
     /// Returns an error if a named scene is not in the built-in scene library.
-    pub fn start_benchmark(&mut self, mode: BenchMode, active_scene: &str) -> Result<String, String> {
+    pub fn start_benchmark(
+        &mut self,
+        mode: BenchMode,
+        engine: &mut cav_engine::Engine,
+    ) -> Result<String, String> {
+        let active_scene = engine.spec().name.clone();
         let mut queue = VecDeque::new();
         let reload_first = match &mode {
             BenchMode::ActiveScene { include_reload } => {
-                if *include_reload && !is_library_scene(active_scene) {
+                if *include_reload && !is_library_scene(&active_scene) {
                     return Err(format!(
                         "`{active_scene}` is not a built-in library scene and cannot be freshly reloaded"
                     ));
                 }
-                queue.push_back(active_scene.to_owned());
+                queue.push_back(active_scene);
                 *include_reload
             }
             BenchMode::SingleScene(scene) => {
@@ -679,6 +725,11 @@ impl ProfilerBench {
         };
         let total_scenes = queue.len();
         let first = queue.pop_front().ok_or_else(|| "empty benchmark suite".to_owned())?;
+        if let Some(mut prev) = self.job.take()
+            && let Some(saved) = prev.saved_camera.take()
+        {
+            engine.preview_camera(saved.pane, saved.target, saved.yaw, saved.pitch, saved.distance);
+        }
         self.live_load = None;
         self.job = Some(BenchJob {
             queue,
@@ -726,10 +777,12 @@ impl ProfilerBench {
 
     fn finalize_report(&mut self, runs: Vec<BenchmarkRunReport>) -> String {
         let target_60fps_pass = !runs.is_empty() && runs.iter().all(|r| r.target_60fps_pass);
+        let mut environment = self.last_env.clone();
+        environment.timestamp_iso = crate::platform::timestamp_iso();
         let report = BenchmarkReport {
             schema_version: SCHEMA_VERSION,
             kind: "benchmark".to_owned(),
-            environment: self.last_env.clone(),
+            environment,
             runs,
             target_60fps_pass,
         };
@@ -749,6 +802,8 @@ impl ProfilerBench {
             .join(" | ");
         self.latest_json = serde_json::to_string_pretty(&report).ok();
         self.latest_report = Some(report);
+        self.report_seq = self.report_seq.wrapping_add(1);
+        self.preview_cache = None;
         summary
     }
 }
@@ -965,7 +1020,9 @@ pub(crate) fn step_before_draw(shell: &mut Shell, ctx: &egui::Context, surface: 
     if !shell.profiler.is_active() {
         return;
     }
-    ctx.request_repaint();
+    if shell.profiler.job.is_some() {
+        ctx.request_repaint();
+    }
 
     // Detect user-initiated loads while the profiler window is open.
     let loads = shell.engine.loads();
@@ -1002,11 +1059,30 @@ pub(crate) fn step_before_draw(shell: &mut Shell, ctx: &egui::Context, surface: 
                         };
                     }
                     Err(why) => {
-                        shell.engine.note(
-                            cav_engine::Level::Error,
-                            cav_engine::Subsystem::App,
-                            format!("bench `{}` failed: {why}", job.current_scene),
-                        );
+                        if let Some(saved) = job.saved_camera.take() {
+                            shell.engine.preview_camera(
+                                saved.pane,
+                                saved.target,
+                                saved.yaw,
+                                saved.pitch,
+                                saved.distance,
+                            );
+                        }
+                        let msg = format!("bench `{}` failed: {why}", job.current_scene);
+                        shell.engine.note(cav_engine::Level::Error, cav_engine::Subsystem::App, msg.clone());
+                        if !job.completed_runs.is_empty() {
+                            let summary =
+                                shell.profiler.finalize_report(std::mem::take(&mut job.completed_runs));
+                            shell.profiler.feedback = Some((
+                                format!(
+                                    "bench `{}` failed ({why}); partial report saved ({summary})",
+                                    job.current_scene
+                                ),
+                                Instant::now(),
+                            ));
+                        } else {
+                            shell.profiler.feedback = Some((msg, Instant::now()));
+                        }
                         shell.console_open = true;
                         return;
                     }
@@ -1042,6 +1118,15 @@ pub(crate) fn step_before_draw(shell: &mut Shell, ctx: &egui::Context, surface: 
             if tracker.done || (pending_chunks == 0 && !world_incomplete && !has_pending_light) {
                 let load_report = tracker.to_report();
                 shell.profiler.latest_load_report = Some(load_report.clone());
+                let pane = shell.engine.active_pane();
+                let view = shell.engine.view(pane);
+                job.saved_camera = Some(SavedCamera {
+                    pane,
+                    target: view.target,
+                    yaw: view.yaw,
+                    pitch: view.pitch,
+                    distance: view.distance,
+                });
                 let (base_target, base_yaw, base_pitch, base_distance, orbit_radius) =
                     scene_orbit_baseline(shell);
                 job.phase = BenchPhase::Measuring {
@@ -1145,6 +1230,7 @@ pub(crate) fn record_after_frame(
             shell.profiler.live_frames.pop_front();
         }
         shell.profiler.live_frames.push_back(sample.clone());
+        shell.profiler.live_frame_seq = shell.profiler.live_frame_seq.wrapping_add(1);
     }
 
     if let Some(tracker) = shell.profiler.live_load.as_mut() {
@@ -1204,24 +1290,30 @@ pub(crate) fn record_after_frame(
 }
 
 fn refresh_environment(shell: &mut Shell, ctx: &egui::Context, surface: &dyn PaneSurface) {
-    let info = crate::platform::environment_info(ctx);
-    let (gpu_adapter, gpu_backend) = surface.gpu_adapter_info().unwrap_or_else(|| {
-        (shell.adapter.clone().unwrap_or_else(|| "none (NoSurface)".to_owned()), "none".to_owned())
-    });
+    if !shell.profiler.env_initialized {
+        let info = crate::platform::environment_info(ctx);
+        let (gpu_adapter, gpu_backend) = surface.gpu_adapter_info().unwrap_or_else(|| {
+            (shell.adapter.clone().unwrap_or_else(|| "none (NoSurface)".to_owned()), "none".to_owned())
+        });
+        shell.profiler.last_env.target = info.target;
+        shell.profiler.last_env.user_agent = info.user_agent;
+        shell.profiler.last_env.hardware_concurrency = info.hardware_concurrency;
+        shell.profiler.last_env.dpr = info.device_pixel_ratio;
+        shell.profiler.last_env.gpu_adapter = gpu_adapter;
+        shell.profiler.last_env.gpu_backend = gpu_backend;
+        shell.profiler.last_env.build_revision = cav_engine::build().revision.to_owned();
+        shell.profiler.env_initialized = true;
+    }
     let screen = ctx.content_rect().size();
-    let dpr = if info.device_pixel_ratio > 0.0 { info.device_pixel_ratio } else { ctx.pixels_per_point() };
+    let dpr = crate::platform::device_pixel_ratio(ctx);
+    let dpr = if dpr.is_finite() && dpr > 0.0 { dpr } else { ctx.pixels_per_point() };
     let viewport_px = [(screen.x * dpr).round().max(1.0) as u32, (screen.y * dpr).round().max(1.0) as u32];
-    shell.profiler.last_env = EnvironmentReport {
-        target: info.target,
-        user_agent: info.user_agent,
-        hardware_concurrency: info.hardware_concurrency,
-        viewport_px,
-        dpr,
-        gpu_adapter,
-        gpu_backend,
-        build_revision: cav_engine::build().revision.to_owned(),
-        timestamp_iso: info.timestamp_iso,
-    };
+    if (dpr - shell.profiler.last_env.dpr).abs() > f32::EPSILON {
+        shell.profiler.last_env.dpr = dpr;
+    }
+    if viewport_px != shell.profiler.last_env.viewport_px {
+        shell.profiler.last_env.viewport_px = viewport_px;
+    }
 }
 
 /// Runs `bench ...` and `profiler ...` console commands on `shell`.
@@ -1244,21 +1336,21 @@ pub(crate) fn run_command(shell: &mut Shell, line: &str) -> Result<String, Strin
             Ok("profiler closed".to_owned())
         }
         ("bench", ["run"]) => {
-            let active = shell.engine.spec().name.clone();
-            let msg =
-                shell.profiler.start_benchmark(BenchMode::ActiveScene { include_reload: false }, &active)?;
+            let msg = shell
+                .profiler
+                .start_benchmark(BenchMode::ActiveScene { include_reload: false }, &mut shell.engine)?;
             shell.profiler.set_open(true);
             Ok(msg)
         }
         ("bench", ["run", "suite"]) => {
-            let active = shell.engine.spec().name.clone();
-            let msg = shell.profiler.start_benchmark(BenchMode::FullSuite, &active)?;
+            let msg = shell.profiler.start_benchmark(BenchMode::FullSuite, &mut shell.engine)?;
             shell.profiler.set_open(true);
             Ok(msg)
         }
         ("bench", ["run", scene]) => {
-            let active = shell.engine.spec().name.clone();
-            let msg = shell.profiler.start_benchmark(BenchMode::SingleScene((*scene).to_owned()), &active)?;
+            let msg = shell
+                .profiler
+                .start_benchmark(BenchMode::SingleScene((*scene).to_owned()), &mut shell.engine)?;
             shell.profiler.set_open(true);
             Ok(msg)
         }
@@ -1389,6 +1481,9 @@ fn draw_sparkline(shell: &Shell, ui: &mut egui::Ui) {
     let bar_w = (rect.width() / count as f32).max(1.0);
     let start_x = rect.right() - count as f32 * bar_w;
     for (idx, sample) in frames.iter().rev().take(count).collect::<Vec<_>>().into_iter().rev().enumerate() {
+        if !sample.frame_dt_ms.is_finite() || sample.frame_dt_ms < 0.0 {
+            continue;
+        }
         let h_frac = (sample.frame_dt_ms / max_scale_ms).clamp(0.02, 1.0) as f32;
         let bar_h = h_frac * (rect.height() - 2.0);
         let x = start_x + idx as f32 * bar_w;
@@ -1546,10 +1641,10 @@ fn draw_benchmark_controls(shell: &mut Shell, ui: &mut egui::Ui) {
             .on_hover_text("180 frames of deterministic camera orbit + pan + zoom on the active scene")
             .clicked()
         {
-            let active = shell.engine.spec().name.clone();
             let reload = shell.profiler.include_fresh_reload;
-            if let Err(why) =
-                shell.profiler.start_benchmark(BenchMode::ActiveScene { include_reload: reload }, &active)
+            if let Err(why) = shell
+                .profiler
+                .start_benchmark(BenchMode::ActiveScene { include_reload: reload }, &mut shell.engine)
             {
                 shell.profiler.feedback = Some((why, Instant::now()));
             }
@@ -1561,8 +1656,7 @@ fn draw_benchmark_controls(shell: &mut Shell, ui: &mut egui::Ui) {
             )
             .clicked()
         {
-            let active = shell.engine.spec().name.clone();
-            let _ = shell.profiler.start_benchmark(BenchMode::ComplexSuite, &active);
+            let _ = shell.profiler.start_benchmark(BenchMode::ComplexSuite, &mut shell.engine);
         }
         if ui.add_enabled(running, Button::new("Stop")).clicked()
             && let Some(msg) = shell.profiler.stop_benchmark(&mut shell.engine)
@@ -1576,8 +1670,9 @@ fn draw_benchmark_controls(shell: &mut Shell, ui: &mut egui::Ui) {
         ui.label(RichText::new("Scene:").size(theme::SMALL_PT).color(theme::WEAK));
         for scene in SCENE_PICKERS {
             if ui.add_enabled(!running, Button::new(RichText::new(scene).size(theme::SMALL_PT))).clicked() {
-                let active = shell.engine.spec().name.clone();
-                let _ = shell.profiler.start_benchmark(BenchMode::SingleScene(scene.to_owned()), &active);
+                let _ = shell
+                    .profiler
+                    .start_benchmark(BenchMode::SingleScene(scene.to_owned()), &mut shell.engine);
             }
         }
     });
@@ -1616,7 +1711,13 @@ fn draw_export_bar(shell: &mut Shell, ctx: &egui::Context, ui: &mut egui::Ui) {
         .profiler
         .latest_report
         .as_ref()
-        .and_then(|r| r.runs.first().map(|run| run.scene.clone()))
+        .map(|r| {
+            if r.runs.len() > 1 {
+                "suite".to_owned()
+            } else {
+                r.runs.first().map_or_else(|| shell.engine.spec().name.clone(), |run| run.scene.clone())
+            }
+        })
         .unwrap_or_else(|| shell.engine.spec().name.clone());
 
     ui.horizontal(|ui| {
@@ -1667,11 +1768,11 @@ fn draw_export_bar(shell: &mut Shell, ctx: &egui::Context, ui: &mut egui::Ui) {
 
     if has_json {
         egui::CollapsingHeader::new("JSON Summary Preview").default_open(false).show(ui, |ui| {
-            if let Some(json) = shell.profiler.latest_or_live_json() {
+            if let Some(json) = shell.profiler.cached_preview_json() {
                 egui::ScrollArea::vertical().id_salt("prof_json_preview").max_height(180.0).show(ui, |ui| {
                     ui.add(
                         egui::Label::new(
-                            RichText::new(&json).monospace().size(theme::SMALL_PT).color(theme::WEAK),
+                            RichText::new(json).monospace().size(theme::SMALL_PT).color(theme::WEAK),
                         )
                         .wrap(),
                     );
@@ -1929,5 +2030,79 @@ mod tests {
         );
         assert!(shell.profiler.open, "clicking footer ms pill opens Profiler & Benchmark");
         assert_eq!(shell.engine.journal().len(), 0);
+    }
+
+    #[test]
+    fn mid_suite_failure_preserves_completed_runs_and_camera_and_env_cache_hold() {
+        let mut shell = Shell::new();
+        let ctx = context();
+        let mut clock = 0.0;
+        let size = [1280, 720];
+
+        // Start a custom job where scene 1 succeeds (active room without reload) and scene 2 is a missing
+        // library scene whose load fails in PrepareScene.
+        let pane = shell.engine.active_pane();
+        let (orig_yaw, orig_pitch, orig_distance) = {
+            let v = shell.engine.view(pane);
+            (v.yaw, v.pitch, v.distance)
+        };
+        shell.profiler.set_open(true);
+        shell.profiler.job = Some(BenchJob {
+            queue: VecDeque::from(["no-such-library-scene".to_owned()]),
+            total_scenes: 2,
+            current_scene: "room".to_owned(),
+            reload_current: false,
+            frames_target: 6,
+            phase: BenchPhase::PrepareScene,
+            completed_runs: Vec::new(),
+            saved_camera: None,
+        });
+        assert!(shell.profiler.is_benchmarking());
+
+        // Advance through Measuring frames of scene 1 + 1 step where scene 2 fails PrepareScene.
+        for _ in 0..7 {
+            run_frames(&ctx, &mut shell, &mut NoSurface, size, &mut clock, vec![Vec::new()]);
+        }
+
+        assert!(!shell.profiler.is_benchmarking(), "failed suite halts cleanly");
+        let report = shell
+            .profiler
+            .latest_report()
+            .expect("partial report with completed run 1 is preserved after scene 2 fails");
+        assert_eq!(report.runs.len(), 1);
+        assert_eq!(report.runs[0].scene, "room");
+        assert_eq!(report.runs[0].frames_measured, 6);
+        assert!(!report.environment.timestamp_iso.is_empty(), "timestamp populated on finalize");
+        assert!(
+            shell.profiler.feedback.as_ref().is_some_and(|(m, _)| m.contains("partial report saved")),
+            "visible partial report feedback set: {:?}",
+            shell.profiler.feedback
+        );
+
+        // Camera returned cleanly to orig_view after measuring completed.
+        let after_view = shell.engine.view(pane);
+        assert!((after_view.yaw - orig_yaw).abs() < 1e-9);
+        assert!((after_view.pitch - orig_pitch).abs() < 1e-9);
+        assert!((after_view.distance - orig_distance).abs() < 1e-9);
+
+        // Re-entrant `bench run` while mid-flight restores the interrupted job's saved_camera cleanly.
+        shell.run("bench run").unwrap();
+        for _ in 0..10 {
+            run_frames(&ctx, &mut shell, &mut NoSurface, size, &mut clock, vec![Vec::new()]);
+        }
+        assert!(shell.profiler.is_benchmarking());
+        let mid_yaw = shell.engine.view(pane).yaw;
+        assert!((mid_yaw - orig_yaw).abs() > 1e-4, "camera orbited away during benchmark");
+
+        // Re-starting while running restores orig_view first, and live env stays cached.
+        assert!(shell.profiler.env_initialized);
+        shell.run("bench run").unwrap();
+        let restored_yaw = shell.engine.view(pane).yaw;
+        // Right after start_benchmark it was already snapped back to orig_yaw.
+        assert!((restored_yaw - orig_yaw).abs() < 1e-9);
+
+        // Preview JSON cache populates cleanly and matches cached_preview_json across frames.
+        assert!(shell.profiler.cached_preview_json().is_some());
+        shell.run("bench stop").unwrap();
     }
 }
