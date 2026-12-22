@@ -1,0 +1,50 @@
+# TASK-S9-03: Goal-oriented refinement by tower response
+
+Branch: `feat/s9-03-goal-refinement` (off `origin/main` `6b72ee8a`).
+Specification: `docs/research/fluids.md` (§§3, 5, 12), `reference/design/voxel.md` (§§9.3–9.5), and `plan/tasks.yaml` (`TASK-S9-03`).
+Crate placement:
+- Exact octree leaf tower response map (`OctreeResponseMap`, `MultiTowerResponseMap`), goal-oriented dual-weighted phase error indicator $\eta_\ell$, hysteresis + leaf-budget-capped 2:1 balanced refinement/coarsening, conservative `OctreeFluidState` regridding with `S9-02` `MGPCG` re-projection, and paired failing controls: `cav-core::fluid::octree_refine` (`crates/cav-core/src/fluid/octree_refine.rs`, re-exported from `crates/cav-core/src/fluid/mod.rs`).
+- CPU unit tests and `cav_validate::case!` validation case: `crates/cav-core/src/fluid/octree_refine.rs` (`#[cfg(test)] mod tests`).
+
+## 1. Pre-Registration
+
+`git log -- docs/slices/S9/TASK-S9-03-report.md` records this section committed **alone** prior to any Rust implementation of `TASK-S9-03`. Mathematical definitions, quantitative acceptance criteria, tolerances, and paired failing controls below are fixed ahead of execution and MUST NOT be altered after this commit.
+
+### Exact Mathematical Definitions
+
+Let $(\mathcal{T}, \mathcal{F})$ be a 2:1 balanced octree (`OctreeGrid`, `OctreeFaces`) over cubic domain $\Omega = \mathbf{x}_0 + [0, L)^3$, with $N$ leaves $\ell \in \{0, \dots, N-1\}$ having centres $\mathbf{c}_\ell$, side lengths $h_\ell = 2^{\text{level}_\ell} h_{\min}$, and volumes $V_\ell = h_\ell^3$.
+
+1. **Exact Octree Leaf Gravity Readout & Tower Response Map (`OctreeResponseMap`):**
+   Using Cavendish's exact cuboid difference kernel (`cube_difference_paired`) integrated over the interferometer flight-time quadrature (`FluidResponseSpec`: tower position $\mathbf{x}_{\text{tower}}$, `Instrument`, `Channel`), define the per-leaf mass sensitivity $W_{\text{mass},\ell}$ (`rad/kg`) and exact volume-integrated density-anomaly response weight (`rad / (kg/m^3)`):
+   $$w_\ell = \int_{\Omega_\ell} R(\mathbf{x})\,dV = V_\ell \, W_{\text{mass},\ell}, \qquad W_{\theta,\ell} = -\rho_0 \beta \, w_\ell \quad [\text{rad/K}].$$
+   Define the spatial response gradient $\nabla R(\mathbf{c}_\ell)$ (`rad / (kg·m)`) by centred differences of the cuboid response kernel along each Cartesian axis. For a per-leaf density anomaly field $\Delta\rho_\ell$ (`kg/m^3`, e.g. Boussinesq $\Delta\rho_\ell = -\rho_0 \beta (\theta_\ell - \theta_{\text{ref}})$), the signed leaf contribution and total octree gravity signal are:
+   $$C_\ell = w_\ell \, \Delta\rho_\ell, \qquad S_{\text{octree}} = \sum_{\ell=0}^{N-1} C_\ell,$$
+   satisfying exact contribution conservation $\left|\sum_\ell C_\ell - S_{\text{octree}}\right| / \max(|S_{\text{octree}}|, 1) \le 10^{-13}$ and exact uniform-grid parity (`<= 1e-12`) against `FluidResponseMap` (`response.rs`) when all leaves sit at `level == 0`.
+
+2. **Multi-Tower & Differential Gradiometer Response (`MultiTowerResponseMap`):**
+   Given $M \ge 1$ tower response maps $\{w_{t,\ell}, \nabla R_{t,\ell}\}_{t=0}^{M-1}$:
+   - **`MaxAbs` envelope:** $w^{\text{eff}}_\ell = \max_{t} |w_{t,\ell}|$ and $|\nabla R^{\text{eff}}_\ell| = \max_{t} |\nabla R_{t,\ell}|$.
+   - **`WeightedDifference` ($\alpha \in \mathbb{R}^M$, e.g. $[1, -1]$ for gradiometer difference $R_1 - R_2$):**
+     $$w^{\text{eff}}_\ell = \sum_{t=0}^{M-1} \alpha_t w_{t,\ell}, \qquad \nabla R^{\text{eff}}_\ell = \sum_{t=0}^{M-1} \alpha_t \nabla R_{t,\ell}, \qquad S_{\text{diff}} = \sum_{\ell=0}^{N-1} w^{\text{eff}}_\ell \, \Delta\rho_\ell.$$
+
+3. **Goal-Oriented Error Indicator $\eta_\ell$ (Dual-Weighted Response Error Bound in SI Radians):**
+   For each leaf $\ell$, measure the local density-anomaly variation $\Delta\rho_{\text{local}}(\ell)$ (`kg/m^3`) combining discrete face-neighbour gradient $\tfrac{1}{2} h_\ell |\nabla_h (\Delta\rho)_\ell|$ and local jump/curvature proxy $\Delta\rho_{\text{curv}}(\ell)$ across the leaf's interior neighbours. The goal-oriented indicator in exact SI gravity-signal units (`rad`) is:
+   $$\eta_\ell = |w^{\text{eff}}_\ell| \cdot \Delta\rho_{\text{local}}(\ell) + |\nabla R^{\text{eff}}(\mathbf{c}_\ell)| \cdot h_\ell \cdot |\Delta\rho_\ell| \cdot V_\ell \quad [\text{rad}].$$
+   Because $\eta_\ell$ weights both sub-cell density variation by $|w^{\text{eff}}_\ell|$ and local density magnitude by $|\nabla R^{\text{eff}}| h_\ell V_\ell$, a perturbation near a tower produces a large $\eta_\ell$ (even where locally smooth), whereas an identical plume far from the tower has orders-of-magnitude smaller $|w^{\text{eff}}_\ell|$ and $|\nabla R^{\text{eff}}|$ and stays coarse.
+
+4. **Hysteresis, Budget Cap & Conservative Regridding (`GoalRefinementConfig`):**
+   With validated thresholds $0 \le \tau_{\text{coarsen}} < \tau_{\text{refine}}$, level bounds `0 <= min_level <= max_level <= dims.max_level`, and budget `max_leaves >= 1`:
+   - Leaves with $\eta_\ell > \tau_{\text{refine}}$ and `level > min_level` refine in descending $\eta_\ell$ priority order while strictly enforcing `leaf_count() <= max_leaves` and 2:1 balance (`check_balanced().is_ok()`).
+   - Sibling octants of 8 leaves all with $\eta_\ell < \tau_{\text{coarsen}}$ and `level < max_level` conservatively restrict when 2:1 balance permits.
+   - Leaves in $[\tau_{\text{coarsen}}, \tau_{\text{refine}}]$ hold their level (`0` chatter flips under small oscillations).
+   - Regridding transfers `theta` via `OctreeGrid::coarsen_where` + `prolong_selected` (`mass_err <= 1e-13`), transfers `face_vel` conservatively across matched/coarsened/refined faces, and re-projects with `S9-02` `MGPCG` (`||D u||_inf <= 1e-11`), preserving hydrostatic rest (`||u||_inf <= 1e-12` m/s).
+
+### Pre-Registered Acceptance Criteria & Paired Failing Controls
+
+| # | Property | Pass criterion | Paired failing control (must fail the same check) |
+|---|---|---|---|
+| GR1 | Exact octree response readout, uniform parity, multi-tower & validation | Fully refined (`level == 0`) `OctreeResponseMap` weights and signal match `FluidResponseMap` to relative/max error `<= 1e-12`; signed leaf contributions conserve sum `|sum C_l - S_octree| <= 1e-13`; multi-tower `WeightedDifference([1, -1])` matches `S_1 - S_2` to `<= 1e-13`; invalid parameters (`NaN`, negative thresholds, `coarsen_threshold >= refine_threshold`, `max_leaves == 0`, mismatched buffer lengths) are refused with `FluidError::InvalidParams` / `FluidError::MaskMismatch`. | **`BlindGradientControl`** (uniform unit response weights) fails exact response parity against `FluidResponseMap` (`> 1e-1`). |
+| GR2 | Goal-oriented refinement vs uniform & blind-gradient controls | Given two identical thermal/density plumes (equal amplitude and spatial profile), one near the tower and one far from the tower: goal-oriented refinement places strictly finer leaves (`min_level` finer and more fine leaves) in the near-tower plume ROI than the far plume ROI, preserves 2:1 balance (`check_balanced().is_ok()`), uses `>= 3x` fewer leaves than **`UniformGridControl`** at comparable/better signal accuracy, and achieves strictly smaller gravity-signal error (`>= 2x` lower error and lower error per leaf) than **`BlindGradientControl`** under the same `max_leaves` budget. | (a) **`UniformGridControl`**: requires `>= 3x` more leaves for the same finest pitch / signal accuracy. (b) **`BlindGradientControl`**: ignores tower response $R$, wastes half its fine leaf budget on the far plume, and incurs `>= 2x` larger gravity-signal error at the same `max_leaves` budget. |
+| GR3 | Hysteresis dead-band stability & strict leaf-budget cap | Across repeated indicator perturbation cycles inside the hysteresis dead band `(coarsen_threshold, refine_threshold)`, topology undergoes `0` refine/coarsen flips (`chatter_flips == 0`); across all refinement passes `leaf_count() <= max_leaves` and `check_balanced().is_ok()` hold unconditionally. | **`NoHysteresisControl`** (`coarsen_threshold == refine_threshold`): exhibits `>= 4` refine/coarsen chatter flips under the identical oscillating indicator perturbations. |
+| GR4 | Conservative regrid mass conservation, divergence-free re-projection & hydrostatic rest | Across goal-oriented adaptive regrids (refine + coarsen + 2:1 balance + `MGPCG` re-projection): scalar mass error `|M_after - M_before| / max(|M_before|, 1) <= 1e-13`; post-regrid divergence `||D u||_inf <= 1e-11`; hydrostatic rest (`u = 0`, constant/linear `theta(z)`) stays at rest (`||u||_inf <= 1e-12` m/s) through regrid and subsequent steps. | **`NonConservativeRegridControl`**: breaks scalar mass conservation across adaptive regrid (`> 1e-3` relative error). |
+| GR5 | Validation suite integration (`cav_validate::case!`) | `validation_octree_goal_oriented_tower_refinement` (`fluid.octree_goal_oriented_tower_refinement`) passes all parity (`<= 1e-12`), mass conservation (`<= 1e-13`), divergence (`<= 1e-11`), and near-tower vs blind-control superiority gates. | **`BlindGradientControl`** fails signal-error gate at the shared leaf budget. |
