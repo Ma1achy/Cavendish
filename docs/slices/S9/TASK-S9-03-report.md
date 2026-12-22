@@ -48,3 +48,40 @@ Let $(\mathcal{T}, \mathcal{F})$ be a 2:1 balanced octree (`OctreeGrid`, `Octree
 | GR3 | Hysteresis dead-band stability & strict leaf-budget cap | Across repeated indicator perturbation cycles inside the hysteresis dead band `(coarsen_threshold, refine_threshold)`, topology undergoes `0` refine/coarsen flips (`chatter_flips == 0`); across all refinement passes `leaf_count() <= max_leaves` and `check_balanced().is_ok()` hold unconditionally. | **`NoHysteresisControl`** (`coarsen_threshold == refine_threshold`): exhibits `>= 4` refine/coarsen chatter flips under the identical oscillating indicator perturbations. |
 | GR4 | Conservative regrid mass conservation, divergence-free re-projection & hydrostatic rest | Across goal-oriented adaptive regrids (refine + coarsen + 2:1 balance + `MGPCG` re-projection): scalar mass error `|M_after - M_before| / max(|M_before|, 1) <= 1e-13`; post-regrid divergence `||D u||_inf <= 1e-11`; hydrostatic rest (`u = 0`, constant/linear `theta(z)`) stays at rest (`||u||_inf <= 1e-12` m/s) through regrid and subsequent steps. | **`NonConservativeRegridControl`**: breaks scalar mass conservation across adaptive regrid (`> 1e-3` relative error). |
 | GR5 | Validation suite integration (`cav_validate::case!`) | `validation_octree_goal_oriented_tower_refinement` (`fluid.octree_goal_oriented_tower_refinement`) passes all parity (`<= 1e-12`), mass conservation (`<= 1e-13`), divergence (`<= 1e-11`), and near-tower vs blind-control superiority gates. | **`BlindGradientControl`** fails signal-error gate at the shared leaf budget. |
+
+
+## 2. Implementation
+
+### Implementation summary
+- **`cav-core::fluid::octree_refine`** (`crates/cav-core/src/fluid/octree_refine.rs`, re-exported from `crates/cav-core/src/fluid/mod.rs`, reusing `collect_flight_nodes`/`eval_cell_response` in `response.rs` and `solve_linear_gradient` in `octree.rs`):
+  - **Exact octree leaf tower response & contribution maps (`OctreeResponseMap`, `OctreeContributionMap`):** Computes per-leaf cuboid mass sensitivity $W_{\text{mass},\ell}$ (`rad/kg`), exact volume-integrated density-anomaly weight $w_\ell = V_\ell W_{\text{mass},\ell}$ (`rad/(kg/m^3)`), spatial gradient $\nabla R(\mathbf{c}_\ell)$ (`rad/(kg·m)`), and thermal sensitivity $W_{\theta,\ell} = -\rho_0 \beta w_\ell$, matching `FluidResponseMap` to machine precision at `level == 0` via `to_uniform_response_map` and evaluating Boussinesq `OctreeFluidState` contributions via `contribute_fluid_state`.
+  - **Multi-tower & gradiometer ensemble (`MultiTowerResponseMap`, `ResponseCombineMode`):** Supports `MaxAbs` tower envelopes and linear `WeightedDifference` combinations (e.g. $R_1 - R_2$) with exact gradient vector superposition.
+  - **Dual-weighted phase error indicator (`compute_goal_indicators`, `GoalIndicatorBreakdown`):** Evaluates $\eta_\ell = |w^{\text{eff}}_\ell|\,\Delta\rho_{\text{local}}(\ell) + |\nabla R^{\text{eff}}(\mathbf{c}_\ell)|\,h_\ell\,|\Delta\rho_\ell|\,V_\ell$ in exact SI radians using 2:1 neighbour least-squares gradient reconstruction and face-jump/curvature variation.
+  - **Hysteresis, budget-capped 2:1 balanced refinement & conservative regridding (`GoalRefinementConfig`, `GoalRefinementControl`, `build_goal_oriented_grid_for_field`, `regrid_fluid_state_by_response`):** Enforces strict parameter validation (`NaN`, negative thresholds, `coarsen_threshold >= refine_threshold`, `max_leaves == 0`, level bounds), hysteresis dead-band stability, priority-ordered binary-searched `max_leaves` budget capping under guaranteed 2:1 balance, conservative `coarsen_where` + level-by-level minmod-linear `prolong_selected` scalar transfer, conservative face-velocity transfer across matched/coarsened/refined/split faces, and `S9-02` `OctreeMgHierarchy` `MGPCG` divergence-free re-projection.
+  - **Paired failing controls (`GoalRefinementControl`):** `UniformGridControl`, `BlindGradientControl`, `NoHysteresisControl`, and `NonConservativeRegridControl`. Zero `unsafe` code, full `missing_docs` rustdoc coverage.
+
+## 3. Verification Results
+
+### Measured results (`cav-core::fluid::octree_refine::tests`, 5 tests passed)
+- **GR1 (`gr1_octree_response_readout_matches_uniform_mac_grid_and_conserves_contributions`, `0.559 s`):**
+  - Uniform `level == 0` parity against `FluidResponseMap`: `w_mass_err = 0.000e0`, `w_rho_err = 0.000e0`, `sig_err = 1.045e-15` (`<= 1e-12`).
+  - Signed contribution sum conservation on graded octree: `sum_err = 0.000e0` (`<= 1e-13`); multi-tower `WeightedDifference([1.0, -1.0])` differential signal `diff_err = 0.000e0` (`<= 1e-13`).
+  - Invalid-parameter guards (`NaN`, negative `coarsen_threshold`, `coarsen_threshold >= refine_threshold`, `max_leaves == 0`, negative `rho0`, length mismatches) cleanly refused with `Err(FluidError::InvalidParams(_))` / `Err(FluidError::MaskMismatch(_))`; `OmitGeometryWeightControl` fails parity (`> 1e-1`).
+- **GR2 (`gr2_goal_oriented_refinement_targets_near_tower_plume_and_beats_blind_and_uniform_controls`, `1.981 s`):**
+  - Two identical plumes (near tower vs far across room) with `budget = 480`:
+    - Goal-oriented (`None`): `379` leaves (`10.8x` fewer than `UniformGridControl` `4096` leaves), near-plume ROI `(min_level = 0, fine_leaves = 132)`, far-plume ROI `(min_level = 1, fine_leaves = 0)`, relative gravity-signal error `goal_err = 5.014e-4` (`0.05%`), 2:1 balance verified.
+    - `BlindGradientControl`: `477` leaves, relative gravity-signal error `blind_err = 4.009e-2` (`4.01%`, **`80.0x` worse** than goal-oriented at higher leaf count).
+    - `UniformGridControl`: `4096` leaves (`>= 3x` leaf count gate satisfied at `10.8x`).
+- **GR3 (`gr3_hysteresis_prevents_refine_coarsen_chatter_and_respects_leaf_budget`, `3.416 s`):**
+  - Across 5 amplitude oscillation steps inside the dead band: `hyst_flips = 0` (`0` chatter flips), vs `NoHysteresisControl` `no_hyst_flips = 5` (`>= 4` flips); hard budget cap verified (`capped_leaves = 106/110 <= 110`) with 2:1 balance intact.
+- **GR4 (`gr4_conservative_regrid_preserves_scalar_mass_and_reprojects_divergence_free`, `2.903 s`):**
+  - Adaptive goal-oriented refine (`64 -> 449` leaves): `mass_err = 0.000e0` (`<= 1e-13`), post-regrid `MGPCG` divergence `div = 2.838e-14` (`<= 1e-11`); subsequent adaptive coarsening: `coarsen_mass_err = 0.000e0` (`<= 1e-13`), `div <= 1e-11`.
+  - Hydrostatic rest (linear $\theta(z)$, $\mathbf{u} = \mathbf{0}$) across regrid + 5 steps: `rest_u = 1.222e-14` m/s (`<= 1e-12`).
+  - Paired failing control `NonConservativeRegridControl`: `bad_mass_err = 1.507e-1` (`> 1e-3`).
+- **`validation_octree_goal_oriented_tower_refinement` (`cav_validate::case!` `fluid.octree_goal_oriented_tower_refinement`, `2.866 s`):**
+  - Passed (`max(parity_err, mass_rel_err, max_div_after) <= 1e-11`, near-tower vs blind/uniform control assertions passed).
+
+### Verification ledger (via `cargo-s25.ps1`)
+- **Formatting:** `cargo fmt --all -- --check` — passed (exit `0`).
+- **Workspace clippy:** `cargo clippy --workspace --all-targets --quiet -- -D warnings` — passed (exit `0`).
+- **`cav-core` quick suite (`cargo nextest run -p cav-core -E 'not test(gpu_) and not test(slow_)'`):** `551 passed; 0 failed` (`39` skipped) in `79.559 s` (`+5` quick tests; `fluid::octree_refine::tests` `5/5` passed).
