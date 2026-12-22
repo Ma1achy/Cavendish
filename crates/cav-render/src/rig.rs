@@ -20,6 +20,117 @@ use crate::scene::{BodyLocalMesh, get_or_build_rig_bone_mesh, rig_fallback_rgb};
 use crate::tracked::{self, GpuMemoryKind, TrackedBuffer};
 use crate::world::QuadArena;
 
+/// Projected finest-voxel pixel size below which an articulated rig switches from `L0` to `L1`.
+pub const RIG_LOD_L1_ENTER_PX: f64 = 1.2;
+/// Projected finest-voxel pixel size above which an articulated rig returns from `L1` to `L0`.
+pub const RIG_LOD_L1_EXIT_PX: f64 = 1.5;
+/// Projected finest-voxel pixel size below which an articulated rig switches from `L1` to `L2`.
+pub const RIG_LOD_L2_ENTER_PX: f64 = 0.45;
+/// Projected finest-voxel pixel size above which an articulated rig returns from `L2` to `L1`.
+pub const RIG_LOD_L2_EXIT_PX: f64 = 0.60;
+
+/// Distance level-of-detail tier for an articulated voxel rig body (`L0` full-res, `L1` 2× coarser,
+/// `L2` 4× coarser).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum RigLod {
+    /// Full voxel resolution (`lod_shift = 0`).
+    #[default]
+    L0 = 0,
+    /// 2× coarser voxel shell (`lod_shift = 1`, ~4× fewer quads).
+    L1 = 1,
+    /// 4× coarser voxel shell (`lod_shift = 2`, ~12–16× fewer quads).
+    L2 = 2,
+}
+
+/// Selects the visual [`RigLod`] for a projected finest-voxel pixel size `voxel_px` with
+/// hysteresis around `1.2 / 1.5 px` (`L0 <-> L1`) and `0.45 / 0.60 px` (`L1 <-> L2`).
+///
+/// `NaN` and `+inf` fall back safely to full-resolution [`RigLod::L0`]; non-positive (`<= 0.0` or
+/// `-inf`) maps to [`RigLod::L2`].
+#[must_use]
+pub fn select_rig_lod(prev: Option<RigLod>, voxel_px: f64) -> RigLod {
+    if voxel_px.is_nan() || voxel_px == f64::INFINITY {
+        return RigLod::L0;
+    }
+    if voxel_px <= 0.0 {
+        return RigLod::L2;
+    }
+    match prev {
+        None => {
+            if voxel_px >= RIG_LOD_L1_ENTER_PX {
+                RigLod::L0
+            } else if voxel_px >= RIG_LOD_L2_ENTER_PX {
+                RigLod::L1
+            } else {
+                RigLod::L2
+            }
+        }
+        Some(RigLod::L0) => {
+            if voxel_px < RIG_LOD_L2_ENTER_PX {
+                RigLod::L2
+            } else if voxel_px < RIG_LOD_L1_ENTER_PX {
+                RigLod::L1
+            } else {
+                RigLod::L0
+            }
+        }
+        Some(RigLod::L1) => {
+            if voxel_px > RIG_LOD_L1_EXIT_PX {
+                RigLod::L0
+            } else if voxel_px < RIG_LOD_L2_ENTER_PX {
+                RigLod::L2
+            } else {
+                RigLod::L1
+            }
+        }
+        Some(RigLod::L2) => {
+            if voxel_px > RIG_LOD_L1_EXIT_PX {
+                RigLod::L0
+            } else if voxel_px > RIG_LOD_L2_EXIT_PX {
+                RigLod::L1
+            } else {
+                RigLod::L2
+            }
+        }
+    }
+}
+
+/// Projects one finest voxel of side `pitch` (metres) at `body_pos` (radius `body_radius`) to
+/// vertical screen pixels given camera `eye_world`, `focal_px`, and `ortho`.
+#[must_use]
+pub fn projected_rig_voxel_px(
+    pitch: f64,
+    body_pos: Vec3,
+    body_radius: f64,
+    eye_world: Vec3,
+    focal_px: f64,
+    ortho: bool,
+) -> f64 {
+    if !pitch.is_finite() || pitch <= 0.0 || !focal_px.is_finite() || focal_px <= 0.0 {
+        return f64::INFINITY;
+    }
+    if ortho {
+        return pitch * focal_px;
+    }
+    let dist = ((body_pos - eye_world).length() - body_radius.max(0.0)).max(1.0e-3);
+    pitch * focal_px / dist
+}
+
+/// Full concatenated WGSL source for the unified instanced rig renderer (`rig.wgsl` + shared
+/// `tone.wgsl`, `light_fetch.wgsl`, `aerial.wgsl`, `sun_shadow.wgsl`, and `clouds_shadow.wgsl`).
+#[must_use]
+pub fn render_source() -> String {
+    format!(
+        "{}\n{}\n{}\n{}\n{}\n{}",
+        include_str!("rig.wgsl"),
+        include_str!("tone.wgsl"),
+        crate::light_volume::fetch_source(),
+        crate::aerial::fetch_source(),
+        crate::sun_shadow::fetch_source(),
+        crate::clouds::shadow_source(),
+    )
+}
+
 /// Initial quad capacity allocated lazily for rig meshes (`131,072` quads × `32 B` = `4 MiB`).
 pub const INITIAL_RIG_QUADS: u32 = 131_072;
 
@@ -58,7 +169,7 @@ const MESH_ID_MASK: u32 = 0x0000_FFFF;
 #[derive(Clone, Copy, Debug, PartialEq, Pod, Zeroable)]
 pub struct GpuRigQuad {
     /// Packed bone-local lattice coordinates:
-    /// `[plane | (u0 << 16), u1 | (v0 << 16), v1 | (face << 16), 0]`.
+    /// `[plane | (u0 << 16), u1 | (v0 << 16), v1 | (face << 16), sway_byte | (ao_byte << 8)]`.
     pub coords: [u32; 4],
     /// Linear-space RGBA colour of this greedy quad.
     pub colour: [f32; 4],
@@ -75,12 +186,16 @@ pub struct GpuRigMesh {
     pub quads: [u32; 4],
 }
 
-/// GPU uniform payload for visual-only sway, leaf flutter, daylight, camera view vector, and
-/// world-locked per-vertex colour gradients on instanced rigs (`208 B`), matching `RigWind` in
-/// `rig.wgsl`.
+/// GPU uniform payload for projection, visual-only sway, leaf flutter, daylight, aerial view
+/// vector, world-locked per-vertex colour gradients, and lighting feature toggles on instanced rigs,
+/// matching `RigWind` in `rig.wgsl`.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Pod, Zeroable)]
 pub struct GpuRigWind {
+    /// Camera-relative view-projection matrix.
+    pub view_proj: [[f32; 4]; 4],
+    /// Camera eye relative to the target (`xyz`) and lit flag (`w`: `1.0` when shaded).
+    pub eye_lit: [f32; 4],
     /// `[enabled (0.0 | 1.0), time_wrapped_s, wind_speed_mps, gust_strength]`.
     pub wind0: [f32; 4],
     /// `[dir_x, dir_y, origin_mod_x, origin_mod_y]`.
@@ -99,17 +214,18 @@ pub struct GpuRigWind {
     /// `[origin.x % 256, origin.y % 256, origin.z, voxel_colour_active (1.0 | 0.0)]` for
     /// world-locked Cube World-style per-vertex gradients matching `world_render.wgsl`.
     pub origin_mod: [f32; 4],
+    /// `[ao_strength, emitter_light (0.0 | 1.0), pre_exposure, 0.0]`.
+    pub look: [f32; 4],
 }
 
-/// One per-frame instanced bone transform (`32 B`) supplied in vertex slot `0` with
-/// `VertexStepMode::Instance`.
+/// One per-frame instanced bone transform (`32 B`) stored in `rig_instances` (`@group(0) @binding(3)`).
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq, Pod, Zeroable)]
 pub struct RigInstance {
     /// Bone origin relative to the camera's target (`world_bone_origin - camera.origin`, metres,
     /// subtracted in `f64` first).
     pub pos: [f32; 3],
-    /// Low `29` bits = `mesh_id` into `rig_meshes`; upper bits = selection, paper & test flags.
+    /// Low `16` bits = `mesh_id` into `rig_meshes`; upper bits = selection, paper, sway & root height flags.
     pub mesh_and_flags: u32,
     /// World orientation quaternion `[x, y, z, w]` matching `cav_core::Quat`.
     pub rot: [f32; 4],
@@ -162,6 +278,16 @@ pub struct RigGpuStats {
     pub arena_top: u32,
     /// Instance payload bytes prepared on the most recent rigged frame.
     pub last_instance_bytes: u64,
+    /// `rig_quad_refs` bytes uploaded on the most recent rigged frame (`0` on topology cache hit).
+    pub last_frame_quad_refs_bytes: u64,
+    /// Cumulative number of `rig_quad_refs` buffer uploads performed.
+    pub quad_ref_uploads: u64,
+    /// Current capacity of the `rig_quad_refs` GPU buffer, in quad references.
+    pub quad_refs_capacity: u32,
+    /// Number of allocations / capacity growths of the GPU `rig_quad_refs` buffer.
+    pub quad_refs_allocs: u64,
+    /// Number of rigged bodies per [`RigLod`] tier (`[L0, L1, L2]`) on the most recent frame.
+    pub last_frame_lods: [usize; 3],
 }
 
 /// CPU-prepared instanced rig draw state (inspectable directly in CPU-only quick tests).
@@ -178,16 +304,36 @@ pub struct CpuPreparedRigFrame {
 /// GPU-ready rig draw state produced by [`RigGpu::prepare`] for the current scene pass.
 pub(crate) struct RigDraw<'a> {
     pub(crate) bind_group: &'a wgpu::BindGroup,
-    pub(crate) instance_buffer: &'a wgpu::Buffer,
+    pub(crate) vertex_count: u32,
     pub(crate) batches: &'a [RigDrawBatch],
     pub(crate) unculled: bool,
     pub(crate) bytes_uploaded: u64,
 }
 
+/// Optional camera angular-size parameters enabling distance LODs for [`RigGpu`].
+#[derive(Clone, Copy, Debug)]
+pub struct RigLodView {
+    /// Unique pane identifier (`PaneTarget::id`) isolating per-pane hysteresis history.
+    pub pane_id: u64,
+    /// Camera eye in world coordinates (metres).
+    pub eye_world: Vec3,
+    /// Vertical focal length in pixels (`viewport_h / (2 * tan(fov_y / 2))` or ortho scale).
+    pub focal_px: f64,
+    /// Whether the projection is orthographic.
+    pub ortho: bool,
+}
+
 /// View parameters passed to [`RigGpu::prepare`].
 pub(crate) struct RigViewParams<'a> {
+    pub(crate) pane_id: u64,
     pub(crate) time: Time,
     pub(crate) origin: Vec3,
+    pub(crate) eye_rel: [f32; 3],
+    pub(crate) eye_world: Vec3,
+    pub(crate) view_proj: [[f32; 4]; 4],
+    pub(crate) focal_px: f64,
+    pub(crate) ortho: bool,
+    pub(crate) allow_lod: bool,
     pub(crate) highlight: Option<Target>,
     pub(crate) style: DrawStyle,
     pub(crate) hidden: &'a [String],
@@ -196,9 +342,12 @@ pub(crate) struct RigViewParams<'a> {
     pub(crate) daylight: [[f32; 4]; 6],
     pub(crate) forward_ortho: [f32; 4],
     pub(crate) voxel_colour: bool,
+    pub(crate) ao_strength: f32,
+    pub(crate) emitter_light: bool,
+    pub(crate) pre_exposure: f32,
 }
 
-/// Compiled render pipelines and `@group(1)` layout for instanced rig bone meshes.
+/// Compiled render pipelines and `@group(0)` layout for unified batched rig bone meshes.
 #[derive(Debug)]
 pub(crate) struct RigPipelines {
     shader: wgpu::ShaderModule,
@@ -210,11 +359,12 @@ pub(crate) struct RigPipelines {
 }
 
 impl RigPipelines {
-    /// Builds the rig quad/mesh bind-group layout and display/x-ray/control pipelines.
+    /// Builds the rig quad/mesh/instance/quad_ref bind-group layout and display/x-ray/control pipelines.
     pub(crate) fn new(
         gpu: &Gpu,
-        globals_layout: &wgpu::BindGroupLayout,
+        light_layout: &wgpu::BindGroupLayout,
         aerial_layout: &wgpu::BindGroupLayout,
+        sun_shadow_layout: &wgpu::BindGroupLayout,
         target_format: wgpu::TextureFormat,
         samples: u32,
         depth: wgpu::TextureFormat,
@@ -222,31 +372,23 @@ impl RigPipelines {
         let device = &gpu.device;
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("rig"),
-            source: wgpu::ShaderSource::Wgsl(include_str!("rig.wgsl").into()),
+            source: wgpu::ShaderSource::Wgsl(render_source().into()),
         });
+        let storage_vs = wgpu::BindGroupLayoutEntry {
+            binding: 0,
+            visibility: wgpu::ShaderStages::VERTEX,
+            ty: wgpu::BindingType::Buffer {
+                ty: wgpu::BufferBindingType::Storage { read_only: true },
+                has_dynamic_offset: false,
+                min_binding_size: None,
+            },
+            count: None,
+        };
         let bind_group_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("rig"),
             entries: &[
-                wgpu::BindGroupLayoutEntry {
-                    binding: 0,
-                    visibility: wgpu::ShaderStages::VERTEX,
-                    ty: wgpu::BindingType::Buffer {
-                        ty: wgpu::BufferBindingType::Storage { read_only: true },
-                        has_dynamic_offset: false,
-                        min_binding_size: None,
-                    },
-                    count: None,
-                },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 1,
-                    visibility: wgpu::ShaderStages::VERTEX,
-                    ty: wgpu::BindingType::Buffer {
-                        ty: wgpu::BufferBindingType::Storage { read_only: true },
-                        has_dynamic_offset: false,
-                        min_binding_size: None,
-                    },
-                    count: None,
-                },
+                wgpu::BindGroupLayoutEntry { binding: 0, ..storage_vs },
+                wgpu::BindGroupLayoutEntry { binding: 1, ..storage_vs },
                 wgpu::BindGroupLayoutEntry {
                     binding: 2,
                     visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
@@ -257,11 +399,18 @@ impl RigPipelines {
                     },
                     count: None,
                 },
+                wgpu::BindGroupLayoutEntry { binding: 3, ..storage_vs },
+                wgpu::BindGroupLayoutEntry { binding: 4, ..storage_vs },
             ],
         });
         let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("rig"),
-            bind_group_layouts: &[Some(globals_layout), Some(&bind_group_layout), Some(aerial_layout)],
+            bind_group_layouts: &[
+                Some(&bind_group_layout),
+                Some(light_layout),
+                Some(aerial_layout),
+                Some(sun_shadow_layout),
+            ],
             immediate_size: 0,
         });
         let opaque = make_rig_pipeline(
@@ -339,11 +488,6 @@ fn make_rig_pipeline(
     depth_compare: wgpu::CompareFunction,
     xray: bool,
 ) -> wgpu::RenderPipeline {
-    let instance_layout = wgpu::VertexBufferLayout {
-        array_stride: size_of::<RigInstance>() as u64,
-        step_mode: wgpu::VertexStepMode::Instance,
-        attributes: &wgpu::vertex_attr_array![0 => Float32x3, 1 => Uint32, 2 => Float32x4],
-    };
     let additive = wgpu::BlendState {
         color: wgpu::BlendComponent {
             src_factor: wgpu::BlendFactor::SrcAlpha,
@@ -370,7 +514,7 @@ fn make_rig_pipeline(
             module: shader,
             entry_point: Some("vs_rig"),
             compilation_options: wgpu::PipelineCompilationOptions::default(),
-            buffers: &[Some(instance_layout)],
+            buffers: &[],
         },
         primitive: wgpu::PrimitiveState { front_face: wgpu::FrontFace::Ccw, cull_mode, ..Default::default() },
         depth_stencil: Some(wgpu::DepthStencilState {
@@ -857,6 +1001,7 @@ fn hash_bone_mesh_key(
     sway_palette: &[u8],
     fallback_rgb: [u8; 3],
     key_salt: u8,
+    lod_shift: u8,
 ) -> u128 {
     let mut h = Digest128::new();
     feed_shape_spec(&mut h, &bone.part);
@@ -874,7 +1019,7 @@ fn hash_bone_mesh_key(
     h.u64(
         (u64::from(fallback_rgb[0]) << 16) | (u64::from(fallback_rgb[1]) << 8) | u64::from(fallback_rgb[2]),
     );
-    h.u64(u64::from(key_salt));
+    h.u64((u64::from(lod_shift) << 8) | u64::from(key_salt));
     h.finish()
 }
 
@@ -1020,7 +1165,10 @@ struct CachedRigFrame {
     slot_generation: u64,
     materials_hash: u128,
     hidden: Vec<String>,
+    body_lods: Vec<RigLod>,
+    lod_counts: [usize; 3],
     sorted_bones: Vec<CachedRigBone>,
+    instance_mesh_ids: Vec<u32>,
     batches: Vec<RigDrawBatch>,
     active_mesh_ids: Vec<u32>,
     mesh_hits_per_frame: u64,
@@ -1036,11 +1184,13 @@ struct RigGpuBuffers {
     meshes_capacity: u32,
     instances: TrackedBuffer,
     instances_capacity: u32,
+    quad_refs: TrackedBuffer,
+    quad_refs_capacity: u32,
     wind: TrackedBuffer,
     bind_group: wgpu::BindGroup,
 }
 
-/// Persistent GPU + CPU cache state for instanced articulated voxel rigs (`TASK-S6-32`).
+/// Persistent GPU + CPU cache state for unified batched articulated voxel rigs (`TASK-S6-32`).
 ///
 /// Allocated lazily on the first frame containing a filled rigged body so non-rig scenes pay zero
 /// GPU allocations or ledger bytes.
@@ -1053,8 +1203,11 @@ pub(crate) struct RigGpu {
     slots_by_key: HashMap<u128, u32>,
     slot_generation: u64,
 
-    // Cache `(bones_digest, materials_digest, paper)` -> list of resident `mesh_id`s per bone.
-    species_cache: HashMap<(u128, u128, bool), CachedSpeciesMeshes>,
+    // Cache `(bones_digest, materials_digest, paper, lod_shift)` -> list of resident `mesh_id`s per bone.
+    species_cache: HashMap<(u128, u128, bool, u8), CachedSpeciesMeshes>,
+
+    // Per-pane, per-body hysteresis LOD history (`pane_id -> (body_index -> RigLod)`).
+    lod_history: HashMap<u64, HashMap<usize, RigLod>>,
 
     // Bounded LRU cache of `Arc<VoxTree>` per `(bone_part, mass, palette)` digest.
     tree_cache: HashMap<u128, (u64, Arc<VoxTree>)>,
@@ -1067,15 +1220,18 @@ pub(crate) struct RigGpu {
     dirty_mesh_ids: Vec<u32>,
     dirty_all_quads: bool,
     meshes_dirty: bool,
+    quad_refs_dirty: bool,
+    uploaded_quad_refs_gen: u64,
+    uploaded_quad_refs_mesh_ids: Vec<u32>,
     frame_seq: u64,
 
-    // Reusable per-frame staging scratch (grouped by `mesh_id` via O(N) bucket scatter).
-    scratch_raw: Vec<RigInstance>,
-    scratch_raw_meta: Vec<(Vec3, usize)>,
+    // Reusable per-frame staging scratch.
     scratch_instances: Vec<RigInstance>,
+    scratch_instance_mesh_ids: Vec<u32>,
+    scratch_raw_meta: Vec<(Vec3, usize)>,
     scratch_batches: Vec<RigDrawBatch>,
-    scratch_counts: Vec<u32>,
-    scratch_offsets: Vec<u32>,
+    scratch_quad_refs: Vec<[u32; 2]>,
+    scratch_body_lods: Vec<RigLod>,
     scratch_bone_mesh_ids: Vec<u32>,
     scratch_staging_quads: Vec<GpuRigQuad>,
     scratch_mesh_table: Vec<GpuRigMesh>,
@@ -1107,19 +1263,23 @@ impl RigGpu {
             slots_by_key: HashMap::new(),
             slot_generation: 0,
             species_cache: HashMap::new(),
+            lod_history: HashMap::new(),
             tree_cache: HashMap::new(),
             tree_bytes: 0,
             compiled_cache: HashMap::new(),
             dirty_mesh_ids: Vec::new(),
             dirty_all_quads: false,
             meshes_dirty: false,
+            quad_refs_dirty: true,
+            uploaded_quad_refs_gen: u64::MAX,
+            uploaded_quad_refs_mesh_ids: Vec::new(),
             frame_seq: 0,
-            scratch_raw: Vec::new(),
-            scratch_raw_meta: Vec::new(),
             scratch_instances: Vec::new(),
+            scratch_instance_mesh_ids: Vec::new(),
+            scratch_raw_meta: Vec::new(),
             scratch_batches: Vec::new(),
-            scratch_counts: Vec::new(),
-            scratch_offsets: Vec::new(),
+            scratch_quad_refs: Vec::new(),
+            scratch_body_lods: Vec::new(),
             scratch_bone_mesh_ids: Vec::with_capacity(64),
             scratch_staging_quads: Vec::new(),
             scratch_mesh_table: Vec::new(),
@@ -1153,13 +1313,13 @@ impl RigGpu {
                 .sum::<usize>();
         let species =
             self.species_cache.values().map(|c| c.bone_mesh_ids.capacity() * size_of::<u32>()).sum::<usize>();
-        let scratch = (self.scratch_raw.capacity() + self.scratch_instances.capacity())
-            * size_of::<RigInstance>()
+        let scratch = self.scratch_instances.capacity() * size_of::<RigInstance>()
             + self.scratch_batches.capacity() * size_of::<RigDrawBatch>()
-            + (self.scratch_counts.capacity()
-                + self.scratch_offsets.capacity()
+            + (self.scratch_instance_mesh_ids.capacity()
+                + self.uploaded_quad_refs_mesh_ids.capacity()
                 + self.scratch_bone_mesh_ids.capacity())
                 * size_of::<u32>()
+            + self.scratch_quad_refs.capacity() * size_of::<[u32; 2]>()
             + self.scratch_staging_quads.capacity() * size_of::<GpuRigQuad>()
             + self.scratch_mesh_table.capacity() * size_of::<GpuRigMesh>();
         self.tree_bytes + slot_meta + species + scratch
@@ -1275,6 +1435,7 @@ impl RigGpu {
         materials: &[MaterialSpec],
         fallback_rgb: [u8; 3],
         key_salt: u8,
+        lod_shift: u8,
     ) -> Result<u32, String> {
         let resolved =
             bone.part.materials(materials, "").map_err(|why| format!("bone `{}`: {why}", bone.name))?;
@@ -1283,7 +1444,7 @@ impl RigGpu {
             .iter()
             .map(|m| m.sway.as_ref().map_or(0, |s| crate::sway::pack_sway_byte(s.kind, 1.0)))
             .collect();
-        let key = hash_bone_mesh_key(bone, &palette, &sway_palette, fallback_rgb, key_salt);
+        let key = hash_bone_mesh_key(bone, &palette, &sway_palette, fallback_rgb, key_salt, lod_shift);
         let seq = self.frame_seq;
         if let Some(&mesh_id) = self.slots_by_key.get(&key) {
             if let Some(slot) = self.slots[mesh_id as usize].as_mut() {
@@ -1293,8 +1454,19 @@ impl RigGpu {
             return Ok(mesh_id);
         }
 
-        let tree = self.get_or_build_bone_tree(bone, materials, key)?;
-        let local_mesh = get_or_build_rig_bone_mesh(&tree, &palette, &sway_palette, fallback_rgb, key_salt);
+        // `VoxTree` is resolution-invariant across LOD shifts of the same bone, so share the tree
+        // cache key at `lod_shift = 0`.
+        let tree_key = if lod_shift == 0 {
+            key
+        } else {
+            hash_bone_mesh_key(bone, &palette, &sway_palette, fallback_rgb, key_salt, 0)
+        };
+        let tree = self.get_or_build_bone_tree(bone, materials, tree_key)?;
+        let local_mesh =
+            get_or_build_rig_bone_mesh(&tree, &palette, &sway_palette, fallback_rgb, key_salt, lod_shift);
+        if self.free_slots.is_empty() && self.slots.len() >= MAX_RIG_MESHES as usize {
+            return Err(format!("rig mesh table full: more than {MAX_RIG_MESHES} unique bone meshes"));
+        }
         let quad_count = u32::try_from(local_mesh.quads.len())
             .map_err(|_| format!("bone `{}`: too many quads ({})", bone.name, local_mesh.quads.len()))?;
         let block = self.alloc_arena_block(quad_count)?;
@@ -1303,9 +1475,6 @@ impl RigGpu {
             id
         } else {
             let next = self.slots.len();
-            if next >= MAX_RIG_MESHES as usize {
-                return Err(format!("rig mesh table full: more than {MAX_RIG_MESHES} unique bone meshes"));
-            }
             self.slots.push(None);
             next as u32
         };
@@ -1328,6 +1497,7 @@ impl RigGpu {
         Ok(mesh_id)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn resolve_rig_meshes_into(
         &mut self,
         rig: &RigSpec,
@@ -1335,10 +1505,11 @@ impl RigGpu {
         materials: &[MaterialSpec],
         materials_hash: u128,
         paper: bool,
+        lod_shift: u8,
         out: &mut Vec<u32>,
     ) -> Result<(), String> {
         out.clear();
-        let cache_key = (rig_bones_hash, materials_hash, paper);
+        let cache_key = (rig_bones_hash, materials_hash, paper, lod_shift);
         let cur_gen = self.slot_generation;
         let seq = self.frame_seq;
         if let Some(cached) = self.species_cache.get_mut(&cache_key)
@@ -1359,7 +1530,7 @@ impl RigGpu {
         let fallback_rgb = rig_fallback_rgb(paper);
         let key_salt = if paper { 0xfe } else { 0xff };
         for bone in &rig.bones {
-            out.push(self.ensure_bone_mesh(bone, materials, fallback_rgb, key_salt)?);
+            out.push(self.ensure_bone_mesh(bone, materials, fallback_rgb, key_salt, lod_shift)?);
         }
         // Only record the species cache entry after building all bones without triggering
         // evictions mid-rig (if eviction bumped `slot_generation`, next lookup heals cleanly).
@@ -1379,7 +1550,7 @@ impl RigGpu {
         Ok(())
     }
 
-    /// Prepares instanced rig transforms and grouped draw batches purely on the CPU, updating
+    /// Prepares instanced rig transforms and unified batch state purely on the CPU, updating
     /// `BODY_MESH_CACHE`, `VoxTree` cache, `CompiledRig` cache and buddy `QuadArena` state.
     pub(crate) fn prepare_cpu(
         &mut self,
@@ -1390,7 +1561,22 @@ impl RigGpu {
         style: DrawStyle,
         hidden: &[String],
     ) -> Result<Option<CpuPreparedRigFrame>, String> {
-        if !self.prepare_frame_buffers(scene, time, origin, highlight, style, hidden)? {
+        self.prepare_cpu_with_lod(scene, time, origin, highlight, style, hidden, None)
+    }
+
+    /// [`Self::prepare_cpu`] with optional distance-based angular-size LOD selection.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn prepare_cpu_with_lod(
+        &mut self,
+        scene: &SceneSpec,
+        time: Time,
+        origin: Vec3,
+        highlight: Option<Target>,
+        style: DrawStyle,
+        hidden: &[String],
+        lod_view: Option<RigLodView>,
+    ) -> Result<Option<CpuPreparedRigFrame>, String> {
+        if !self.prepare_frame_buffers(scene, time, origin, highlight, style, hidden, lod_view)? {
             return Ok(None);
         }
         Ok(Some(CpuPreparedRigFrame {
@@ -1398,6 +1584,54 @@ impl RigGpu {
             batches: self.scratch_batches.clone(),
             total_quads_drawn: self.stats.last_frame_quads_drawn,
         }))
+    }
+
+    fn resolve_body_lods(
+        &mut self,
+        scene: &SceneSpec,
+        eval_time: Time,
+        hidden: &[String],
+        cached_poses: &CachedPoses,
+        lod_view: Option<RigLodView>,
+    ) {
+        self.scratch_body_lods.clear();
+        let Some(lv) = lod_view else {
+            return;
+        };
+        if self.lod_history.len() >= 64 && !self.lod_history.contains_key(&lv.pane_id) {
+            // Bound cached pane count so ephemeral offscreen targets cannot grow indefinitely.
+            self.lod_history.clear();
+        }
+        let pane_hist = self.lod_history.entry(lv.pane_id).or_default();
+        let poses = &cached_poses.poses;
+        for (n, body) in scene.bodies.iter().enumerate() {
+            if !hidden.is_empty() && hidden.contains(&body.label) {
+                continue;
+            }
+            let Some(rig) = &body.rig else {
+                continue;
+            };
+            let body_pose = poses.pose(n, eval_time);
+            let min_pitch = rig
+                .bones
+                .iter()
+                .map(|b| b.part.pitch)
+                .filter(|p| p.is_finite() && *p > 0.0)
+                .fold(f64::INFINITY, f64::min);
+            let eff_radius = body.radius.max(6.0);
+            let v_px = projected_rig_voxel_px(
+                min_pitch,
+                body_pose.position,
+                eff_radius,
+                lv.eye_world,
+                lv.focal_px,
+                lv.ortho,
+            );
+            let prev = pane_hist.get(&n).copied();
+            let lod = select_rig_lod(prev, v_px);
+            pane_hist.insert(n, lod);
+            self.scratch_body_lods.push(lod);
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1413,8 +1647,12 @@ impl RigGpu {
         materials_hash: u128,
         cached_poses: &CachedPoses,
         bone_mesh_ids: &mut Vec<u32>,
-    ) -> Result<u64, String> {
+        use_body_lods: bool,
+    ) -> Result<(u64, u64, [usize; 3]), String> {
         let mut bone_hits = 0u64;
+        let mut total_quads = 0u64;
+        let mut lod_counts = [0usize; 3];
+        let mut rig_body_idx = 0usize;
         let poses = &cached_poses.poses;
         for (n, body) in scene.bodies.iter().enumerate() {
             if !hidden.is_empty() && hidden.contains(&body.label) {
@@ -1423,10 +1661,17 @@ impl RigGpu {
             let Some(rig) = &body.rig else {
                 continue;
             };
+            let lod = if use_body_lods {
+                self.scratch_body_lods.get(rig_body_idx).copied().unwrap_or(RigLod::L0)
+            } else {
+                RigLod::L0
+            };
+            rig_body_idx += 1;
             let (from, until) = body.exists();
             if !(time >= from && time < until) {
                 continue;
             }
+            lod_counts[lod as usize] += 1;
             let (bones_hash, full_hash) = cached_poses
                 .bodies
                 .get(n)
@@ -1438,6 +1683,7 @@ impl RigGpu {
                 &scene.materials,
                 materials_hash,
                 paper,
+                lod as u8,
                 bone_mesh_ids,
             )?;
             bone_hits += rig.bones.len() as u64;
@@ -1458,10 +1704,6 @@ impl RigGpu {
                 base_flags |= FLAG_TEST_UNFLIPPED;
             }
 
-            if self.scratch_counts.len() < self.slots.len() {
-                self.scratch_counts.resize(self.slots.len(), 0);
-            }
-
             for ((bone, bone_pose), &mesh_id) in rig.bones.iter().zip(bone_poses).zip(bone_mesh_ids.iter()) {
                 let Some(slot) = &self.slots[mesh_id as usize] else {
                     continue;
@@ -1469,6 +1711,7 @@ impl RigGpu {
                 if slot.quad_count == 0 {
                     continue;
                 }
+                total_quads += u64::from(slot.quad_count);
                 let rest_centre = Vec3::from_array(bone.centre);
                 let local = if bone_pose.rotation.is_identity() {
                     bone_pose.position + rest_centre
@@ -1498,8 +1741,8 @@ impl RigGpu {
                 let bone_h_above_root = (world_pos.z - body_pose.position.z).clamp(0.0, ROOT_H_MAX_M);
                 let h_q = ((bone_h_above_root / ROOT_H_MAX_M) * f64::from(ROOT_H_QUANT_MAX)).round() as u32;
                 let root_bits = (h_q & ROOT_H_QUANT_MAX) << ROOT_H_SHIFT;
-                self.scratch_counts[mesh_id as usize] += 1;
-                self.scratch_raw.push(RigInstance {
+                self.scratch_instance_mesh_ids.push(mesh_id);
+                self.scratch_instances.push(RigInstance {
                     pos,
                     mesh_and_flags: (mesh_id & MESH_ID_MASK) | root_bits | base_flags,
                     rot: [world_rot.x as f32, world_rot.y as f32, world_rot.z as f32, world_rot.w as f32],
@@ -1507,9 +1750,10 @@ impl RigGpu {
                 self.scratch_raw_meta.push((world_pos, n));
             }
         }
-        Ok(bone_hits)
+        Ok((bone_hits, total_quads, lod_counts))
     }
 
+    #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
     fn prepare_frame_buffers(
         &mut self,
         scene: &SceneSpec,
@@ -1518,6 +1762,7 @@ impl RigGpu {
         highlight: Option<Target>,
         style: DrawStyle,
         hidden: &[String],
+        lod_view: Option<RigLodView>,
     ) -> Result<bool, String> {
         let filled = !matches!(style, DrawStyle::Wireframe);
         if !filled || !scene.bodies.iter().any(|b| b.rig.is_some()) {
@@ -1525,6 +1770,8 @@ impl RigGpu {
             self.stats.last_frame_batches = 0;
             self.stats.last_frame_quads_drawn = 0;
             self.stats.last_instance_bytes = 0;
+            self.stats.last_frame_quad_refs_bytes = 0;
+            self.stats.last_frame_lods = [0; 3];
             return Ok(false);
         }
 
@@ -1554,6 +1801,10 @@ impl RigGpu {
                 (mat_hash, CachedPoses::from_scene(scene, mat_hash, any_live), false)
             }
         };
+        if !scene_matched {
+            self.lod_history.clear();
+        }
+        self.resolve_body_lods(scene, eval_time, hidden, &cached_poses, lod_view);
 
         if scene_matched
             && !any_live
@@ -1566,6 +1817,7 @@ impl RigGpu {
             && cf.slot_generation == self.slot_generation
             && cf.materials_hash == materials_hash
             && cf.hidden.as_slice() == hidden
+            && cf.body_lods == self.scratch_body_lods
         {
             self.cached_poses = Some(cached_poses);
             if cf.sorted_bones.is_empty() {
@@ -1573,6 +1825,8 @@ impl RigGpu {
                 self.stats.last_frame_batches = 0;
                 self.stats.last_frame_quads_drawn = 0;
                 self.stats.last_instance_bytes = 0;
+                self.stats.last_frame_quad_refs_bytes = 0;
+                self.stats.last_frame_lods = cf.lod_counts;
                 return Ok(false);
             }
             let seq = self.frame_seq;
@@ -1583,6 +1837,8 @@ impl RigGpu {
             }
             self.scratch_batches.clear();
             self.scratch_batches.extend_from_slice(&cf.batches);
+            self.scratch_instance_mesh_ids.clear();
+            self.scratch_instance_mesh_ids.extend_from_slice(&cf.instance_mesh_ids);
             let total_insts = cf.sorted_bones.len();
             self.scratch_instances.resize(total_insts, RigInstance::zeroed());
             let selected_body = match highlight {
@@ -1601,13 +1857,16 @@ impl RigGpu {
             self.stats.last_frame_batches = self.scratch_batches.len();
             self.stats.last_frame_quads_drawn = cf.total_quads;
             self.stats.last_instance_bytes = instance_bytes;
+            self.stats.last_frame_quad_refs_bytes = 0;
+            self.stats.last_frame_lods = cf.lod_counts;
             return Ok(true);
         }
 
         self.cached_frame = None;
-        self.scratch_raw.clear();
+        self.scratch_instances.clear();
+        self.scratch_instance_mesh_ids.clear();
         self.scratch_raw_meta.clear();
-        self.scratch_counts.clear();
+        self.scratch_batches.clear();
         self.frame_poses_cache.clear();
 
         let mut bone_mesh_ids = std::mem::take(&mut self.scratch_bone_mesh_ids);
@@ -1622,12 +1881,13 @@ impl RigGpu {
             materials_hash,
             &cached_poses,
             &mut bone_mesh_ids,
+            lod_view.is_some(),
         );
         self.scratch_bone_mesh_ids = bone_mesh_ids;
         self.cached_poses = Some(cached_poses);
-        let bone_hits = loop_res?;
+        let (bone_hits, total_quads, lod_counts) = loop_res?;
 
-        if self.scratch_raw.is_empty() {
+        if self.scratch_instances.is_empty() || total_quads == 0 {
             if !any_live {
                 self.cached_frame = Some(CachedRigFrame {
                     time,
@@ -1638,7 +1898,10 @@ impl RigGpu {
                     slot_generation: self.slot_generation,
                     materials_hash,
                     hidden: hidden.to_vec(),
+                    body_lods: self.scratch_body_lods.clone(),
+                    lod_counts,
                     sorted_bones: Vec::new(),
+                    instance_mesh_ids: Vec::new(),
                     batches: Vec::new(),
                     active_mesh_ids: Vec::new(),
                     mesh_hits_per_frame: bone_hits,
@@ -1650,54 +1913,38 @@ impl RigGpu {
             self.stats.last_frame_batches = 0;
             self.stats.last_frame_quads_drawn = 0;
             self.stats.last_instance_bytes = 0;
+            self.stats.last_frame_quad_refs_bytes = 0;
+            self.stats.last_frame_lods = lod_counts;
             return Ok(false);
         }
 
-        // Group instances by `mesh_id` in O(N) using bucket counts + prefix offsets, preserving
-        // deterministic `(body, bone)` submission order within each batch.
-        let slot_count = self.scratch_counts.len();
-        self.scratch_offsets.clear();
-        self.scratch_offsets.resize(slot_count, 0);
-        self.scratch_batches.clear();
-        let mut cursor = 0u32;
-        let mut total_quads = 0u64;
-        let mut active_mesh_ids = Vec::new();
-        for (mesh_id, &count) in self.scratch_counts.iter().enumerate() {
-            if count == 0 {
-                continue;
-            }
-            self.scratch_offsets[mesh_id] = cursor;
-            let quad_count = self.slots[mesh_id].as_ref().map_or(0, |s| s.quad_count);
-            total_quads += u64::from(quad_count) * u64::from(count);
-            self.scratch_batches.push(RigDrawBatch {
-                first_instance: cursor,
-                instance_count: count,
-                vertex_count: quad_count * 6,
-            });
-            active_mesh_ids.push(mesh_id as u32);
-            cursor += count;
-        }
+        let total_insts = self.scratch_instances.len();
+        let total_verts = total_quads
+            .checked_mul(6)
+            .and_then(|v| u32::try_from(v).ok())
+            .ok_or_else(|| format!("rig batch vertex count overflow: {total_quads} quads"))?;
+        self.scratch_batches.push(RigDrawBatch {
+            first_instance: 0,
+            instance_count: 1,
+            vertex_count: total_verts,
+        });
 
-        let total_insts = self.scratch_raw.len();
-        self.scratch_instances.resize(total_insts, RigInstance::zeroed());
+        let mut active_mesh_ids: Vec<u32> = self.scratch_instance_mesh_ids.clone();
+        active_mesh_ids.sort_unstable();
+        active_mesh_ids.dedup();
+
         if !any_live {
-            let mut sorted_bones =
-                vec![
-                    CachedRigBone { world_pos: Vec3::ZERO, rot: [0.0; 4], base_mesh_flags: 0, body_index: 0 };
-                    total_insts
-                ];
-            for (&inst, &(world_pos, body_index)) in self.scratch_raw.iter().zip(&self.scratch_raw_meta) {
-                let m = (inst.mesh_and_flags & MESH_ID_MASK) as usize;
-                let dst = self.scratch_offsets[m] as usize;
-                self.scratch_offsets[m] += 1;
-                self.scratch_instances[dst] = inst;
-                sorted_bones[dst] = CachedRigBone {
+            let sorted_bones = self
+                .scratch_instances
+                .iter()
+                .zip(&self.scratch_raw_meta)
+                .map(|(&inst, &(world_pos, body_index))| CachedRigBone {
                     world_pos,
                     rot: inst.rot,
                     base_mesh_flags: inst.mesh_and_flags & !FLAG_SELECTED,
                     body_index,
-                };
-            }
+                })
+                .collect();
             self.cached_frame = Some(CachedRigFrame {
                 time,
                 eval_time,
@@ -1707,20 +1954,16 @@ impl RigGpu {
                 slot_generation: self.slot_generation,
                 materials_hash,
                 hidden: hidden.to_vec(),
+                body_lods: self.scratch_body_lods.clone(),
+                lod_counts,
                 sorted_bones,
+                instance_mesh_ids: self.scratch_instance_mesh_ids.clone(),
                 batches: self.scratch_batches.clone(),
                 active_mesh_ids,
                 mesh_hits_per_frame: bone_hits,
                 compiled_hits_per_frame: self.frame_poses_cache.len() as u64,
                 total_quads,
             });
-        } else {
-            for &inst in &self.scratch_raw {
-                let m = (inst.mesh_and_flags & MESH_ID_MASK) as usize;
-                let dst = self.scratch_offsets[m] as usize;
-                self.scratch_offsets[m] += 1;
-                self.scratch_instances[dst] = inst;
-            }
         }
 
         let instance_bytes = (total_insts * size_of::<RigInstance>()) as u64;
@@ -1728,13 +1971,14 @@ impl RigGpu {
         self.stats.last_frame_batches = self.scratch_batches.len();
         self.stats.last_frame_quads_drawn = total_quads;
         self.stats.last_instance_bytes = instance_bytes;
+        self.stats.last_frame_lods = lod_counts;
 
         Ok(true)
     }
 
-    /// Ensures GPU buffers are allocated/sized and uploads dirty bone meshes and this frame's
-    /// sorted [`RigInstance`] payload. Returns `None` without allocating if there are no visible
-    /// filled rigged bodies.
+    /// Ensures GPU buffers are allocated/sized and uploads dirty bone meshes, cached `quad_refs`,
+    /// and this frame's [`RigInstance`] payload. Returns `None` without allocating if there are no
+    /// visible filled rigged bodies.
     pub(crate) fn prepare(
         &mut self,
         gpu: &Gpu,
@@ -1742,6 +1986,12 @@ impl RigGpu {
         scene: &SceneSpec,
         view: RigViewParams<'_>,
     ) -> Result<Option<RigDraw<'_>>, String> {
+        let lod_view = view.allow_lod.then_some(RigLodView {
+            pane_id: view.pane_id,
+            eye_world: view.eye_world,
+            focal_px: view.focal_px,
+            ortho: view.ortho,
+        });
         if !self.prepare_frame_buffers(
             scene,
             view.time,
@@ -1749,18 +1999,25 @@ impl RigGpu {
             view.highlight,
             view.style,
             view.hidden,
+            lod_view,
         )? {
             return Ok(None);
         }
 
         let mut bytes_uploaded = 0u64;
+        let total_quads = self.stats.last_frame_quads_drawn as u32;
+        let total_verts = self.scratch_batches.first().map_or(0, |b| b.vertex_count);
         let needed_instances = (self.scratch_instances.len() as u32).max(INITIAL_RIG_INSTANCES);
         let needed_meshes = (self.slots.len() as u32).max(INITIAL_RIG_MESHES);
+        let limits = gpu.device.limits();
+        let max_binding_bytes = limits.max_storage_buffer_binding_size.min(limits.max_buffer_size);
 
         if self.buffers.is_none() {
             let quads_cap = self.quad_capacity;
             let meshes_cap = needed_meshes.next_power_of_two();
             let instances_cap = needed_instances.next_power_of_two();
+            let quad_refs_cap = quad_refs_capacity_for_limit(total_quads, 0, max_binding_bytes)?
+                .expect("initial quad_refs allocation must return a non-zero capacity");
             let quads = tracked::buffer(
                 gpu,
                 GpuMemoryKind::ChunkMeshes,
@@ -1780,7 +2037,14 @@ impl RigGpu {
                 GpuMemoryKind::Other,
                 "rig instances",
                 u64::from(instances_cap) * size_of::<RigInstance>() as u64,
-                wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+                wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+            );
+            let quad_refs = tracked::buffer(
+                gpu,
+                GpuMemoryKind::ChunkMeshes,
+                "rig quad refs",
+                u64::from(quad_refs_cap) * size_of::<[u32; 2]>() as u64,
+                wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
             );
             let wind = tracked::buffer(
                 gpu,
@@ -1789,12 +2053,23 @@ impl RigGpu {
                 size_of::<GpuRigWind>() as u64,
                 wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             );
-            let bind_group = create_rig_bind_group(gpu, &pipelines.bind_group_layout, &quads, &meshes, &wind);
+            let bind_group = create_rig_bind_group(
+                gpu,
+                &pipelines.bind_group_layout,
+                &quads,
+                &meshes,
+                &wind,
+                &instances,
+                &quad_refs,
+            );
             self.stats.quad_allocs += 1;
             self.stats.mesh_allocs += 1;
             self.stats.instance_allocs += 1;
+            self.stats.quad_refs_allocs += 1;
+            self.stats.quad_refs_capacity = quad_refs_cap;
             self.dirty_all_quads = true;
             self.meshes_dirty = true;
+            self.quad_refs_dirty = true;
             self.buffers = Some(RigGpuBuffers {
                 quads,
                 quads_capacity: quads_cap,
@@ -1802,109 +2077,150 @@ impl RigGpu {
                 meshes_capacity: meshes_cap,
                 instances,
                 instances_capacity: instances_cap,
+                quad_refs,
+                quad_refs_capacity: quad_refs_cap,
                 wind,
                 bind_group,
             });
         }
 
-        let bufs = self.buffers.as_mut().expect("allocated above");
-        let mut bind_group_dirty = false;
-        if bufs.quads_capacity < self.quad_capacity {
-            bufs.quads = tracked::buffer(
-                gpu,
-                GpuMemoryKind::ChunkMeshes,
-                "rig quads",
-                u64::from(self.quad_capacity) * size_of::<GpuRigQuad>() as u64,
-                wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
-            );
-            bufs.quads_capacity = self.quad_capacity;
-            self.stats.quad_allocs += 1;
-            self.dirty_all_quads = true;
-            bind_group_dirty = true;
-        }
-        if bufs.meshes_capacity < needed_meshes {
-            let new_cap = needed_meshes.next_power_of_two();
-            bufs.meshes = tracked::buffer(
-                gpu,
-                GpuMemoryKind::ChunkMeshes,
-                "rig meshes",
-                u64::from(new_cap) * size_of::<GpuRigMesh>() as u64,
-                wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
-            );
-            bufs.meshes_capacity = new_cap;
-            self.stats.mesh_allocs += 1;
-            self.meshes_dirty = true;
-            bind_group_dirty = true;
-        }
-        if bufs.instances_capacity < needed_instances {
-            let new_cap = needed_instances.next_power_of_two();
-            bufs.instances = tracked::buffer(
-                gpu,
-                GpuMemoryKind::Other,
-                "rig instances",
-                u64::from(new_cap) * size_of::<RigInstance>() as u64,
-                wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
-            );
-            bufs.instances_capacity = new_cap;
-            self.stats.instance_allocs += 1;
-        }
-        if bind_group_dirty {
-            bufs.bind_group = create_rig_bind_group(
-                gpu,
-                &pipelines.bind_group_layout,
-                &bufs.quads,
-                &bufs.meshes,
-                &bufs.wind,
-            );
-        }
-
-        // Upload dirty quads into the quad arena buffer.
-        self.scratch_staging_quads.clear();
-        if self.dirty_all_quads {
-            for slot in self.slots.iter().flatten() {
-                if slot.quad_count == 0 {
-                    continue;
-                }
-                pack_mesh_quads(&slot.mesh, &mut self.scratch_staging_quads);
-                let byte_off = u64::from(slot.block.0) * size_of::<GpuRigQuad>() as u64;
-                let data = bytemuck::cast_slice(&self.scratch_staging_quads);
-                tracked::write_buffer(gpu, &bufs.quads, byte_off, data);
-                bytes_uploaded += data.len() as u64;
+        {
+            let bufs = self.buffers.as_mut().expect("allocated above");
+            let mut bind_group_dirty = false;
+            if bufs.quads_capacity < self.quad_capacity {
+                bufs.quads = tracked::buffer(
+                    gpu,
+                    GpuMemoryKind::ChunkMeshes,
+                    "rig quads",
+                    u64::from(self.quad_capacity) * size_of::<GpuRigQuad>() as u64,
+                    wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+                );
+                bufs.quads_capacity = self.quad_capacity;
+                self.stats.quad_allocs += 1;
+                self.dirty_all_quads = true;
+                bind_group_dirty = true;
             }
-            self.dirty_all_quads = false;
-            self.dirty_mesh_ids.clear();
-        } else if !self.dirty_mesh_ids.is_empty() {
-            for id in self.dirty_mesh_ids.drain(..) {
-                let Some(slot) = self.slots.get(id as usize).and_then(Option::as_ref) else {
-                    continue;
-                };
-                if slot.quad_count == 0 {
-                    continue;
-                }
-                pack_mesh_quads(&slot.mesh, &mut self.scratch_staging_quads);
-                let byte_off = u64::from(slot.block.0) * size_of::<GpuRigQuad>() as u64;
-                let data = bytemuck::cast_slice(&self.scratch_staging_quads);
-                tracked::write_buffer(gpu, &bufs.quads, byte_off, data);
-                bytes_uploaded += data.len() as u64;
+            if bufs.meshes_capacity < needed_meshes {
+                let new_cap = needed_meshes.next_power_of_two();
+                bufs.meshes = tracked::buffer(
+                    gpu,
+                    GpuMemoryKind::ChunkMeshes,
+                    "rig meshes",
+                    u64::from(new_cap) * size_of::<GpuRigMesh>() as u64,
+                    wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+                );
+                bufs.meshes_capacity = new_cap;
+                self.stats.mesh_allocs += 1;
+                self.meshes_dirty = true;
+                bind_group_dirty = true;
+            }
+            if bufs.instances_capacity < needed_instances {
+                let new_cap = needed_instances.next_power_of_two();
+                bufs.instances = tracked::buffer(
+                    gpu,
+                    GpuMemoryKind::Other,
+                    "rig instances",
+                    u64::from(new_cap) * size_of::<RigInstance>() as u64,
+                    wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+                );
+                bufs.instances_capacity = new_cap;
+                self.stats.instance_allocs += 1;
+                bind_group_dirty = true;
+            }
+            if let Some(new_cap) =
+                quad_refs_capacity_for_limit(total_quads, bufs.quad_refs_capacity, max_binding_bytes)?
+            {
+                bufs.quad_refs = tracked::buffer(
+                    gpu,
+                    GpuMemoryKind::ChunkMeshes,
+                    "rig quad refs",
+                    u64::from(new_cap) * size_of::<[u32; 2]>() as u64,
+                    wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+                );
+                bufs.quad_refs_capacity = new_cap;
+                self.stats.quad_refs_allocs += 1;
+                self.stats.quad_refs_capacity = new_cap;
+                self.quad_refs_dirty = true;
+                bind_group_dirty = true;
+            }
+            if bind_group_dirty {
+                bufs.bind_group = create_rig_bind_group(
+                    gpu,
+                    &pipelines.bind_group_layout,
+                    &bufs.quads,
+                    &bufs.meshes,
+                    &bufs.wind,
+                    &bufs.instances,
+                    &bufs.quad_refs,
+                );
             }
         }
 
-        if self.meshes_dirty && !self.slots.is_empty() {
-            let zeroed = GpuRigMesh::zeroed();
-            self.scratch_mesh_table.clear();
-            self.scratch_mesh_table
-                .extend(self.slots.iter().map(|s| s.as_ref().map_or(zeroed, |slot| slot.gpu_desc)));
-            let data = bytemuck::cast_slice(&self.scratch_mesh_table);
-            tracked::write_buffer(gpu, &bufs.meshes, 0, data);
-            bytes_uploaded += data.len() as u64;
-            self.meshes_dirty = false;
+        {
+            let bufs = self.buffers.as_ref().expect("allocated above");
+            // Upload dirty quads into the quad arena buffer.
+            self.scratch_staging_quads.clear();
+            if self.dirty_all_quads {
+                for slot in self.slots.iter().flatten() {
+                    if slot.quad_count == 0 {
+                        continue;
+                    }
+                    pack_mesh_quads(&slot.mesh, &mut self.scratch_staging_quads);
+                    let byte_off = u64::from(slot.block.0) * size_of::<GpuRigQuad>() as u64;
+                    let data = bytemuck::cast_slice(&self.scratch_staging_quads);
+                    tracked::write_buffer(gpu, &bufs.quads, byte_off, data);
+                    bytes_uploaded += data.len() as u64;
+                }
+                self.dirty_all_quads = false;
+                self.dirty_mesh_ids.clear();
+            } else if !self.dirty_mesh_ids.is_empty() {
+                for id in self.dirty_mesh_ids.drain(..) {
+                    let Some(slot) = self.slots.get(id as usize).and_then(Option::as_ref) else {
+                        continue;
+                    };
+                    if slot.quad_count == 0 {
+                        continue;
+                    }
+                    pack_mesh_quads(&slot.mesh, &mut self.scratch_staging_quads);
+                    let byte_off = u64::from(slot.block.0) * size_of::<GpuRigQuad>() as u64;
+                    let data = bytemuck::cast_slice(&self.scratch_staging_quads);
+                    tracked::write_buffer(gpu, &bufs.quads, byte_off, data);
+                    bytes_uploaded += data.len() as u64;
+                }
+            }
+
+            if self.meshes_dirty && !self.slots.is_empty() {
+                let zeroed = GpuRigMesh::zeroed();
+                self.scratch_mesh_table.clear();
+                self.scratch_mesh_table
+                    .extend(self.slots.iter().map(|s| s.as_ref().map_or(zeroed, |slot| slot.gpu_desc)));
+                let data = bytemuck::cast_slice(&self.scratch_mesh_table);
+                tracked::write_buffer(gpu, &bufs.meshes, 0, data);
+                bytes_uploaded += data.len() as u64;
+                self.meshes_dirty = false;
+            }
+        }
+
+        let quad_refs_dirty = self.build_quad_refs_if_dirty(total_quads);
+        let bufs = self.buffers.as_ref().expect("allocated above");
+        if quad_refs_dirty {
+            let ref_bytes = bytemuck::cast_slice(&self.scratch_quad_refs);
+            tracked::write_buffer(gpu, &bufs.quad_refs, 0, ref_bytes);
+            bytes_uploaded += ref_bytes.len() as u64;
+            self.stats.quad_ref_uploads += 1;
+            self.stats.last_frame_quad_refs_bytes = ref_bytes.len() as u64;
+        } else {
+            self.stats.last_frame_quad_refs_bytes = 0;
         }
 
         let inst_bytes = bytemuck::cast_slice(&self.scratch_instances);
         tracked::write_buffer(gpu, &bufs.instances, 0, inst_bytes);
         bytes_uploaded += inst_bytes.len() as u64;
 
+        let lit_f = if view.style == DrawStyle::Shaded { 1.0 } else { 0.0 };
         let rig_wind = GpuRigWind {
+            view_proj: view.view_proj,
+            eye_lit: [view.eye_rel[0], view.eye_rel[1], view.eye_rel[2], lit_f],
             wind0: view.wind.wind0,
             wind1: view.wind.wind1,
             wind2: view.wind.wind2,
@@ -1918,6 +2234,7 @@ impl RigGpu {
                 view.origin.z as f32,
                 if view.voxel_colour { 1.0 } else { 0.0 },
             ],
+            look: [view.ao_strength, if view.emitter_light { 1.0 } else { 0.0 }, view.pre_exposure, 0.0],
         };
         let wind_bytes = bytemuck::bytes_of(&rig_wind);
         tracked::write_buffer(gpu, &bufs.wind, 0, wind_bytes);
@@ -1926,12 +2243,59 @@ impl RigGpu {
         let bufs = self.buffers.as_ref().expect("present");
         Ok(Some(RigDraw {
             bind_group: &bufs.bind_group,
-            instance_buffer: bufs.instances.raw(),
+            vertex_count: total_verts,
             batches: &self.scratch_batches,
             unculled: self.test_unculled_coplanar,
             bytes_uploaded,
         }))
     }
+    fn build_quad_refs_if_dirty(&mut self, total_quads: u32) -> bool {
+        let topology_changed = self.quad_refs_dirty
+            || self.uploaded_quad_refs_gen != self.slot_generation
+            || self.uploaded_quad_refs_mesh_ids != self.scratch_instance_mesh_ids;
+        if !topology_changed {
+            return false;
+        }
+        self.scratch_quad_refs.clear();
+        self.scratch_quad_refs.reserve(total_quads as usize);
+        for (inst_idx, &mesh_id) in self.scratch_instance_mesh_ids.iter().enumerate() {
+            let Some(slot) = &self.slots[mesh_id as usize] else {
+                continue;
+            };
+            let base_q = slot.block.0;
+            for q in 0..slot.quad_count {
+                self.scratch_quad_refs.push([base_q + q, inst_idx as u32]);
+            }
+        }
+        self.quad_refs_dirty = false;
+        self.uploaded_quad_refs_gen = self.slot_generation;
+        self.uploaded_quad_refs_mesh_ids.clear();
+        self.uploaded_quad_refs_mesh_ids.extend_from_slice(&self.scratch_instance_mesh_ids);
+        true
+    }
+}
+
+/// Computes a bounded `rig_quad_refs` storage capacity (in `[u32; 2]` entries) that never
+/// exceeds `max_storage_binding_bytes`, returning `Ok(None)` if `current_cap` already suffices.
+fn quad_refs_capacity_for_limit(
+    total_quads: u32,
+    current_cap: u32,
+    max_storage_binding_bytes: u64,
+) -> Result<Option<u32>, String> {
+    let entry_bytes = size_of::<[u32; 2]>() as u64;
+    let max_binding_refs = (max_storage_binding_bytes / entry_bytes).min(u64::from(u32::MAX)) as u32;
+    if total_quads > max_binding_refs {
+        return Err(format!(
+            "rig_quad_refs exceeds WebGPU storage buffer binding limit: {total_quads} quads ({} B) > {max_storage_binding_bytes} B",
+            u64::from(total_quads) * entry_bytes
+        ));
+    }
+    if current_cap >= total_quads && current_cap > 0 {
+        return Ok(None);
+    }
+    let min_needed = total_quads.max(INITIAL_RIG_QUADS).min(max_binding_refs);
+    let capped = min_needed.checked_next_power_of_two().unwrap_or(max_binding_refs).min(max_binding_refs);
+    Ok(Some(capped.max(total_quads)))
 }
 
 /// Converts a [`BodyLocalMesh`] into packed [`GpuRigQuad`] records for the shader & CPU tests.
@@ -1944,22 +2308,26 @@ pub(crate) fn pack_mesh_quads(mesh: &BodyLocalMesh, out: &mut Vec<GpuRigQuad>) {
                 u32::from(q.plane) | (u32::from(q.u0) << 16),
                 u32::from(q.u1) | (u32::from(q.v0) << 16),
                 u32::from(q.v1) | (u32::from(q.face) << 16),
-                u32::from(q.sway),
+                u32::from(q.sway) | (u32::from(q.ao) << 8),
             ],
             colour: q.colour,
         });
     }
 }
 
-/// Issues the instanced draw calls for every grouped bone mesh batch cleanly into `pass`.
+/// Issues the single unified batched draw call for all active rig quads cleanly into `pass`
+/// (`world_groups` = `[light_volume (@group(1)), aerial (@group(2)), sun_and_cloud_shadows (@group(3))]`).
 pub(crate) fn draw_rig_batches<'a>(
     pipelines: &'a RigPipelines,
     hdr_rig: Option<&'a wgpu::RenderPipeline>,
-    aerial_group: &'a wgpu::BindGroup,
+    world_groups: [&'a wgpu::BindGroup; 3],
     pass: &mut wgpu::RenderPass<'a>,
     rig: &'a RigDraw<'a>,
     xray: bool,
 ) {
+    if rig.vertex_count == 0 {
+        return;
+    }
     let pipe = if rig.unculled {
         &pipelines.unculled
     } else if let Some(h) = hdr_rig {
@@ -1970,15 +2338,11 @@ pub(crate) fn draw_rig_batches<'a>(
         &pipelines.opaque
     };
     pass.set_pipeline(pipe);
-    pass.set_bind_group(1, rig.bind_group, &[]);
-    pass.set_bind_group(2, aerial_group, &[]);
-    let stride = size_of::<RigInstance>() as u64;
-    for batch in rig.batches {
-        let byte_start = u64::from(batch.first_instance) * stride;
-        let byte_end = byte_start + u64::from(batch.instance_count) * stride;
-        pass.set_vertex_buffer(0, rig.instance_buffer.slice(byte_start..byte_end));
-        pass.draw(0..batch.vertex_count, 0..batch.instance_count);
-    }
+    pass.set_bind_group(0, rig.bind_group, &[]);
+    pass.set_bind_group(1, world_groups[0], &[]);
+    pass.set_bind_group(2, world_groups[1], &[]);
+    pass.set_bind_group(3, world_groups[2], &[]);
+    pass.draw(0..rig.vertex_count, 0..1);
 }
 
 fn create_rig_bind_group(
@@ -1987,6 +2351,8 @@ fn create_rig_bind_group(
     quads: &TrackedBuffer,
     meshes: &TrackedBuffer,
     wind: &TrackedBuffer,
+    instances: &TrackedBuffer,
+    quad_refs: &TrackedBuffer,
 ) -> wgpu::BindGroup {
     gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
         label: Some("rig"),
@@ -1995,6 +2361,8 @@ fn create_rig_bind_group(
             wgpu::BindGroupEntry { binding: 0, resource: quads.as_entire_binding() },
             wgpu::BindGroupEntry { binding: 1, resource: meshes.as_entire_binding() },
             wgpu::BindGroupEntry { binding: 2, resource: wind.as_entire_binding() },
+            wgpu::BindGroupEntry { binding: 3, resource: instances.as_entire_binding() },
+            wgpu::BindGroupEntry { binding: 4, resource: quad_refs.as_entire_binding() },
         ],
     })
 }
@@ -2173,5 +2541,549 @@ pub mod test_support {
             scene.bodies.push(body);
         }
         Ok((scene, expected_species_bones))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ao;
+    use crate::scene::clear_body_mesh_cache;
+    use cav_sim::ShapeSpec;
+    use cav_sim::shape::{PartKind, PartMode, PartSpec, ShapeKind};
+    use std::collections::HashSet;
+
+    #[test]
+    fn rig_batch_collapses_alpine_valley_trees_to_single_draw_with_exact_transforms() {
+        clear_body_mesh_cache();
+        let scene = cav_sim::load("alpine-valley").expect("load alpine-valley");
+        let rigged_bodies = scene.bodies.iter().filter(|b| b.rig.is_some()).count();
+        assert!(rigged_bodies >= 20, "expected >= 20 rigged bodies in alpine-valley, got {rigged_bodies}");
+
+        let mut gpu_state = RigGpu::new();
+        let frame_a = gpu_state
+            .prepare_cpu(&scene, Time::from_seconds(1.5), Vec3::ZERO, None, DrawStyle::Shaded, &[])
+            .expect("prepare_cpu t=1.5")
+            .expect("rigged frame");
+        assert!(
+            gpu_state.build_quad_refs_if_dirty(frame_a.total_quads_drawn as u32),
+            "first frame must populate quad_refs"
+        );
+        let stats_a = gpu_state.stats();
+        assert_eq!(stats_a.last_frame_batches, 1, "expected 1 batched draw call");
+        assert_eq!(frame_a.batches.len(), 1, "expected 1 RigDrawBatch");
+        assert!(
+            stats_a.unique_meshes > 20,
+            "expected > 20 unique bone meshes, got {}",
+            stats_a.unique_meshes
+        );
+        assert!(
+            frame_a.instances.len() > 200,
+            "expected > 200 bone instances, got {}",
+            frame_a.instances.len()
+        );
+        assert_eq!(
+            gpu_state.scratch_quad_refs.len() as u64,
+            frame_a.total_quads_drawn,
+            "quad_refs must index every quad once"
+        );
+        assert_eq!(frame_a.batches[0].vertex_count, (frame_a.total_quads_drawn * 6) as u32);
+
+        // Verify every `quad_refs[q]` `[quad_idx, inst_idx]` targets the exact resident slot of
+        // `frame_a.instances[inst_idx]`'s `mesh_id`.
+        let mut cursor = 0usize;
+        let mut covered_meshes = HashSet::new();
+        for (inst_idx, inst) in frame_a.instances.iter().enumerate() {
+            let mesh_id = inst.mesh_and_flags & 0xffff;
+            covered_meshes.insert(mesh_id);
+            let slot = gpu_state.slots[mesh_id as usize].as_ref().expect("active slot");
+            let base = slot.block.0;
+            for q in 0..slot.quad_count {
+                let r = gpu_state.scratch_quad_refs[cursor];
+                assert_eq!(r[0], base + q, "quad index mismatch at inst={inst_idx} q={q}");
+                assert_eq!(r[1], inst_idx as u32, "instance index mismatch at inst={inst_idx} q={q}");
+                cursor += 1;
+            }
+        }
+        assert_eq!(cursor, gpu_state.scratch_quad_refs.len());
+        assert_eq!(covered_meshes.len(), stats_a.unique_meshes);
+
+        // Verify per-frame sway alters bone transforms while holding batch count at 1 and caching quad_refs.
+        let frame_b = gpu_state
+            .prepare_cpu(&scene, Time::from_seconds(2.25), Vec3::ZERO, None, DrawStyle::Shaded, &[])
+            .expect("prepare_cpu t=2.25")
+            .expect("rigged frame");
+        assert!(
+            !gpu_state.build_quad_refs_if_dirty(frame_b.total_quads_drawn as u32),
+            "steady-state swaying frame must reuse cached quad_refs with 0 topology rebuilds"
+        );
+        assert_eq!(gpu_state.stats().last_frame_batches, 1);
+        assert_eq!(frame_a.instances.len(), frame_b.instances.len());
+        let moved = frame_a
+            .instances
+            .iter()
+            .zip(&frame_b.instances)
+            .filter(|(a, b)| a.pos != b.pos || a.rot != b.rot)
+            .count();
+        assert!(moved > 0, "wind sway at t=1.5 vs t=2.25 must update swaying tree transforms");
+    }
+
+    #[test]
+    fn rig_quad_4_corner_ao_matches_world_ao_mesh_reference() {
+        clear_body_mesh_cache();
+        // Composite stepped solid (floor slab + off-centre pillar): exercises open flat faces (AO 0),
+        // convex corners (AO 0), side-occluded floor cells (AO 1), and concave inner corners (AO 2/3).
+        let mats = vec![MaterialSpec::plain("stone", 2500.0, "#888888")];
+        let shape = ShapeSpec {
+            kind: ShapeKind::Cuboid { size: [2.5, 2.5, 0.5] },
+            pitch: 0.25,
+            supersample: 2,
+            material: Some("stone".into()),
+            parts: vec![PartSpec {
+                mode: PartMode::Add,
+                material: Some("stone".into()),
+                at: [-0.5, -0.5, 0.75],
+                kind: PartKind::Solid { shape: ShapeKind::Cuboid { size: [1.0, 1.0, 1.0] } },
+            }],
+            representation: cav_sim::Representation::Sampled,
+        };
+        let tree = shape.tree(500.0, &mats).expect("voxtree");
+        let palette = [mats[0].rgb()];
+        let sway_palette = [0u8];
+        let local_mesh = get_or_build_rig_bone_mesh(&tree, &palette, &sway_palette, [128, 128, 128], 1, 0);
+        assert!(!local_mesh.quads.is_empty());
+
+        let mut packed = Vec::new();
+        pack_mesh_quads(&local_mesh, &mut packed);
+
+        // Build matching `ChunkCells` at an interior offset (+2 along each axis so negative padding exists).
+        let offset = 2i32;
+        let min_level = tree.leaves.iter().map(|l| l.level).min().unwrap_or(0);
+        let mut min_c = [u32::MAX; 3];
+        for leaf in &tree.leaves {
+            let [rx, ry, rz] = cav_core::voxel::morton::decode(leaf.key);
+            min_c[0] = min_c[0].min(rx >> min_level);
+            min_c[1] = min_c[1].min(ry >> min_level);
+            min_c[2] = min_c[2].min(rz >> min_level);
+        }
+        let mut dense = vec![0u8; 32 * 32 * 32];
+        for leaf in &tree.leaves {
+            let [rx, ry, rz] = cav_core::voxel::morton::decode(leaf.key);
+            let lx = ((rx >> min_level) - min_c[0]) as i32;
+            let ly = ((ry >> min_level) - min_c[1]) as i32;
+            let lz = ((rz >> min_level) - min_c[2]) as i32;
+            let span = (1i32) << (leaf.level - min_level);
+            for dz in 0..span {
+                for dy in 0..span {
+                    for dx in 0..span {
+                        let cx = lx + dx + offset;
+                        let cy = ly + dy + offset;
+                        let cz = lz + dz + offset;
+                        assert!((1..31).contains(&cx) && (1..31).contains(&cy) && (1..31).contains(&cz));
+                        dense[(cx + 32 * cy + 1024 * cz) as usize] = 1;
+                    }
+                }
+            }
+        }
+        let padded = crate::world::ao_mesh::Padded::new(&crate::world::ao_mesh::cells_of(&dense), [None; 6]);
+
+        let mut any_nonzero_ao = false;
+        let mut any_zero_ao = false;
+        for q in &packed {
+            let plane = (q.coords[0] & 0xffff) as i32;
+            let u0 = ((q.coords[0] >> 16) & 0xffff) as i32;
+            let u1 = (q.coords[1] & 0xffff) as i32;
+            let v0 = ((q.coords[1] >> 16) & 0xffff) as i32;
+            let v1 = (q.coords[2] & 0xffff) as i32;
+            let face = ((q.coords[2] >> 16) & 0xffff) as usize;
+            let ao_byte = ((q.coords[3] >> 8) & 0xff) as u8;
+            if ao_byte != 0 {
+                any_nonzero_ao = true;
+            } else {
+                any_zero_ao = true;
+            }
+
+            let axis = face / 2;
+            let (u_ax, v_ax) = ((axis + 1) % 3, (axis + 2) % 3);
+            let width = u1 - u0;
+            let height = v1 - v0;
+            for j in 0..height {
+                for i in 0..width {
+                    let mut p = [0i32; 3];
+                    p[axis] = plane - i32::from(face % 2 == 1) + offset;
+                    p[u_ax] = u0 + i + offset;
+                    p[v_ax] = v0 + j + offset;
+                    let oracle = ao::corners(padded.face_ao(p, face));
+                    for cv in 0..2 {
+                        for cu in 0..2 {
+                            let u = (i + cu) as f32 / width as f32;
+                            let v = (j + cv) as f32 / height as f32;
+                            let got = ao::interpolated(ao_byte, u, v);
+                            assert!(
+                                (got - f32::from(oracle[(cu + 2 * cv) as usize])).abs() <= 1e-5,
+                                "RigQuad AO mismatch at face={face} p={p:?} ao_byte={ao_byte:#04x} oracle={oracle:?}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        assert!(any_nonzero_ao, "stepped floor-pillar joint must produce concave non-zero corner AO");
+        assert!(any_zero_ao, "open exterior faces must keep exact zero AO");
+    }
+
+    #[test]
+    fn rig_render_source_validates_in_naga_with_ao_light_and_shadows() {
+        let src = render_source();
+        for needle in [
+            "@group(1)",
+            "@group(2)",
+            "@group(3)",
+            "rig_ao_corner",
+            "rig_light_irradiance_3",
+            "sun_shadow_visibility_from_eye",
+            "cloud_shadow_visibility",
+            "aerial_apply",
+        ] {
+            assert!(src.contains(needle), "missing `{needle}` in concatenated rig render_source()");
+        }
+        let module = naga::front::wgsl::parse_str(&src).expect("parse concatenated rig shader");
+        naga::valid::Validator::new(naga::valid::ValidationFlags::all(), naga::valid::Capabilities::empty())
+            .validate(&module)
+            .expect("validate concatenated rig shader in WebGPU core");
+    }
+
+    #[test]
+    fn rig_lod_hysteresis_and_alpine_valley_distance_quad_reduction() {
+        // Hysteresis transition matrix: L0 -> L1 at < 1.2 px, L1 -> L0 at > 1.5 px; L1 <-> L2 at 0.45 / 0.60 px.
+        assert_eq!(select_rig_lod(None, 2.0), RigLod::L0);
+        assert_eq!(select_rig_lod(None, 1.2), RigLod::L0);
+        assert_eq!(select_rig_lod(None, 0.9), RigLod::L1);
+        assert_eq!(select_rig_lod(None, 0.3), RigLod::L2);
+
+        assert_eq!(select_rig_lod(Some(RigLod::L0), 1.25), RigLod::L0);
+        assert_eq!(select_rig_lod(Some(RigLod::L0), 1.19), RigLod::L1);
+        // Inside hysteresis band [0.45, 1.50] stays L1 cleanly without oscillating back to L0.
+        assert_eq!(select_rig_lod(Some(RigLod::L1), 1.20), RigLod::L1);
+        assert_eq!(select_rig_lod(Some(RigLod::L1), 1.49), RigLod::L1);
+        assert_eq!(select_rig_lod(Some(RigLod::L1), 1.51), RigLod::L0);
+        assert_eq!(select_rig_lod(Some(RigLod::L1), 0.44), RigLod::L2);
+        // Inside L2 hysteresis band [0.0, 0.60] stays L2 cleanly.
+        assert_eq!(select_rig_lod(Some(RigLod::L2), 0.46), RigLod::L2);
+        assert_eq!(select_rig_lod(Some(RigLod::L2), 0.59), RigLod::L2);
+        assert_eq!(select_rig_lod(Some(RigLod::L2), 0.61), RigLod::L1);
+
+        // Verify non-finite `+inf` and `NaN` fall back safely to full-resolution L0 (not L2),
+        // while `<= 0.0` / `-inf` map cleanly to L2.
+        for prev in [None, Some(RigLod::L0), Some(RigLod::L1), Some(RigLod::L2)] {
+            assert_eq!(select_rig_lod(prev, f64::INFINITY), RigLod::L0);
+            assert_eq!(select_rig_lod(prev, f64::NAN), RigLod::L0);
+            assert_eq!(select_rig_lod(prev, 0.0), RigLod::L2);
+            assert_eq!(select_rig_lod(prev, f64::NEG_INFINITY), RigLod::L2);
+        }
+
+        // Real `alpine-valley` distance quad reduction: close-up hero (L0) vs far valley (L1/L2).
+        clear_body_mesh_cache();
+        let scene = cav_sim::load("alpine-valley").expect("load alpine-valley");
+        let mut rig_gpu = RigGpu::new();
+        let close_view =
+            RigLodView { pane_id: 1, eye_world: Vec3::new(-18.0, 6.0, 6.0), focal_px: 2600.0, ortho: false };
+        let close_frame = rig_gpu
+            .prepare_cpu_with_lod(
+                &scene,
+                Time::from_seconds(0.5),
+                Vec3::ZERO,
+                None,
+                DrawStyle::Shaded,
+                &[],
+                Some(close_view),
+            )
+            .expect("close prepare")
+            .expect("close frame");
+        let close_stats = rig_gpu.stats();
+        assert!(close_stats.last_frame_lods[0] > 0, "close camera must select L0 trees");
+
+        let far_view = RigLodView {
+            pane_id: 2,
+            eye_world: Vec3::new(0.0, -450.0, 180.0),
+            focal_px: 700.0,
+            ortho: false,
+        };
+        let far_frame = rig_gpu
+            .prepare_cpu_with_lod(
+                &scene,
+                Time::from_seconds(0.5),
+                Vec3::ZERO,
+                None,
+                DrawStyle::Shaded,
+                &[],
+                Some(far_view),
+            )
+            .expect("far prepare")
+            .expect("far frame");
+        let far_stats = rig_gpu.stats();
+        assert_eq!(far_stats.last_frame_batches, 1);
+        assert!(far_stats.last_frame_lods[1] + far_stats.last_frame_lods[2] > 0, "far camera must use L1/L2");
+        assert!(
+            far_frame.total_quads_drawn * 2 < close_frame.total_quads_drawn,
+            "expected > 2x quad reduction at distance: close={}, far={}",
+            close_frame.total_quads_drawn,
+            far_frame.total_quads_drawn
+        );
+    }
+
+    #[test]
+    #[ignore = "paired feat-rig-batch-lighting-sway release CPU benchmark"]
+    fn bench_alpine_valley_rig_batch_and_lod() {
+        clear_body_mesh_cache();
+        let scene = cav_sim::load("alpine-valley").expect("load alpine-valley");
+        let iters = 60usize;
+
+        // 1. Full L0 baseline comparison (same calls as prepare_cpu).
+        let mut gpu_l0 = RigGpu::new();
+        let _ = gpu_l0
+            .prepare_cpu(&scene, Time::from_seconds(0.0), Vec3::ZERO, None, DrawStyle::Shaded, &[])
+            .unwrap()
+            .unwrap();
+        let l0_stats = gpu_l0.stats();
+        let t0 = std::time::Instant::now();
+        let mut sink = 0u64;
+        for i in 0..iters {
+            let f = gpu_l0
+                .prepare_cpu(
+                    &scene,
+                    Time::from_seconds(1.0 + i as f64 * 0.016),
+                    Vec3::ZERO,
+                    None,
+                    DrawStyle::Shaded,
+                    &[],
+                )
+                .unwrap()
+                .unwrap();
+            sink = sink.wrapping_add(f.total_quads_drawn + (f.instances.len() as u64));
+        }
+        let l0_prep_ms = t0.elapsed().as_secs_f64() * 1e3 / iters as f64;
+
+        // 2. Valley overview view (~240 m back, 1080p 45 deg FOV focal_px = 1304 -> triggers L1 at distance).
+        let mut gpu_mid = RigGpu::new();
+        let mid_view = Some(RigLodView {
+            pane_id: 1,
+            eye_world: Vec3::new(-45.0, -240.0, 65.0),
+            focal_px: 1304.0,
+            ortho: false,
+        });
+        let _ = gpu_mid
+            .prepare_cpu_with_lod(
+                &scene,
+                Time::from_seconds(0.0),
+                Vec3::ZERO,
+                None,
+                DrawStyle::Shaded,
+                &[],
+                mid_view,
+            )
+            .unwrap()
+            .unwrap();
+        let mid_stats = gpu_mid.stats();
+        let t1 = std::time::Instant::now();
+        for i in 0..iters {
+            let f = gpu_mid
+                .prepare_cpu_with_lod(
+                    &scene,
+                    Time::from_seconds(1.0 + i as f64 * 0.016),
+                    Vec3::ZERO,
+                    None,
+                    DrawStyle::Shaded,
+                    &[],
+                    mid_view,
+                )
+                .unwrap()
+                .unwrap();
+            sink = sink.wrapping_add(f.total_quads_drawn);
+        }
+        let mid_prep_ms = t1.elapsed().as_secs_f64() * 1e3 / iters as f64;
+
+        // 3. Distant panoramic view (`420 m` back, browser 720p/45 deg focal_px = 869 -> L1/L2).
+        let mut gpu_far = RigGpu::new();
+        let far_view = Some(RigLodView {
+            pane_id: 1,
+            eye_world: Vec3::new(0.0, -420.0, 140.0),
+            focal_px: 869.0,
+            ortho: false,
+        });
+        let _ = gpu_far
+            .prepare_cpu_with_lod(
+                &scene,
+                Time::from_seconds(0.0),
+                Vec3::ZERO,
+                None,
+                DrawStyle::Shaded,
+                &[],
+                far_view,
+            )
+            .unwrap()
+            .unwrap();
+        let far_stats = gpu_far.stats();
+        let t2 = std::time::Instant::now();
+        for i in 0..iters {
+            let f = gpu_far
+                .prepare_cpu_with_lod(
+                    &scene,
+                    Time::from_seconds(1.0 + i as f64 * 0.016),
+                    Vec3::ZERO,
+                    None,
+                    DrawStyle::Shaded,
+                    &[],
+                    far_view,
+                )
+                .unwrap()
+                .unwrap();
+            sink = sink.wrapping_add(f.total_quads_drawn);
+        }
+        let far_prep_ms = t2.elapsed().as_secs_f64() * 1e3 / iters as f64;
+
+        eprintln!(
+            "RIG_BATCH_LOD_BENCH sink={sink}: legacy_mesh_batches={} -> batched_draws={} | \
+             L0: insts={} quads={} prep={l0_prep_ms:.3} ms lods={:?} | \
+             Mid: quads={} prep={mid_prep_ms:.3} ms lods={:?} | \
+             Far: quads={} prep={far_prep_ms:.3} ms lods={:?}",
+            l0_stats.unique_meshes,
+            l0_stats.last_frame_batches,
+            l0_stats.last_frame_instances,
+            l0_stats.last_frame_quads_drawn,
+            l0_stats.last_frame_lods,
+            mid_stats.last_frame_quads_drawn,
+            mid_stats.last_frame_lods,
+            far_stats.last_frame_quads_drawn,
+            far_stats.last_frame_lods,
+        );
+    }
+
+    #[test]
+    fn rig_quad_refs_respects_storage_binding_limit() {
+        let limit_128mib = 128u64 << 20;
+        let max_refs = (limit_128mib / 8) as u32; // 16_777_216 entries
+
+        // Initial small request allocates INITIAL_RIG_QUADS cleanly.
+        assert_eq!(quad_refs_capacity_for_limit(100, 0, limit_128mib).unwrap(), Some(INITIAL_RIG_QUADS));
+        // Already large enough -> None (no reallocation).
+        assert_eq!(
+            quad_refs_capacity_for_limit(INITIAL_RIG_QUADS, INITIAL_RIG_QUADS, limit_128mib).unwrap(),
+            None
+        );
+        // Near-limit request (10M -> next_pot would be 16M == 128 MiB) caps cleanly at max_refs.
+        assert_eq!(
+            quad_refs_capacity_for_limit(10_000_000, INITIAL_RIG_QUADS, limit_128mib).unwrap(),
+            Some(max_refs)
+        );
+        // Non-power-of-two smaller device limit (e.g. 80 MiB = 10M refs): 9M quads caps to 10M rather than doubling to 16M!
+        let limit_80mib = 80u64 << 20;
+        let max_80_refs = (limit_80mib / 8) as u32;
+        assert_eq!(quad_refs_capacity_for_limit(9_000_000, 16_384, limit_80mib).unwrap(), Some(max_80_refs));
+        // Exceeding binding limit returns clean Err instead of allocating invalid buffer.
+        assert!(quad_refs_capacity_for_limit(max_80_refs + 1, 16_384, limit_80mib).is_err());
+    }
+
+    #[test]
+    fn rig_lod_history_is_independent_per_pane_and_survives_non_lod_frames() {
+        clear_body_mesh_cache();
+        let scene = cav_sim::load("alpine-valley").expect("load alpine-valley");
+        let mut rig_gpu = RigGpu::new();
+
+        // Pane 1 starts close (all L0); Pane 2 starts at hysteresis midpoint inside L1 band (~1.35 px:
+        // stays L1 if already L1, else L0 if previously unseen; we first push Pane 2 far to enter L1, then move into 1.35 px!).
+        let pane1_close = RigLodView {
+            pane_id: 101,
+            eye_world: Vec3::new(-18.0, 6.0, 6.0),
+            focal_px: 2600.0,
+            ortho: false,
+        };
+        let pane2_far = RigLodView {
+            pane_id: 202,
+            eye_world: Vec3::new(0.0, -450.0, 180.0),
+            focal_px: 700.0,
+            ortho: false,
+        };
+
+        let _ = rig_gpu
+            .prepare_cpu_with_lod(
+                &scene,
+                Time::from_seconds(0.0),
+                Vec3::ZERO,
+                None,
+                DrawStyle::Shaded,
+                &[],
+                Some(pane1_close),
+            )
+            .unwrap()
+            .unwrap();
+        let p1_lods = rig_gpu.stats().last_frame_lods;
+        assert_eq!(p1_lods[1] + p1_lods[2], 0, "pane 1 close must be 100% L0");
+
+        let _ = rig_gpu
+            .prepare_cpu_with_lod(
+                &scene,
+                Time::from_seconds(0.0),
+                Vec3::ZERO,
+                None,
+                DrawStyle::Shaded,
+                &[],
+                Some(pane2_far),
+            )
+            .unwrap()
+            .unwrap();
+        let p2_lods = rig_gpu.stats().last_frame_lods;
+        assert!(p2_lods[1] + p2_lods[2] > 0, "pane 2 far must select coarse LODs");
+        let p2_hist_before = rig_gpu.lod_history.get(&202).cloned().unwrap();
+
+        // Run both a `Wireframe` frame (`Ok(None)`) and a `complete` / `lod_view = None` `Shaded` frame
+        // (`Ok(Some(_))`, L0): neither may wipe pane 1/2 histories!
+        assert!(
+            rig_gpu
+                .prepare_cpu_with_lod(
+                    &scene,
+                    Time::from_seconds(0.0),
+                    Vec3::ZERO,
+                    None,
+                    DrawStyle::Wireframe,
+                    &[],
+                    None,
+                )
+                .unwrap()
+                .is_none()
+        );
+        let _ = rig_gpu
+            .prepare_cpu_with_lod(
+                &scene,
+                Time::from_seconds(0.0),
+                Vec3::ZERO,
+                None,
+                DrawStyle::Shaded,
+                &[],
+                None,
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            rig_gpu.lod_history.get(&202),
+            Some(&p2_hist_before),
+            "non-LOD draw must preserve pane hysteresis"
+        );
+
+        // Interleave pane 1 close -> must remain all L0 without thrashing from pane 2.
+        let _ = rig_gpu
+            .prepare_cpu_with_lod(
+                &scene,
+                Time::from_seconds(0.1),
+                Vec3::ZERO,
+                None,
+                DrawStyle::Shaded,
+                &[],
+                Some(pane1_close),
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(rig_gpu.stats().last_frame_lods, p1_lods);
+        assert_eq!(rig_gpu.lod_history.get(&202), Some(&p2_hist_before));
     }
 }

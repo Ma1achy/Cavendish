@@ -210,8 +210,14 @@ fn sun_shadow_block_pos(level: u32, p: vec3<f32>) -> vec3<f32> {
 
 // Returns `1.0` when lit by the direct sun, `0.0` when in umbra (fading smoothly to `1.0` over the
 // outer `EDGE_FADE_BLOCKS` of the coarsest volume). `pos` is target-relative metres, `normal` is
-// the unit outward face normal, and `cell_m` is the rendered cell side in metres.
-fn sun_shadow_visibility(pos: vec3<f32>, normal: vec3<f32>, cell_m: f32) -> f32 {
+// the unit outward face normal, `cell_m` is the rendered cell side in metres, and `eye_xyz` is the
+// camera eye in target-relative metres.
+fn sun_shadow_visibility_from_eye(
+    pos: vec3<f32>,
+    normal: vec3<f32>,
+    cell_m: f32,
+    eye_xyz: vec3<f32>,
+) -> f32 {
     if sun_shadow.params.x == 0u || sun_shadow.params.y == 0u {
         return 1.0;
     }
@@ -221,7 +227,7 @@ fn sun_shadow_visibility(pos: vec3<f32>, normal: vec3<f32>, cell_m: f32) -> f32 
     }
     let max_dist = sun_shadow.sun_dir.w;
     if max_dist > 0.0 {
-        let cam_dist = length(pos - w.eye.xyz);
+        let cam_dist = length(pos - eye_xyz);
         if cam_dist >= max_dist {
             return 1.0;
         }
@@ -394,18 +400,4 @@ fn sun_shadow_visibility(pos: vec3<f32>, normal: vec3<f32>, cell_m: f32) -> f32 
         logical_steps = logical_steps + 1u;
     }
     return 1.0;
-}
-
-fn shade_ao_shadowed(base: vec3<f32>, normal: vec3<f32>, occlusion: f32, sun_vis: f32) -> vec3<f32> {
-    if !sun_shadow_is_on() && !cloud_shadow_is_on() && !piece_shadow_is_on() {
-        return shade_ao(base, normal, occlusion);
-    }
-    if w.look.x > 0.0 && w.params.z > 0.5 {
-        let f = ao_factor(clamp(occlusion, 0.0, 3.0));
-        if w.daylight[0].x > 0.5 {
-            return base * daylight_light_shadowed(normal, f, sun_vis);
-        }
-        return base * (0.38 * f + 0.62 * key_light(normal) * sun_vis);
-    }
-    return shade_shadowed(base, normal, sun_vis);
 }

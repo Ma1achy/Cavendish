@@ -60,7 +60,7 @@ pub use renderer::{
     COLOUR_FORMAT, Frame, GpuVramSnapshot, PaneTarget, RenderFrameStats, Renderer, SceneBufferStats,
     decode_png, encode_png, is_float_depth, reversed_z_depth_bias,
 };
-pub use rig::{RigDrawBatch, RigGpuStats, RigInstance};
+pub use rig::{RigDrawBatch, RigGpuStats, RigInstance, RigLod, select_rig_lod};
 pub use scene::{
     BACKGROUND_SRGB, BODY_RADIUS, BODY_SRGB, Drawables, MAX_MARKS, PAPER_SRGB, Part, decimation, drawables,
     drawables_at, mark_step, tower_srgb,

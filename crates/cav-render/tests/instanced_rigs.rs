@@ -157,8 +157,8 @@ fn rig_2_and_3_tree_town_shares_species_meshes_and_material_colours() {
         cold_stats.unique_meshes
     );
     assert_eq!(
-        cold_stats.last_frame_batches, cold_stats.unique_meshes,
-        "batches must match unique active bone meshes"
+        cold_stats.last_frame_batches, 1,
+        "all rig instances must collapse into a single unified draw batch"
     );
     assert!(
         cold_stats.compiled_rig_misses <= 4,
@@ -246,8 +246,8 @@ fn rig_4_quad_arena_reclaims_blocks_cleanly() {
 
 #[test]
 fn rig_5_wgsl_parses_cleanly_in_naga_and_is_listed_in_web() {
-    let source = include_str!("../src/rig.wgsl");
-    let module = naga::front::wgsl::parse_str(source).expect("rig.wgsl failed naga WGSL parse");
+    let source = cav_render::rig::render_source();
+    let module = naga::front::wgsl::parse_str(&source).expect("rig.wgsl failed naga WGSL parse");
     let info =
         naga::valid::Validator::new(naga::valid::ValidationFlags::all(), naga::valid::Capabilities::empty())
             .validate(&module)

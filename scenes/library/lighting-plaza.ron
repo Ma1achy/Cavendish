@@ -185,7 +185,7 @@
                 density: 18.0,
                 colour: "#dc2e73",
                 colour_rule: Some((jitter: 0.14)),
-                sway: Some((kind: Foliage, amplitude_m: 0.05, frequency_hz: 0.45, stiffness: 1.0, wavenumber_rad_per_m: 0.05, flutter_amplitude_m: 0.02, flutter_frequency_hz: 1.8, fade_distance_m: 160.0, height_scale_m: 8.0)),
+                sway: Some((kind: Foliage, amplitude_m: 0.28, frequency_hz: 0.55, stiffness: 1.0, wavenumber_rad_per_m: 0.08, flutter_amplitude_m: 0.045, flutter_frequency_hz: 2.1, fade_distance_m: 200.0, height_scale_m: 6.0)),
             ),
             (
                 label: "flower",
