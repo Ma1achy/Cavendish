@@ -455,6 +455,7 @@ fn gpu_rain4_optional_mie_rainbow_at_antisolar_42_deg() {
         preset: WeatherPreset::Clear,
         visibility_m: 35_000.0,
         ground_fog: None,
+        height_fog: None,
         clouds: cav_sim::weather::CloudWeatherSpec::clear(),
         wind: None,
         precipitation_mm_h: 12.0,

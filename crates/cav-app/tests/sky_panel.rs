@@ -200,3 +200,90 @@ fn weather_only_sky_edit_preserves_scene_solar_while_tod_edit_overrides_it() {
         after_midday.solar
     );
 }
+
+#[test]
+fn sky_panel_visibility_and_height_fog_controls_emit_commands_and_respect_data_look() {
+    let mut rig = SkyRig::new();
+    rig.shell.run("tab sky").unwrap();
+    rig.frames(vec![vec![]]);
+
+    // Data look refuses fog toggle and visibility slider edits.
+    assert!(rig.shell.engine.spec().look.is_data());
+    let fog_toggle_pos = rig.button_pos("sky/fog/toggle");
+    rig.click(fog_toggle_pos);
+    assert_eq!(rig.shell.engine.spec().look, LookSpec::data());
+
+    // Switch to beauty look, then toggle Vertical height fog on.
+    rig.click(rig.button_pos("sky/enable-beauty"));
+    assert!(!rig.shell.engine.spec().look.is_data());
+
+    let fog_toggle_pos = rig.button_pos("sky/fog/toggle");
+    rig.click(fog_toggle_pos);
+    let after_toggle = rig.shell.engine.spec().look.sky_spec.expect("sky_spec set");
+    assert!(after_toggle.weather.height_fog.is_some());
+
+    // Height-fog sliders are now visible and meet HIT size; dragging visibility slider edits
+    // `weather.visibility_m` via `Command::Set { path: "look.sky_spec", .. }`.
+    let vis_rect = rig
+        .shell
+        .layout()
+        .buttons
+        .iter()
+        .find(|(name, _)| name == "sky/fog/visibility")
+        .expect("sky/fog/visibility rect")
+        .1;
+    let start = Pos2::new(vis_rect.right() - 6.0, vis_rect.center().y);
+    let end = Pos2::new(vis_rect.left() + 6.0, vis_rect.center().y);
+    let btn = |pos, pressed| Event::PointerButton {
+        pos,
+        button: PointerButton::Primary,
+        pressed,
+        modifiers: Modifiers::NONE,
+    };
+    rig.frames(vec![
+        vec![Event::PointerMoved(start)],
+        vec![btn(start, true)],
+        vec![Event::PointerMoved(end)],
+        vec![btn(end, false)],
+        vec![],
+    ]);
+
+    let after_vis = rig.shell.engine.spec().look.sky_spec.unwrap();
+    assert!(
+        after_vis.weather.visibility_m < after_toggle.weather.visibility_m,
+        "dragging sky/fog/visibility left must reduce visibility_m (before={}, after={})",
+        after_toggle.weather.visibility_m,
+        after_vis.weather.visibility_m
+    );
+
+    // Dragging `sky/fog/base_alt` edits `height_fog.base_altitude_m`.
+    let base_rect = rig
+        .shell
+        .layout()
+        .buttons
+        .iter()
+        .find(|(name, _)| name == "sky/fog/base_alt")
+        .expect("sky/fog/base_alt rect")
+        .1;
+    let b_start = base_rect.center();
+    let b_end = Pos2::new(base_rect.right() - 4.0, base_rect.center().y);
+    rig.frames(vec![
+        vec![Event::PointerMoved(b_start)],
+        vec![btn(b_start, true)],
+        vec![Event::PointerMoved(b_end)],
+        vec![btn(b_end, false)],
+        vec![],
+    ]);
+    let after_base = rig.shell.engine.spec().look.sky_spec.unwrap();
+    assert!(
+        after_base.weather.height_fog.unwrap().base_altitude_m > 10.0,
+        "dragging sky/fog/base_alt right must raise base_altitude_m, got {:?}",
+        after_base.weather.height_fog
+    );
+
+    // Undo restores prior visibility & fog toggle cleanly (back to initial `None` sky_spec).
+    rig.shell.run("undo").expect("undo base_alt");
+    rig.shell.run("undo").expect("undo visibility");
+    rig.shell.run("undo").expect("undo fog toggle");
+    assert_eq!(rig.shell.engine.spec().look.sky_spec, None);
+}

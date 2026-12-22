@@ -38,6 +38,42 @@ pub const MIN_GROUND_FOG_SCALE_HEIGHT_M: f64 = 10.0;
 /// Maximum allowed ground-fog scale height, metres (`10 000 m`).
 pub const MAX_GROUND_FOG_SCALE_HEIGHT_M: f64 = 10_000.0;
 
+/// Default local height-fog visibility at and below `base_altitude_m`, metres (`1 800 m`).
+pub const DEFAULT_HEIGHT_FOG_VISIBILITY_M: f64 = 1_800.0;
+
+/// Minimum allowed local height-fog visibility, metres (`10 m`).
+pub const MIN_HEIGHT_FOG_VISIBILITY_M: f64 = 10.0;
+
+/// Maximum allowed local height-fog visibility, metres (`100 000 m`).
+pub const MAX_HEIGHT_FOG_VISIBILITY_M: f64 = 100_000.0;
+
+/// Minimum allowed local height-fog base world `z` altitude, metres (`-1 000 m`).
+pub const MIN_HEIGHT_FOG_BASE_ALTITUDE_M: f64 = -1_000.0;
+
+/// Maximum allowed local height-fog base world `z` altitude, metres (`10 000 m`).
+pub const MAX_HEIGHT_FOG_BASE_ALTITUDE_M: f64 = 10_000.0;
+
+/// Default local height-fog exponential scale height above `base_altitude_m`, metres (`35 m`).
+pub const DEFAULT_HEIGHT_FOG_SCALE_HEIGHT_M: f64 = 35.0;
+
+/// Minimum allowed local height-fog scale height, metres (`2 m`).
+pub const MIN_HEIGHT_FOG_SCALE_HEIGHT_M: f64 = 2.0;
+
+/// Maximum allowed local height-fog scale height, metres (`2 000 m`).
+pub const MAX_HEIGHT_FOG_SCALE_HEIGHT_M: f64 = 2_000.0;
+
+/// Default local height-fog maximum opacity cap (`0.85`).
+pub const DEFAULT_HEIGHT_FOG_MAX_OPACITY: f64 = 0.85;
+
+/// Default local height-fog directional solar forward-scattering strength (`0.65`).
+pub const DEFAULT_HEIGHT_FOG_SUN_INSCATTER: f64 = 0.65;
+
+/// Default Cornette–Shanks asymmetry parameter `g` for local height fog (`0.60`).
+pub const DEFAULT_HEIGHT_FOG_ANISOTROPY_G: f64 = 0.60;
+
+/// Maximum Cornette–Shanks asymmetry parameter `g` for local height fog (`0.85`).
+pub const MAX_HEIGHT_FOG_ANISOTROPY_G: f64 = 0.85;
+
 /// Minimum allowed cloud layer base altitude AGL, metres (`10 m`).
 pub const MIN_CLOUD_ALTITUDE_M: f64 = 10.0;
 
@@ -209,6 +245,113 @@ impl Default for GroundFogSpec {
     }
 }
 
+/// Local world-space exponential vertical and horizontal height-fog layer (`atmosphere.md`).
+///
+/// Holds full Koschmieder extinction `sigma_0 = 3.912 / visibility_m` at and below
+/// `base_altitude_m`, decaying exponentially as `sigma(z) = sigma_0 * exp(-(z - base_altitude_m) /
+/// height_scale_m)` above it, with Cornette–Shanks forward solar in-scattering and seamless
+/// sky-horizon coupling.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(default, deny_unknown_fields)]
+pub struct HeightFogSpec {
+    /// Meteorological visibility at and below `base_altitude_m`, metres (`10` to `100 000`).
+    #[schemars(range(min = 10.0, max = 100_000.0), extend("x-unit" = "m"))]
+    pub visibility_m: f64,
+    /// World `z` floor below which the mist layer sits at full density, metres (`-1 000` to `10 000`).
+    #[schemars(range(min = -1_000.0, max = 10_000.0), extend("x-unit" = "m"))]
+    pub base_altitude_m: f64,
+    /// Exponential vertical falloff scale height above `base_altitude_m`, metres (`2` to `2 000`).
+    #[schemars(range(min = 2.0, max = 2_000.0), extend("x-unit" = "m"))]
+    pub height_scale_m: f64,
+    /// Maximum fog opacity cap in `[0, 1]` so distant peaks keep a soft atmospheric silhouette.
+    #[schemars(range(min = 0.0, max = 1.0), extend("x-unit" = "1"))]
+    pub max_opacity: f64,
+    /// Directional forward solar/lunar in-scattering strength in `[0, 1]`.
+    #[schemars(range(min = 0.0, max = 1.0), extend("x-unit" = "1"))]
+    pub sun_inscatter: f64,
+    /// Cornette–Shanks forward-scattering asymmetry parameter `g` in `[0, 0.85]`.
+    #[schemars(range(min = 0.0, max = 0.85), extend("x-unit" = "1"))]
+    pub anisotropy_g: f64,
+}
+
+impl Default for HeightFogSpec {
+    fn default() -> Self {
+        Self {
+            visibility_m: DEFAULT_HEIGHT_FOG_VISIBILITY_M,
+            base_altitude_m: 0.0,
+            height_scale_m: DEFAULT_HEIGHT_FOG_SCALE_HEIGHT_M,
+            max_opacity: DEFAULT_HEIGHT_FOG_MAX_OPACITY,
+            sun_inscatter: DEFAULT_HEIGHT_FOG_SUN_INSCATTER,
+            anisotropy_g: DEFAULT_HEIGHT_FOG_ANISOTROPY_G,
+        }
+    }
+}
+
+impl HeightFogSpec {
+    /// Koschmieder base extinction `sigma_0 = 3.912 / visibility_m` (`m⁻¹`), or `0.0` when inactive.
+    #[must_use]
+    pub fn sigma0(&self) -> f64 {
+        if !(self.visibility_m.is_finite()
+            && self.visibility_m > 0.0
+            && self.max_opacity.is_finite()
+            && self.max_opacity > 0.0)
+        {
+            return 0.0;
+        }
+        cav_core::atmosphere::KOSCHMIEDER_CONSTANT / self.visibility_m
+    }
+
+    /// Validates all height-fog fields under path prefix `at`.
+    fn validate(&self, at: &str) -> Result<(), SpecError> {
+        if !(self.visibility_m.is_finite()
+            && (MIN_HEIGHT_FOG_VISIBILITY_M..=MAX_HEIGHT_FOG_VISIBILITY_M).contains(&self.visibility_m))
+        {
+            return Err(SpecError(format!(
+                "{at}.visibility_m: {} must be finite and in [{MIN_HEIGHT_FOG_VISIBILITY_M}, {MAX_HEIGHT_FOG_VISIBILITY_M}] m",
+                self.visibility_m
+            )));
+        }
+        if !(self.base_altitude_m.is_finite()
+            && (MIN_HEIGHT_FOG_BASE_ALTITUDE_M..=MAX_HEIGHT_FOG_BASE_ALTITUDE_M)
+                .contains(&self.base_altitude_m))
+        {
+            return Err(SpecError(format!(
+                "{at}.base_altitude_m: {} must be finite and in [{MIN_HEIGHT_FOG_BASE_ALTITUDE_M}, {MAX_HEIGHT_FOG_BASE_ALTITUDE_M}] m",
+                self.base_altitude_m
+            )));
+        }
+        if !(self.height_scale_m.is_finite()
+            && (MIN_HEIGHT_FOG_SCALE_HEIGHT_M..=MAX_HEIGHT_FOG_SCALE_HEIGHT_M).contains(&self.height_scale_m))
+        {
+            return Err(SpecError(format!(
+                "{at}.height_scale_m: {} must be finite and in [{MIN_HEIGHT_FOG_SCALE_HEIGHT_M}, {MAX_HEIGHT_FOG_SCALE_HEIGHT_M}] m",
+                self.height_scale_m
+            )));
+        }
+        if !(self.max_opacity.is_finite() && (0.0..=1.0).contains(&self.max_opacity)) {
+            return Err(SpecError(format!(
+                "{at}.max_opacity: {} must be finite and in [0, 1]",
+                self.max_opacity
+            )));
+        }
+        if !(self.sun_inscatter.is_finite() && (0.0..=1.0).contains(&self.sun_inscatter)) {
+            return Err(SpecError(format!(
+                "{at}.sun_inscatter: {} must be finite and in [0, 1]",
+                self.sun_inscatter
+            )));
+        }
+        if !(self.anisotropy_g.is_finite()
+            && (0.0..=MAX_HEIGHT_FOG_ANISOTROPY_G).contains(&self.anisotropy_g))
+        {
+            return Err(SpecError(format!(
+                "{at}.anisotropy_g: {} must be finite and in [0, {MAX_HEIGHT_FOG_ANISOTROPY_G}]",
+                self.anisotropy_g
+            )));
+        }
+        Ok(())
+    }
+}
+
 /// Cloud-layer fields inside [`WeatherSpec`] (`atmosphere.md` §7).
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(default, deny_unknown_fields)]
@@ -334,6 +477,9 @@ pub struct WeatherSpec {
     pub visibility_m: f64,
     /// Optional shallow exponential ground-fog profile (`None` in clear/hazy/overcast/storm).
     pub ground_fog: Option<GroundFogSpec>,
+    /// Optional local world-space exponential vertical and horizontal height-fog layer (`None` on
+    /// all canonical presets so existing atmosphere LUTs stay bit-identical).
+    pub height_fog: Option<HeightFogSpec>,
     /// Cloud layer coverage, type, altitude bounds, and wind scale.
     pub clouds: CloudWeatherSpec,
     /// Optional synoptic `10 m` wind driving cloud advection and Ekman shear (falls back to
@@ -364,6 +510,7 @@ impl WeatherSpec {
             preset: WeatherPreset::Clear,
             visibility_m: 50_000.0,
             ground_fog: None,
+            height_fog: None,
             clouds: CloudWeatherSpec::clear(),
             wind: None,
             precipitation_mm_h: 0.0,
@@ -379,6 +526,7 @@ impl WeatherSpec {
             preset: WeatherPreset::FairWeatherCumulus,
             visibility_m: 50_000.0,
             ground_fog: None,
+            height_fog: None,
             clouds: CloudWeatherSpec::for_kind(CloudKind::Cumulus, 0.45, 1.0),
             wind: Some(WeatherWindSpec { direction: [1.0, 0.0], speed_m_s: 5.2 }),
             precipitation_mm_h: 0.0,
@@ -394,6 +542,7 @@ impl WeatherSpec {
             preset: WeatherPreset::Hazy,
             visibility_m: 15_000.0,
             ground_fog: None,
+            height_fog: None,
             clouds: CloudWeatherSpec::for_kind(CloudKind::Cirrus, 0.20, 1.0),
             wind: None,
             precipitation_mm_h: 0.0,
@@ -409,6 +558,7 @@ impl WeatherSpec {
             preset: WeatherPreset::Overcast,
             visibility_m: 18_000.0,
             ground_fog: None,
+            height_fog: None,
             clouds: CloudWeatherSpec::for_kind(CloudKind::Stratus, 1.0, 1.0),
             wind: Some(WeatherWindSpec { direction: [1.0, 0.0], speed_m_s: 5.8 }),
             precipitation_mm_h: 0.0,
@@ -428,6 +578,7 @@ impl WeatherSpec {
                 height_scale_m: DEFAULT_GROUND_FOG_SCALE_HEIGHT_M,
                 visibility_m: DEFAULT_GROUND_FOG_VISIBILITY_M,
             }),
+            height_fog: None,
             clouds: CloudWeatherSpec::clear(),
             wind: None,
             precipitation_mm_h: 0.0,
@@ -444,6 +595,7 @@ impl WeatherSpec {
             preset: WeatherPreset::Storm,
             visibility_m: 10_000.0,
             ground_fog: None,
+            height_fog: None,
             clouds: CloudWeatherSpec::for_kind(CloudKind::Cumulonimbus, 0.85, 1.4),
             wind: Some(WeatherWindSpec { direction: [1.0, 0.0], speed_m_s: 10.4 }),
             precipitation_mm_h: 18.0,
@@ -581,6 +733,12 @@ impl WeatherSpec {
                 out.push_str(", rainbow");
             }
         }
+        if let Some(hf) = self.height_fog
+            && hf.max_opacity > 0.0
+        {
+            use std::fmt::Write;
+            let _ = write!(out, ", mist {:.0} m", hf.visibility_m);
+        }
         out
     }
 
@@ -616,6 +774,9 @@ impl WeatherSpec {
                     fog.visibility_m
                 )));
             }
+        }
+        if let Some(hf) = &self.height_fog {
+            hf.validate(&format!("{at}.height_fog"))?;
         }
         if !(self.clouds.coverage.is_finite() && (0.0..=1.0).contains(&self.clouds.coverage)) {
             return Err(SpecError(format!(
@@ -859,5 +1020,51 @@ mod tests {
         let analytic = cav_core::rain::marshall_palmer_extinction_analytic_per_m(storm.precipitation_mm_h);
         let rel_err = (added - analytic).abs() / analytic;
         assert!(rel_err <= 0.15, "added rain ext {added:.6e} vs MP {analytic:.6e} ({:.2}%)", rel_err * 100.0);
+    }
+
+    #[test]
+    fn height_fog_spec_ron_round_trip_backwards_compat_and_refusals() {
+        // Backwards compatibility: omitting `height_fog` decodes to `None`.
+        let legacy_ron = "(preset: Clear, visibility_m: 50000.0, ground_fog: None)";
+        let decoded: WeatherSpec = ron::from_str(legacy_ron).expect("legacy RON without height_fog");
+        assert_eq!(decoded.height_fog, None);
+
+        // Full RON & JSON round-trip when `height_fog` is active.
+        let misty = WeatherSpec {
+            height_fog: Some(HeightFogSpec {
+                visibility_m: 1_800.0,
+                base_altitude_m: 10.0,
+                height_scale_m: 28.0,
+                max_opacity: 0.48,
+                sun_inscatter: 0.72,
+                anisotropy_g: 0.62,
+            }),
+            ..WeatherSpec::fair_weather_cumulus()
+        };
+        misty.validate("look.weather").expect("misty validates");
+        assert!(misty.badge().contains("mist 1800 m"));
+        let ron_text = ron::to_string(&misty).expect("RON encode");
+        assert_eq!(ron::from_str::<WeatherSpec>(&ron_text).expect("RON decode"), misty);
+        let json_text = serde_json::to_string(&misty).expect("JSON encode");
+        assert_eq!(serde_json::from_str::<WeatherSpec>(&json_text).expect("JSON decode"), misty);
+
+        // Unknown field refused by `deny_unknown_fields`.
+        assert!(ron::from_str::<HeightFogSpec>("(density: 0.01)").is_err());
+
+        // Out-of-range and non-finite bounds refused with field path.
+        let def = HeightFogSpec::default();
+        for (hf, expected) in [
+            (HeightFogSpec { visibility_m: 5.0, ..def }, "look.weather.height_fog.visibility_m"),
+            (HeightFogSpec { visibility_m: f64::NAN, ..def }, "look.weather.height_fog.visibility_m"),
+            (HeightFogSpec { base_altitude_m: -2_000.0, ..def }, "look.weather.height_fog.base_altitude_m"),
+            (HeightFogSpec { height_scale_m: 1.0, ..def }, "look.weather.height_fog.height_scale_m"),
+            (HeightFogSpec { max_opacity: 1.2, ..def }, "look.weather.height_fog.max_opacity"),
+            (HeightFogSpec { sun_inscatter: -0.1, ..def }, "look.weather.height_fog.sun_inscatter"),
+            (HeightFogSpec { anisotropy_g: 0.95, ..def }, "look.weather.height_fog.anisotropy_g"),
+        ] {
+            let w = WeatherSpec { height_fog: Some(hf), ..WeatherSpec::clear() };
+            let err = w.validate("look.weather").expect_err("must refuse invalid height_fog");
+            assert!(err.0.contains(expected), "expected `{expected}` in `{}`", err.0);
+        }
     }
 }

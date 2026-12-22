@@ -13,6 +13,7 @@
 
 const AERIAL_LUT_SIDE: u32 = 32u;
 const AERIAL_TRANS_STEPS: u32 = 4u;
+const AERIAL_HF_PI: f32 = 3.14159265358979323846;
 
 struct AerialUniform {
     // [inv_width, inv_height, on (1 = active, 0 = off), lut_radiance_scale (pi * exposure_scale)]
@@ -27,6 +28,16 @@ struct AerialUniform {
     ozone: vec4<f32>,
     // [inv_ozone_half_width_m, fault (1 = mirror horizontal froxel u), 0.0, 0.0]
     extra: vec4<f32>,
+    // [sigma0 (1/m), base_altitude_m, inv_scale_height (1/m), max_opacity]
+    height_fog0: vec4<f32>,
+    // [eye_world_z (m), sun_inscatter (0..1), anisotropy_g (0..0.85), 0.0]
+    height_fog1: vec4<f32>,
+    // [amb.r, amb.g, amb.b, 0.0]
+    height_fog_ambient: vec4<f32>,
+    // [sun.r, sun.g, sun.b, 0.0]
+    height_fog_sun: vec4<f32>,
+    // [sun_dir.x, sun_dir.y, sun_dir.z, 0.0]
+    height_fog_sun_dir: vec4<f32>,
 };
 
 @group(2) @binding(0) var<uniform> aerial: AerialUniform;
@@ -106,4 +117,88 @@ fn aerial_inscatter(u: f32, v: f32, distance_m: f32) -> vec3<f32> {
         raw = a * (1.0 - fz) + b * fz;
     }
     return max(raw, vec3<f32>(0.0)) * aerial.viewport.w;
+}
+
+fn height_fog_is_on() -> bool {
+    return aerial.height_fog0.x > 0.0 && aerial.height_fog0.w > 0.0;
+}
+
+fn height_fog_above_tau(sigma0: f32, inv_h: f32, h_a: f32, h_b: f32, seg_len: f32) -> f32 {
+    if seg_len <= 0.0 || sigma0 <= 0.0 {
+        return 0.0;
+    }
+    let h_lo = max(min(h_a, h_b), 0.0);
+    let delta = abs(h_b - h_a) * inv_h;
+    var phi = 1.0;
+    if delta < 1.0e-2 {
+        phi = 1.0 - delta * (0.5 - delta * ((1.0 / 6.0) - delta * (1.0 / 24.0)));
+    } else {
+        phi = (1.0 - exp(-delta)) / delta;
+    }
+    return sigma0 * seg_len * exp(-h_lo * inv_h) * phi;
+}
+
+fn height_fog_optical_depth(z0: f32, dir_z: f32, distance_m: f32) -> f32 {
+    let d = max(distance_m, 0.0);
+    let sigma0 = aerial.height_fog0.x;
+    if d <= 0.0 || sigma0 <= 0.0 {
+        return 0.0;
+    }
+    let base_z = aerial.height_fog0.y;
+    let inv_h = aerial.height_fog0.z;
+    let h_a = z0 - base_z;
+    let h_b = h_a + d * dir_z;
+    if h_a <= 0.0 && h_b <= 0.0 {
+        return sigma0 * d;
+    }
+    if h_a >= 0.0 && h_b >= 0.0 {
+        return height_fog_above_tau(sigma0, inv_h, h_a, h_b, d);
+    }
+    let abs_a = abs(h_a);
+    let abs_b = abs(h_b);
+    let denom = abs_a + abs_b;
+    let frac = select(0.5, clamp(abs_a / denom, 0.0, 1.0), denom > 1.0e-6);
+    let l1 = frac * d;
+    let l2 = d - l1;
+    if h_a < 0.0 {
+        return sigma0 * l1 + height_fog_above_tau(sigma0, inv_h, 0.0, max(h_b, 0.0), l2);
+    }
+    return height_fog_above_tau(sigma0, inv_h, max(h_a, 0.0), 0.0, l1) + sigma0 * l2;
+}
+
+fn height_fog_transmittance(z0: f32, dir_z: f32, distance_m: f32) -> f32 {
+    let tau = height_fog_optical_depth(z0, dir_z, distance_m);
+    return max(exp(-tau), 1.0 - clamp(aerial.height_fog0.w, 0.0, 1.0));
+}
+
+fn height_fog_phase_cs(cos_theta: f32, g: f32) -> f32 {
+    let g2 = g * g;
+    let base = max(1.0 + g2 - 2.0 * g * cos_theta, 1.0e-6);
+    return (3.0 / (8.0 * AERIAL_HF_PI)) * ((1.0 - g2) * (1.0 + cos_theta * cos_theta))
+        / ((2.0 + g2) * base * sqrt(base));
+}
+
+fn height_fog_colour(dir: vec3<f32>) -> vec3<f32> {
+    let cos_theta = clamp(dot(dir, aerial.height_fog_sun_dir.xyz), -1.0, 1.0);
+    let phase = height_fog_phase_cs(cos_theta, aerial.height_fog1.z);
+    let sun_w = aerial.height_fog1.y * 0.5 * AERIAL_HF_PI * phase;
+    return aerial.height_fog_ambient.xyz + aerial.height_fog_sun.xyz * sun_w;
+}
+
+fn aerial_apply_height_fog(colour: vec3<f32>, dir: vec3<f32>, z0: f32, distance_m: f32) -> vec3<f32> {
+    let t_fog = height_fog_transmittance(z0, dir.z, distance_m);
+    let fog_col = height_fog_colour(dir);
+    return colour * t_fog + fog_col * (1.0 - t_fog);
+}
+
+fn aerial_apply_height_fog_premul(
+    colour_premul: vec3<f32>,
+    coverage: f32,
+    dir: vec3<f32>,
+    z0: f32,
+    distance_m: f32,
+) -> vec3<f32> {
+    let t_fog = height_fog_transmittance(z0, dir.z, distance_m);
+    let fog_col = height_fog_colour(dir);
+    return colour_premul * t_fog + fog_col * ((1.0 - t_fog) * coverage);
 }

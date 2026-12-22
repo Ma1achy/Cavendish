@@ -69,6 +69,15 @@ fn fs_clouds_march(@builtin(position) clip: vec4<f32>) -> @location(0) vec4<f32>
         }
         let l_air = aerial_inscatter(u_air, v_px, hit.d_cloud);
         l_out = l_out * t_air + l_air * (1.0 - hit.t_beam);
+        if height_fog_is_on() {
+            l_out = aerial_apply_height_fog_premul(
+                l_out,
+                1.0 - hit.t_beam,
+                rd,
+                aerial.height_fog1.x + ro_rel.z,
+                hit.d_cloud,
+            );
+        }
     }
 
     return vec4<f32>(hdr_cap_rgb(max(l_out, vec3<f32>(0.0))), hit.t_beam);
