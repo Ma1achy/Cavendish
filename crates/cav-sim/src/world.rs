@@ -606,16 +606,15 @@ impl World {
             })
             .collect();
         let generator = spec.recipe.as_ref().and_then(|r| r.generator().ok());
-        let recipe_layers = spec.recipe.as_ref().map(|r| r.recipe().layers);
         let base_plane_z = match spec.base {
             BaseSpec::Plane { surface, .. } => Some(surface),
             _ => None,
         };
         let prefab_index =
             prefab::build_world_prefab_index(&spec.prefabs, &spec.instances, &spec.materials, |x, y| {
-                if let (Some(gen_ref), Some(layers)) = (&generator, &recipe_layers) {
-                    for (layer, solid) in layers.iter().zip(gen_ref.solids()) {
-                        if let CoreLayer::HeightField { lo, hi, .. } = layer
+                if let Some(gen_ref) = &generator {
+                    for solid in gen_ref.solids() {
+                        if let CoreLayer::HeightField { lo, hi, .. } = solid.layer()
                             && x >= lo[0]
                             && x <= hi[0]
                             && y >= lo[1]
