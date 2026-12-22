@@ -279,6 +279,9 @@ pub struct LiveRun {
     /// allowance ran out before they were made): 0 when the cut is the rule's. The caller asks
     /// again while this is not 0.
     pub provisional: u64,
+    /// Exact unknown `level > 0` nodes (`(level, key)`) whose missing `E` affected this cut, in
+    /// coarsest-first query order (`provisional == provisional_nodes.len() as u64`).
+    pub provisional_nodes: Vec<NodeKey>,
     /// How many coarse bricks this call built (at most the allowance, unless one node's build
     /// itself made others: the pyramid under it is made once and kept for the batch).
     pub built: u64,
@@ -404,6 +407,9 @@ pub struct LiveCut {
     /// What the call in progress may still build.
     allowance: Cell<u64>,
     built: Cell<u64>,
+    /// Unknown `level > 0` nodes queried via [`CutSource::info`] when `allowance == 0` during the
+    /// current `select_with_app` pass.
+    provisional_misses: RefCell<Vec<NodeKey>>,
     /// The most the pyramid may hold during a call ([`MAX_BRICKS_IN_A_BATCH`]; a test lowers it).
     bound: Cell<usize>,
     /// The most bricks the pyramid has held, after a build (the memory's high-water mark).
@@ -473,6 +479,7 @@ impl LiveCut {
             failed: Cell::new(0),
             allowance: Cell::new(0),
             built: Cell::new(0),
+            provisional_misses: RefCell::default(),
             bound: Cell::new(MAX_BRICKS_IN_A_BATCH),
             held_most: Cell::new(0),
             sink: None,
@@ -636,6 +643,7 @@ impl LiveCut {
                 }
                 self.allowance.set(0);
                 self.built.set(0);
+                self.provisional_misses.borrow_mut().clear();
                 let probe = super::cut::select_with_app(
                     self,
                     view,
@@ -645,31 +653,23 @@ impl LiveCut {
                     options,
                     state,
                 );
-                let pending: Vec<NodeKey> = {
-                    let memo = self.memo.borrow();
-                    probe
-                        .cut
-                        .drawn
-                        .iter()
-                        .copied()
-                        .filter(|&(level, key)| level > 0 && !memo.contains_key(&(level, key)))
-                        .filter(|&(level, key)| self.world.reaches_brick(level, key))
-                        .take(left as usize)
-                        .collect()
-                };
+                let all_provisional = self.collect_provisional(&probe.cut);
+                let pending: Vec<NodeKey> = all_provisional.iter().copied().take(left as usize).collect();
                 if pending.is_empty() {
-                    let provisional = self.count_provisional(&probe.cut);
+                    let provisional = all_provisional.len() as u64;
                     self.trim_cache(provisional == 0);
                     return LiveRun {
                         cut: probe.cut,
                         tau_app_eff_milli: probe.tau_app_eff_milli,
                         provisional,
+                        provisional_nodes: all_provisional,
                         built: total_built,
                     };
                 }
                 if pending.len() == 1 {
                     self.allowance.set(left);
                     self.built.set(0);
+                    self.provisional_misses.borrow_mut().clear();
                     let app_cut = super::cut::select_with_app(
                         self,
                         view,
@@ -684,12 +684,14 @@ impl LiveCut {
                     total_built += built;
                     left = left.saturating_sub(built);
                     if built == 0 || left == 0 {
-                        let provisional = self.count_provisional(&app_cut.cut);
+                        let provisional_nodes = self.collect_provisional(&app_cut.cut);
+                        let provisional = provisional_nodes.len() as u64;
                         self.trim_cache(provisional == 0);
                         return LiveRun {
                             cut: app_cut.cut,
                             tau_app_eff_milli: app_cut.tau_app_eff_milli,
                             provisional,
+                            provisional_nodes,
                             built: total_built,
                         };
                     }
@@ -704,6 +706,7 @@ impl LiveCut {
             }
             self.allowance.set(0);
             self.built.set(0);
+            self.provisional_misses.borrow_mut().clear();
             let app_cut = super::cut::select_with_app(
                 self,
                 view,
@@ -713,17 +716,20 @@ impl LiveCut {
                 options,
                 state,
             );
-            let provisional = self.count_provisional(&app_cut.cut);
+            let provisional_nodes = self.collect_provisional(&app_cut.cut);
+            let provisional = provisional_nodes.len() as u64;
             self.trim_cache(provisional == 0);
             return LiveRun {
                 cut: app_cut.cut,
                 tau_app_eff_milli: app_cut.tau_app_eff_milli,
                 provisional,
+                provisional_nodes,
                 built: total_built,
             };
         }
         self.allowance.set(allowance);
         self.built.set(0);
+        self.provisional_misses.borrow_mut().clear();
         let app_cut = super::cut::select_with_app(
             self,
             view,
@@ -734,37 +740,33 @@ impl LiveCut {
             state,
         );
         self.allowance.set(0);
-        let provisional = self.count_provisional(&app_cut.cut);
+        let provisional_nodes = self.collect_provisional(&app_cut.cut);
+        let provisional = provisional_nodes.len() as u64;
         self.trim_cache(provisional == 0);
         LiveRun {
             cut: app_cut.cut,
             tau_app_eff_milli: app_cut.tau_app_eff_milli,
             provisional,
+            provisional_nodes,
             built: self.built.get(),
         }
     }
 
-    fn count_provisional(&self, cut: &Cut) -> u64 {
+    fn collect_provisional(&self, cut: &Cut) -> Vec<NodeKey> {
         let memo = self.memo.borrow();
-        let mut unseen_anc = HashSet::with_hasher(FxBuildHasher);
-        let mut count = 0u64;
-        for &(level, key) in &cut.drawn {
-            if level > 0 && !memo.contains_key(&(level, key)) && self.world.reaches_brick(level, key) {
-                count += 1;
-            }
-            // If `balance` split an unknown coarse ancestor while its children are drawn (or
-            // already memoized), that ancestor must still be built before the cut is rule-exact.
-            for anc_l in (level + 1)..=self.top {
-                let anc = (anc_l, super::clipmap::ancestor(level, key, anc_l));
-                if !memo.contains_key(&anc)
-                    && self.world.reaches_brick(anc.0, anc.1)
-                    && unseen_anc.insert(anc)
-                {
-                    count += 1;
-                }
+        let misses = self.provisional_misses.borrow();
+        let mut out = Vec::with_capacity(misses.len().min(64));
+        let mut seen = HashSet::with_hasher(FxBuildHasher);
+        for &(level, key) in misses.iter().chain(cut.drawn.iter()) {
+            if level > 0
+                && !memo.contains_key(&(level, key))
+                && self.world.reaches_brick(level, key)
+                && seen.insert((level, key))
+            {
+                out.push((level, key));
             }
         }
-        count
+        out
     }
 
     fn trim_cache(&self, settled: bool) {
@@ -1010,6 +1012,7 @@ impl CutSource for LiveCut {
         let left = self.allowance.get();
         if left == 0 {
             // Not known and not to be made now: drawn as it is, asked again later (not kept).
+            self.provisional_misses.borrow_mut().push((level, key));
             return NodeInfo { empty: false, error: 0, cost: 1 };
         }
         self.allowance.set(left - 1);

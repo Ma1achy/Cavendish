@@ -84,6 +84,7 @@ struct PaneCut {
     held: usize,
     gpu_ready: GpuReady,
     provisional: u64,
+    provisional_nodes: Vec<Entry>,
     limited: bool,
     fast_forward_unattached: bool,
     fast_forward_cache: Option<(HandoverOptions, Handover, u64)>,
@@ -110,6 +111,7 @@ impl Default for PaneCut {
             held: 0,
             gpu_ready: GpuReady::new(),
             provisional: 0,
+            provisional_nodes: Vec::new(),
             limited: false,
             fast_forward_unattached: false,
             fast_forward_cache: None,
@@ -396,6 +398,7 @@ impl PaneCuts {
         slot.list = list;
         slot.needed = needed;
         slot.provisional = run.provisional;
+        slot.provisional_nodes = if run.provisional == 0 { Vec::new() } else { run.provisional_nodes };
         slot.limited = run.cut.limited;
         slot.last_refresh_key = None;
         if payload_changed {
@@ -473,6 +476,7 @@ impl PaneCuts {
                 // Nothing could be made (a node over its caps): what is left is drawn as it is.
                 for p in &mut self.panes {
                     p.provisional = 0;
+                    p.provisional_nodes.clear();
                 }
                 break;
             }
@@ -514,18 +518,16 @@ impl PaneCuts {
         self.panes.iter().map(|p| p.provisional).sum()
     }
 
-    /// Collects up to `cap` distinct unknown `level > 0` nodes (including any unknown strict
-    /// ancestors forced open by 2:1 balance) across active panes, round-robin starting at
-    /// `self.next_pane`.
+    /// Collects up to `cap` distinct unknown `level > 0` nodes recorded by `LiveCut` during cut
+    /// selection (coarsest-first) across active panes, round-robin starting at `self.next_pane`.
     #[must_use]
     pub(super) fn provisional_nodes(&mut self, cap: usize) -> Vec<Entry> {
-        let (Some(live), Some(world)) = (&self.live, &self.world) else {
+        let Some(live) = &self.live else {
             return Vec::new();
         };
         if cap == 0 || self.panes.is_empty() || self.provisional() == 0 {
             return Vec::new();
         }
-        let top = live.top_level();
         let count = self.panes.len();
         let start = self.next_pane % count;
         let mut cursors = vec![0usize; count];
@@ -542,34 +544,13 @@ impl PaneCuts {
                 if slot.provisional == 0 {
                     continue;
                 }
-                let list = &slot.list;
+                let list = &slot.provisional_nodes;
                 let cur = &mut cursors[pane];
-                while *cur < list.len() && out.len() < cap {
+                while *cur < list.len() {
                     let entry = list[*cur];
                     *cur += 1;
-                    let mut pushed = false;
-                    // Enqueue unknown strict ancestors coarsest-first so `balance`-split
-                    // parents are resolved before their children.
-                    for anc_l in ((entry.0 + 1).max(1)..=top).rev() {
-                        let anc = (anc_l, cav_sim::world::clipmap::ancestor(entry.0, entry.1, anc_l));
-                        if !live.is_known(anc) && world.reaches_brick(anc.0, anc.1) && seen.insert(anc) {
-                            out.push(anc);
-                            pushed = true;
-                            if out.len() >= cap {
-                                break;
-                            }
-                        }
-                    }
-                    if out.len() < cap
-                        && entry.0 > 0
-                        && !live.is_known(entry)
-                        && world.reaches_brick(entry.0, entry.1)
-                        && seen.insert(entry)
-                    {
+                    if !live.is_known(entry) && seen.insert(entry) {
                         out.push(entry);
-                        pushed = true;
-                    }
-                    if pushed {
                         any_in_pass = true;
                         break;
                     }
