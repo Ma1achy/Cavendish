@@ -634,10 +634,16 @@ impl SunShadowWindows {
         let (mut idx, mut self_block, mut t_max) = init_dda(k, p_cur);
         let mut t_blocks = 0.0f32;
         let mut level_steps = 0u32;
+        let mut logical_steps = 0u32;
+        let mut loop_iters = 0u32;
         let max_steps = uniform.params[1].min(MAX_SUN_SHADOW_STEPS);
         let max_level_steps = uniform.params[2];
 
-        for iter in 0..max_steps {
+        for _ in 0..MAX_SUN_SHADOW_STEPS {
+            if logical_steps >= max_steps {
+                break;
+            }
+            loop_iters += 1;
             let out_of_bounds = idx.iter().any(|&v| !(0..256).contains(&v));
             let mut skipped_macro = false;
             if !out_of_bounds {
@@ -683,8 +689,11 @@ impl SunShadowWindows {
                         t_exit,
                         tie_eps,
                     );
-                    let s_sum = (sx + sy + sz) as u32;
-                    if (iter + s_sum <= max_steps) && (k == 2 || level_steps + s_sum <= max_level_steps) {
+                    let dda_steps = macro_dda_steps([sx, sy, sz], t_max, inv_dir, tie_eps);
+                    if dda_steps > 0
+                        && (logical_steps + dda_steps <= max_steps)
+                        && (k == 2 || level_steps + dda_steps <= max_level_steps)
+                    {
                         if sx > 0 {
                             idx[0] += step_dir[0] * sx;
                             t_max[0] += (sx as f32) * inv_dir[0];
@@ -698,7 +707,8 @@ impl SunShadowWindows {
                             t_max[2] += (sz as f32) * inv_dir[2];
                         }
                         t_blocks = t_exit;
-                        level_steps += 1;
+                        level_steps += dda_steps;
+                        logical_steps += dda_steps;
                         skipped_macro = true;
                     }
                 }
@@ -708,7 +718,7 @@ impl SunShadowWindows {
                         + (idx[2] - self_block[2]) as f32 * normal[2];
                     let skip_self = !zero_offset && along_normal <= 0.5;
                     if !skip_self && occ_get(k, idx, toroid) {
-                        return (1.0 - edge_fade, iter + 1);
+                        return (1.0 - edge_fade, loop_iters);
                     }
                 }
             }
@@ -718,7 +728,7 @@ impl SunShadowWindows {
             if out_of_bounds || (k < 2 && level_steps >= max_level_steps) {
                 k += 1;
                 if k >= SUN_SHADOW_LEVELS {
-                    return (1.0, iter + 1);
+                    return (1.0, loop_iters);
                 }
                 let adv = t_blocks * block_m + 0.02 * block_m;
                 p_cur = [p_cur[0] + dir[0] * adv, p_cur[1] + dir[1] * adv, p_cur[2] + dir[2] * adv];
@@ -727,6 +737,7 @@ impl SunShadowWindows {
                 (idx, self_block, t_max) = init_dda(k, p_cur);
                 t_blocks = 0.0;
                 level_steps = 0;
+                logical_steps += 1;
                 continue;
             }
             let t_next = t_max[0].min(t_max[1]).min(t_max[2]);
@@ -739,9 +750,76 @@ impl SunShadowWindows {
             }
             t_blocks = t_next;
             level_steps += 1;
+            logical_steps += 1;
         }
-        (1.0, max_steps)
+        (1.0, loop_iters)
     }
+}
+
+fn macro_pair_ties(sa: i32, ta: f32, da: f32, sb: i32, tb: f32, db: f32, tie_eps: f32) -> i32 {
+    if sa <= 0 || sb <= 0 {
+        return 0;
+    }
+    if (ta - tb).abs() <= tie_eps && (da - db).abs() * (sa.max(sb) as f32) <= tie_eps {
+        return sa.min(sb);
+    }
+    let mut ties = 0;
+    for i in 0..sa {
+        let t = ta + (i as f32) * da;
+        let j = ((t - tb) / db).round() as i32;
+        if j >= 0 && j < sb && (t - (tb + (j as f32) * db)).abs() <= tie_eps {
+            ties += 1;
+        }
+    }
+    ties
+}
+
+fn macro_yz_extra_ties(s: [i32; 3], t_max: [f32; 3], inv_dir: [f32; 3], tie_eps: f32) -> i32 {
+    let [sx, sy, sz] = s;
+    if sy <= 0 || sz <= 0 {
+        return 0;
+    }
+    if sx > 0
+        && (t_max[0] - t_max[1]).abs() <= tie_eps
+        && (inv_dir[0] - inv_dir[1]).abs() * (sx.max(sy) as f32) <= tie_eps
+    {
+        return 0;
+    }
+    if (t_max[1] - t_max[2]).abs() <= tie_eps
+        && (inv_dir[1] - inv_dir[2]).abs() * (sy.max(sz) as f32) <= tie_eps
+        && sx == 0
+    {
+        return sy.min(sz);
+    }
+    let mut ties = 0;
+    for i in 0..sy {
+        let t = t_max[1] + (i as f32) * inv_dir[1];
+        let jz = ((t - t_max[2]) / inv_dir[2]).round() as i32;
+        if jz >= 0 && jz < sz && (t - (t_max[2] + (jz as f32) * inv_dir[2])).abs() <= tie_eps {
+            let tied_x = if sx > 0 {
+                let jx = ((t - t_max[0]) / inv_dir[0]).round() as i32;
+                jx >= 0 && jx < sx && (t - (t_max[0] + (jx as f32) * inv_dir[0])).abs() <= tie_eps
+            } else {
+                false
+            };
+            if !tied_x {
+                ties += 1;
+            }
+        }
+    }
+    ties
+}
+
+fn macro_dda_steps(s: [i32; 3], t_max: [f32; 3], inv_dir: [f32; 3], tie_eps: f32) -> u32 {
+    let raw = s[0] + s[1] + s[2];
+    let active_cnt = usize::from(s[0] > 0) + usize::from(s[1] > 0) + usize::from(s[2] > 0);
+    if active_cnt <= 1 {
+        return raw.max(0) as u32;
+    }
+    let t_xy = macro_pair_ties(s[0], t_max[0], inv_dir[0], s[1], t_max[1], inv_dir[1], tie_eps);
+    let t_xz = macro_pair_ties(s[0], t_max[0], inv_dir[0], s[2], t_max[2], inv_dir[2], tie_eps);
+    let t_yz = macro_yz_extra_ties(s, t_max, inv_dir, tie_eps);
+    (raw - t_xy - t_xz - t_yz).max(1) as u32
 }
 
 fn macro_axis_steps(
@@ -3108,12 +3186,129 @@ mod tests {
         windows.sync_world_frame(&frame, target2, 40.0, false);
         check_parity(&windows, target2, "post-patch-add");
 
-        // Incremental patch 2: clear/remove chunk `(0, 0, 0)` wall and keep floor only, verify macro bits clear!
+        // Incremental patch 2: remove `k_new` chunk (`(1, 1, 0)`) and pan across empty space; verify macro bits clear.
         frame.chunks.remove(&k_new);
         frame.revision = 3;
         let target3 = [6.5, 6.0, 0.25];
         windows.sync_world_frame(&frame, target3, 40.0, false);
         check_parity(&windows, target3, "post-patch-clear");
+    }
+
+    #[test]
+    fn sun_shadow_clear_box_partial_and_final_voxel_updates_macro_occ() {
+        let mut grid = BlockGrid::new(0);
+        let mut macro_occ = [0u32; SUN_MACRO_WORDS_PER_LEVEL as usize];
+        // Both blocks reside inside macroblock (mx=1, my=2, mz=3) spanning [8..16, 16..24, 24..32].
+        let b0 = [9i64, 17, 25];
+        let b1 = [14i64, 22, 30];
+        grid.set(b0, true);
+        grid.set(b1, true);
+        rebuild_dirty_macro_slabs(grid.words(), grid.dirty_z(), &mut macro_occ);
+        grid.clear_dirty_z();
+        let bit_set = |occ: &[u32; SUN_MACRO_WORDS_PER_LEVEL as usize]| ((occ[3 * 32 + 2] >> 1) & 1) == 1;
+        assert!(bit_set(&macro_occ), "macroblock bit must be set when b0 & b1 are solid");
+
+        // Partial clear: remove b0 only; b1 remains inside the same macroblock -> bit MUST stay 1.
+        grid.clear_box(b0, [b0[0] + 1, b0[1] + 1, b0[2] + 1]);
+        rebuild_dirty_macro_slabs(grid.words(), grid.dirty_z(), &mut macro_occ);
+        grid.clear_dirty_z();
+        assert!(bit_set(&macro_occ), "partial clear leaving b1 must keep macroblock bit = 1");
+
+        // Final clear: remove last remaining voxel b1 -> macroblock bit MUST drop to 0.
+        grid.clear_box(b1, [b1[0] + 1, b1[1] + 1, b1[2] + 1]);
+        rebuild_dirty_macro_slabs(grid.words(), grid.dirty_z(), &mut macro_occ);
+        grid.clear_dirty_z();
+        assert!(!bit_set(&macro_occ), "clearing final voxel must drop macroblock bit to 0");
+    }
+
+    #[test]
+    fn sun_shadow_macroblock_skip_preserves_step_caps_and_diagonal_ties() {
+        // 1. Exact step cap test (`max_steps = 10`, empty x=128..139, solid x=140):
+        //    In world block coords around target [0.5, 0.5, 0.5] (pitch=1.0), idx[0]=128 sits at target block 0.
+        //    Place a solid wall at world voxel x = 12 (idx[0] = 140), leaving 128..139 empty air.
+        let mut voxels = Vec::new();
+        for z in -4..=12 {
+            for y in -4..=12 {
+                voxels.push([12, y, z]);
+            }
+        }
+        // Also place an obstacle reachable under production caps crossing k=0 -> k=1 -> k=2 (at x=76, z=76).
+        for z in -4..=80 {
+            for y in -8..=8 {
+                voxels.push([76, y, z]);
+            }
+        }
+        // Build across affected chunks: x=0 (0..31) and x=2 (64..95), with L1 brick for coarse coverage.
+        let (frame, _) = build_frame_from_voxels(
+            1.0,
+            &voxels,
+            &[
+                ChunkKey::new(0, 0, 0),
+                ChunkKey::new(0, -1, 0),
+                ChunkKey::new(0, 0, -1),
+                ChunkKey::new(2, 0, 0),
+                ChunkKey::new(2, 0, 2),
+            ],
+            &[(1, ChunkKey::new(1, 0, 0))],
+        );
+        let mut windows = SunShadowWindows::new();
+        let target = [0.5, 0.5, 0.5];
+        windows.sync_world_frame(&frame, target, 180.0, false);
+
+        // Case A: max_steps=10 with solid wall at +12 blocks (idx 140, empty 128..139).
+        let cap10 = SunShadowPlan {
+            max_steps: 10,
+            level_steps: MAX_LEVEL_STEPS,
+            max_distance_m: 0.0,
+            capped: true,
+            note: None,
+        };
+        let u10_zero = windows.lower_uniform(
+            frame.grid.as_ref().unwrap(),
+            target,
+            [1.0, 0.0, 0.0],
+            &cap10,
+            SunShadowControl::ZeroOffset,
+        );
+        let (vm10, sm10) =
+            windows.trace_cpu_with_steps(&u10_zero, [0.0, 0.0, 0.0], [1.0, 0.0, 0.0], 1.0, [0.0; 3], true);
+        let (vv10, sv10) =
+            windows.trace_cpu_with_steps(&u10_zero, [0.0, 0.0, 0.0], [1.0, 0.0, 0.0], 1.0, [0.0; 3], false);
+        assert_eq!(vm10.to_bits(), vv10.to_bits(), "max_steps=10 cap parity failed");
+        assert_eq!(vm10, 1.0, "10-step cap must not reach solid wall at +12 blocks");
+        assert!(
+            sm10 < sv10,
+            "macro skip must still save iterations before hitting cap=10 ({sm10} vs {sv10})"
+        );
+
+        // Case B: production caps (128, 64) crossing k=0 -> k=1 -> k=2 & diagonal tie rays.
+        let prod = SunShadowBudget::default().plan([1280, 720]);
+        assert_eq!(prod.max_steps, MAX_SUN_SHADOW_STEPS);
+        assert_eq!(prod.level_steps, MAX_LEVEL_STEPS);
+        for dir in [
+            [1.0_f32, 0.0, 0.0],
+            [1.0, 1.0, 0.0],   // exact 45-degree XY tie
+            [1.0, 1.0, 1.0],   // exact 3-axis XYZ tie
+            [2.0, 1.0, 0.0],   // rational 2:1 interior tie
+            [1.0, 0.12, 0.05], // shallow grazing crossing level boundary k=0 -> 1 -> 2
+        ] {
+            for ctrl in [SunShadowControl::ZeroOffset, SunShadowControl::None] {
+                let u = windows.lower_uniform(frame.grid.as_ref().unwrap(), target, dir, &prod, ctrl);
+                for &n in &[[1.0_f32, 0.0, 0.0], [0.0, 0.0, 1.0]] {
+                    for &pos in
+                        &[[0.0_f32, 0.0, 0.0], [-4.0, -3.5, 0.0], [-10.0, 0.0, 1.0], [-52.0, 0.0, 0.0]]
+                    {
+                        let (vm, _) = windows.trace_cpu_with_steps(&u, pos, n, 1.0, [0.0; 3], true);
+                        let (vv, _) = windows.trace_cpu_with_steps(&u, pos, n, 1.0, [0.0; 3], false);
+                        assert_eq!(
+                            vm.to_bits(),
+                            vv.to_bits(),
+                            "dir={dir:?} ctrl={ctrl:?} pos={pos:?}: {vm} vs {vv}"
+                        );
+                    }
+                }
+            }
+        }
     }
 
     #[test]

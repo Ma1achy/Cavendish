@@ -128,15 +128,16 @@ fn light_level_3(level: u32, pos: vec3<f32>, lobes: vec3<u32>, weights: vec3<f32
             kept = kept + w;
         }
     }
+    let inv_kept = 1.0 / max(kept, 1.0e-4);
     var out = vec3<f32>(0.0);
     if use_x {
-        out = out + weights.x * select(plain_x, masked_x / kept, kept > 1.0e-4);
+        out = out + weights.x * select(plain_x, masked_x * inv_kept, kept > 1.0e-4);
     }
     if use_y {
-        out = out + weights.y * select(plain_y, masked_y / kept, kept > 1.0e-4);
+        out = out + weights.y * select(plain_y, masked_y * inv_kept, kept > 1.0e-4);
     }
     if use_z {
-        out = out + weights.z * select(plain_z, masked_z / kept, kept > 1.0e-4);
+        out = out + weights.z * select(plain_z, masked_z * inv_kept, kept > 1.0e-4);
     }
     return out;
 }

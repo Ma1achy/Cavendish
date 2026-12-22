@@ -227,29 +227,8 @@ fn shade_lit(base: vec3<f32>, face: u32, pos: vec3<f32>, occlusion: f32, cell_m:
     return shade_lit_normal(pos, axis_normal(face), base, occlusion, cell_m);
 }
 
-// Outward normal-biased `LightVolume` fetch shared by `fs_chunk`, `fs_surface`, and `fs_piece`,
-// clearing coarse-LOD surface error and C1-fading the outermost clipmap edge.
-fn world_light_irradiance(raw_pos: vec3<f32>, normal: vec3<f32>, lobe: u32, cell_m: f32) -> vec3<f32> {
-    let cell2 = light.frac[2].w;
-    let lod_push = select(0.5 * cell_m, min(0.5 * cell_m, 0.5 * cell2), cell2 > 0.0);
-    let pos = raw_pos + normal * lod_push;
-    var edge_fade = 1.0;
-    if cell2 > 0.0 {
-        let p2 = pos + normal * (0.5 * cell2);
-        let centre2 = light.lo[2].xyz + vec3<i32>(32);
-        let rel2 = vec3<f32>(light.base[2].xyz - centre2) + light.frac[2].xyz + p2 / cell2;
-        let q2 = max(abs(rel2.x), max(abs(rel2.y), abs(rel2.z)));
-        let r2 = length(rel2);
-        let box_fade = 1.0 - smoothstep(25.0, 30.0, q2);
-        let rad_fade = 1.0 - smoothstep(28.0, 36.0, r2);
-        edge_fade = box_fade * rad_fade;
-    }
-    if edge_fade <= 0.0 {
-        return vec3<f32>(0.0);
-    }
-    return light_irradiance(pos, normal, lobe) * edge_fade;
-}
-
+// Outward normal-biased `LightVolume` 3-lobe fetch shared by `fs_chunk`, `fs_surface`, and
+// `fs_piece`, clearing coarse-LOD surface error and C1-fading the outermost clipmap edge.
 fn world_light_irradiance_3(
     raw_pos: vec3<f32>,
     normal: vec3<f32>,

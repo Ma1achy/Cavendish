@@ -62,8 +62,11 @@ fn the_shaders_are_valid_wgsl() {
 fn the_world_render_module_with_the_fetch_is_valid_wgsl() {
     let source = crate::world::render_source();
     validate(&source).expect("world render module with light_fetch.wgsl");
-    // Control: the lit shading calls the fetch; without it the module is refused.
-    let without = source.replace("light_irradiance(pos, normal, lobe)", "light_missing(pos, normal, lobe)");
+    // Control: the lit shading calls the 3-lobe fetch; without it the module is refused.
+    let without = source.replace(
+        "light_irradiance_3(pos, normal, lobes, weights)",
+        "light_missing_3(pos, normal, lobes, weights)",
+    );
     assert_ne!(without, source, "the control must change the source");
     assert!(validate(&without).is_err(), "control: a call to a missing function must be refused");
 }
