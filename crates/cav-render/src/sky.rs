@@ -637,11 +637,15 @@ impl Sky {
             let cx = 0.5 * (sx + 1.0) * (vp_w as f32);
             let cy = 0.5 * (1.0 - sy) * (vp_h as f32);
             let omega_px = (d_area_tan * d_fwd * d_fwd * d_fwd).max(1.0e-18);
-            let t_rgb = if self.stars.control == StarControl::NoTransmittance {
+            let t_base = if self.stars.control == StarControl::NoTransmittance {
                 [1.0; 3]
             } else {
                 self.effective_transmittance(atm, transmittance, camera.observer_height_m, d[2])
             };
+            let t_fog = self.height_fog.filter(HeightFogParams::is_on).map_or(1.0, |hf| {
+                hf.transmittance(hf.eye_world_z, d[2], crate::aerial::SKY_HEIGHT_FOG_DISTANCE_M)
+            });
+            let t_rgb = [t_base[0] * t_fog, t_base[1] * t_fog, t_base[2] * t_fog];
             let scale = self.exposure_scale.max(0.0) / omega_px;
             let flux_px = [
                 (toa_flux[0] * t_rgb[0] * scale).max(0.0),
@@ -747,7 +751,21 @@ impl Sky {
         let disc_rgb = self.sample_discs_pixel_twin(atm, transmittance, camera, [px, py], dir, sun);
         let linear = [sky_rgb[0] + disc_rgb[0], sky_rgb[1] + disc_rgb[1], sky_rgb[2] + disc_rgb[2]];
         if let Some(hf) = self.height_fog.filter(HeightFogParams::is_on) {
-            hf.apply_sky(dir, linear)
+            let z0 = if hf.ortho_z_scales[0] >= 0.5 {
+                let inv_w = 1.0 / (camera.size[0].max(1) as f32);
+                let inv_h = 1.0 / (camera.size[1].max(1) as f32);
+                let u = (px as f32 + 0.5) * inv_w;
+                let v = (py as f32 + 0.5) * inv_h;
+                let mut sx = 2.0 * u - 1.0;
+                if self.fault >= 1 {
+                    sx = -sx;
+                }
+                let sy = 1.0 - 2.0 * v;
+                hf.eye_world_z + sx * hf.ortho_z_scales[1] + sy * hf.ortho_z_scales[2]
+            } else {
+                hf.eye_world_z
+            };
+            hf.apply(linear, dir, z0, crate::aerial::SKY_HEIGHT_FOG_DISTANCE_M)
         } else {
             linear
         }
@@ -1226,13 +1244,13 @@ pub struct SkyUniform {
     pub limb_table: [[f32; 4]; LIMB_TABLE_LEN],
     /// `[sigma0 (m⁻¹), base_altitude_m (m), inv_scale_height (m⁻¹), max_opacity (0..1)]`.
     pub height_fog0: [f32; 4],
-    /// `[eye_world_z (m), sun_inscatter (0..1), anisotropy_g (0..0.85), 0.0]`.
+    /// `[eye_world_z (m), sun_inscatter (0..1), anisotropy_g (0..0.85), is_ortho (0|1)]`.
     pub height_fog1: [f32; 4],
     /// `[amb.r, amb.g, amb.b, 0.0]` linear ambient fog in-scatter radiance (unit whites).
     pub height_fog_ambient: [f32; 4],
-    /// `[sun.r, sun.g, sun.b, 0.0]` linear directional sun/moon radiance (unit whites).
+    /// `[sun.r, sun.g, sun.b, ortho_right_z_half_w]` linear directional radiance & ortho x-z slope.
     pub height_fog_sun: [f32; 4],
-    /// `[sun_dir.x, sun_dir.y, sun_dir.z, 0.0]` unit direction toward directional light.
+    /// `[sun_dir.x, sun_dir.y, sun_dir.z, ortho_up_z_half_h]` unit light dir & ortho y-z slope.
     pub height_fog_sun_dir: [f32; 4],
 }
 
@@ -1350,10 +1368,10 @@ impl SkyUniform {
             match sky.height_fog.filter(HeightFogParams::is_on) {
                 Some(hf) => (
                     [hf.sigma0, hf.base_altitude_m, hf.inv_scale_height, hf.max_opacity],
-                    [hf.eye_world_z, hf.sun_inscatter, hf.anisotropy_g, 0.0],
+                    [hf.eye_world_z, hf.sun_inscatter, hf.anisotropy_g, hf.ortho_z_scales[0]],
                     [hf.ambient_rgb[0], hf.ambient_rgb[1], hf.ambient_rgb[2], 0.0],
-                    [hf.sun_rgb[0], hf.sun_rgb[1], hf.sun_rgb[2], 0.0],
-                    [hf.sun_dir[0], hf.sun_dir[1], hf.sun_dir[2], 0.0],
+                    [hf.sun_rgb[0], hf.sun_rgb[1], hf.sun_rgb[2], hf.ortho_z_scales[1]],
+                    [hf.sun_dir[0], hf.sun_dir[1], hf.sun_dir[2], hf.ortho_z_scales[2]],
                 ),
                 None => ([0.0; 4], [0.0; 4], [0.0; 4], [0.0; 4], [0.0; 4]),
             };
@@ -3674,6 +3692,7 @@ mod tests {
         let wgsl = shader_source();
         assert_eq!(validate_wgsl(wgsl), Ok(()));
         assert_eq!(validate_wgsl(splat_shader_source()), Ok(()));
+        assert_eq!(validate_wgsl(stars_shader_source()), Ok(()));
         assert!(wgsl_constants_agree(wgsl));
 
         // Controls: omitting `tone.wgsl` fails naga, and an edited constant fails the constant check.

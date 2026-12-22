@@ -123,6 +123,7 @@ fn cs_star_splat(@builtin(global_invocation_id) gid: vec3<u32>) {
     if star_u.counts.z == 0u {
         t_rgb = sample_transmittance_lut_raw(d.z);
     }
+    t_rgb = t_rgb * sky_height_fog_transmittance(d, sky_height_fog_z0(centre_px));
     let scale = sky.analytic_zenith.w / omega_px;
     let flux_px = max(rec.toa_flux_uw_sr.rgb * t_rgb * scale, vec3<f32>(0.0));
     let max_flux = max(flux_px.r, max(flux_px.g, flux_px.b));

@@ -2834,14 +2834,23 @@ impl Renderer {
             )
         };
         let eye_world_z = (camera.origin.z + camera.eye.z) as f32;
-        let height_fog = look
-            .weather
-            .and_then(|w| w.height_fog)
-            .filter(|hf| hf.max_opacity > 0.0 && hf.visibility_m > 0.0)
-            .map(|hf| {
-                let dl = (look.daylight && lit).then_some(&world_gpu.daylight);
-                crate::aerial::HeightFogParams::from_spec(&hf, dl, eye_world_z)
-            });
+        let is_ortho_cam = camera.near <= 0.0;
+        let cam_aspect = f64::from(width.max(1)) / f64::from(height.max(1));
+        let height_fog = crate::aerial::HeightFogParams::for_look(
+            look.weather.as_ref(),
+            look.aerial_perspective,
+            look.daylight,
+            lit,
+            &world_gpu.daylight,
+            eye_world_z,
+        )
+        .map(|hf| {
+            hf.with_ortho(
+                is_ortho_cam,
+                (camera.right.z * camera.half_height * cam_aspect) as f32,
+                (camera.up.z * camera.half_height) as f32,
+            )
+        });
         let sky_frame_opt = sky_lock.as_ref().map(|sg| {
             let obs_h = sg.sky.observer_height_m(scene, camera);
             let disc_splat_params = active_hdr.and_then(|post| {

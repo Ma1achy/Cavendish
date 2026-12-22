@@ -64,6 +64,9 @@ pub struct HeightFogParams {
     pub sun_rgb: [f32; 3],
     /// Unit vector toward the directional light (sun by day, moon at night).
     pub sun_dir: [f32; 3],
+    /// Orthographic vertical ray offset `[is_ortho (0|1), right_z * half_w, up_z * half_h]`
+    /// for sky-dome height-fog parity with orthographic world/cloud rays.
+    pub ortho_z_scales: [f32; 3],
 }
 
 impl Default for HeightFogParams {
@@ -85,10 +88,14 @@ impl HeightFogParams {
         ambient_rgb: [0.0; 3],
         sun_rgb: [0.0; 3],
         sun_dir: [0.0, 0.0, 1.0],
+        ortho_z_scales: [0.0; 3],
     };
 
     /// Lowers a validated [`cav_sim::weather::HeightFogSpec`], optional [`crate::daylight::Daylight`],
     /// and world camera altitude `eye_world_z` into GPU/CPU `f32` height-fog parameters.
+    ///
+    /// Returns [`Self::OFF`] when `daylight` is `None` (`!look.daylight`) so height fog never
+    /// injects a bright unlit wash on non-daylight panes.
     #[must_use]
     pub fn from_spec(
         spec: &cav_sim::weather::HeightFogSpec,
@@ -96,26 +103,21 @@ impl HeightFogParams {
         eye_world_z: f32,
     ) -> Self {
         let sigma0 = spec.sigma0() as f32;
+        let Some(dl) = daylight else {
+            return Self::OFF;
+        };
         if !(sigma0.is_finite() && sigma0 > 0.0) {
             return Self::OFF;
         }
-        let (ambient_rgb, sun_rgb, sun_dir) = if let Some(dl) = daylight {
-            let sd = dl.sun_direction;
-            let sd_len = (sd[0] * sd[0] + sd[1] * sd[1] + sd[2] * sd[2]).sqrt();
-            let sun_dir = if sd_len > 1.0e-6 {
-                [sd[0] / sd_len, sd[1] / sd_len, sd[2] / sd_len]
-            } else {
-                [0.0, 0.0, 1.0]
-            };
-            let t_elev = ((sun_dir[2] + 0.08) / 0.10).clamp(0.0, 1.0);
-            let sun_elev_fade = t_elev * t_elev * (3.0 - 2.0 * t_elev);
-            let amb = [0, 1, 2]
-                .map(|c| (0.65 * dl.horizon[c] + 0.35 * dl.sky[c] + 0.18 * dl.sun_colour[c]).max(0.0));
-            let sun = dl.sun_colour.map(|v| (v * sun_elev_fade).max(0.0));
-            (amb, sun, sun_dir)
-        } else {
-            ([0.45, 0.52, 0.62], [0.0; 3], [0.0, 0.0, 1.0])
-        };
+        let sd = dl.sun_direction;
+        let sd_len = (sd[0] * sd[0] + sd[1] * sd[1] + sd[2] * sd[2]).sqrt();
+        let sun_dir =
+            if sd_len > 1.0e-6 { [sd[0] / sd_len, sd[1] / sd_len, sd[2] / sd_len] } else { [0.0, 0.0, 1.0] };
+        let t_elev = ((sun_dir[2] + 0.08) / 0.10).clamp(0.0, 1.0);
+        let sun_elev_fade = t_elev * t_elev * (3.0 - 2.0 * t_elev);
+        let ambient_rgb =
+            [0, 1, 2].map(|c| (0.65 * dl.horizon[c] + 0.35 * dl.sky[c] + 0.18 * dl.sun_colour[c]).max(0.0));
+        let sun_rgb = dl.sun_colour.map(|v| (v * sun_elev_fade).max(0.0));
         Self {
             sigma0,
             base_altitude_m: spec.base_altitude_m as f32,
@@ -127,7 +129,35 @@ impl HeightFogParams {
             ambient_rgb,
             sun_rgb,
             sun_dir,
+            ortho_z_scales: [0.0; 3],
         }
+    }
+
+    /// Resolves active [`HeightFogParams`] for a shaded pane's look (`aerial_perspective && daylight && lit`)
+    /// and weather specification, returning `None` when any gate is off.
+    #[must_use]
+    pub fn for_look(
+        weather: Option<&cav_sim::weather::WeatherSpec>,
+        aerial_perspective: bool,
+        daylight_on: bool,
+        lit: bool,
+        daylight: &crate::daylight::Daylight,
+        eye_world_z: f32,
+    ) -> Option<Self> {
+        if !(aerial_perspective && daylight_on && lit) {
+            return None;
+        }
+        let spec = weather.and_then(|w| w.height_fog)?;
+        let params = Self::from_spec(&spec, Some(daylight), eye_world_z);
+        params.is_on().then_some(params)
+    }
+
+    /// Attaches orthographic screen-plane vertical ray offsets (`right.z * half_w`, `up.z * half_h`)
+    /// so sky-dome height fog matches orthographic foreground rays.
+    #[must_use]
+    pub fn with_ortho(mut self, is_ortho: bool, right_z_half_w: f32, up_z_half_h: f32) -> Self {
+        self.ortho_z_scales = if is_ortho { [1.0, right_z_half_w, up_z_half_h] } else { [0.0, 0.0, 0.0] };
+        self
     }
 
     /// Returns `true` when both `sigma0 > 0` and `max_opacity > 0`.
@@ -204,7 +234,7 @@ pub fn height_fog_above_tau(sigma0: f32, inv_h: f32, h_a: f32, h_b: f32, seg_len
     }
     let h_lo = h_a.min(h_b).max(0.0);
     let delta = (h_b - h_a).abs() * inv_h;
-    let phi = if delta < 1.0e-4 {
+    let phi = if delta < 1.0e-2 {
         1.0 - delta * (0.5 - delta * ((1.0 / 6.0) - delta * (1.0 / 24.0)))
     } else {
         (1.0 - (-delta).exp()) / delta
@@ -385,6 +415,7 @@ impl AerialUniform {
             ambient_rgb: [self.height_fog_ambient[0], self.height_fog_ambient[1], self.height_fog_ambient[2]],
             sun_rgb: [self.height_fog_sun[0], self.height_fog_sun[1], self.height_fog_sun[2]],
             sun_dir: [self.height_fog_sun_dir[0], self.height_fog_sun_dir[1], self.height_fog_sun_dir[2]],
+            ortho_z_scales: [0.0; 3],
         }
     }
 }
@@ -1105,5 +1136,29 @@ mod tests {
             let t_50k = hf.transmittance(10.0, dir_z, 50_000.0);
             assert!((t_inf - t_50k).abs() < 1.0e-5, "elev {elev_deg} deg: t_inf={t_inf} vs t_50k={t_50k}");
         }
+    }
+
+    #[test]
+    fn height_fog_disabled_when_daylight_or_aerial_perspective_off() {
+        let weather = cav_sim::weather::WeatherSpec {
+            height_fog: Some(cav_sim::weather::HeightFogSpec::default()),
+            ..cav_sim::weather::WeatherSpec::clear()
+        };
+        assert!(!HeightFogParams::from_spec(&weather.height_fog.unwrap(), None, 10.0).is_on());
+        assert_eq!(
+            HeightFogParams::for_look(Some(&weather), false, true, true, &Daylight::BEAUTY, 10.0),
+            None
+        );
+        assert_eq!(
+            HeightFogParams::for_look(Some(&weather), true, false, true, &Daylight::BEAUTY, 10.0),
+            None
+        );
+        assert_eq!(
+            HeightFogParams::for_look(Some(&weather), true, true, false, &Daylight::BEAUTY, 10.0),
+            None
+        );
+        assert!(
+            HeightFogParams::for_look(Some(&weather), true, true, true, &Daylight::BEAUTY, 10.0).is_some()
+        );
     }
 }

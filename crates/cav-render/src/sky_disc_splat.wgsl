@@ -144,7 +144,7 @@ fn cs_sky_disc_splat(@builtin(global_invocation_id) gid: vec3<u32>) {
                     continue;
                 }
                 any_cov = true;
-                let t_fog = sky_height_fog_transmittance(dir);
+                let t_fog = sky_height_fog_transmittance(dir, sky_height_fog_z0(px_ctr));
                 let disc_rgb = val.rgb * t_fog;
                 total_flux = total_flux + disc_rgb;
                 let w = max(disc_rgb.r, max(disc_rgb.g, disc_rgb.b));
@@ -278,7 +278,7 @@ fn fs_sky_disc_bloom(in: SkyDiscBloomOut) -> @location(0) vec4<f32> {
     if val.w <= 0.0 {
         discard;
     }
-    let t_fog = sky_height_fog_transmittance(dir);
+    let t_fog = sky_height_fog_transmittance(dir, sky_height_fog_z0(in.clip.xy));
     let rgb = hdr_cap_rgb(max(val.rgb * (t_fog * glare_scale), vec3<f32>(0.0)));
     return vec4<f32>(rgb, 0.0);
 }
@@ -320,6 +320,10 @@ fn fs_sky_disc_readd(in: SkyDiscReaddOut) -> @location(0) vec4<f32> {
     if disc_val.w <= 0.0 {
         discard;
     }
-    let linear = apply_sky_height_fog(dir, sample_sky_only(dir) + eval_sun_and_moon_at_pixel(px_int, dir));
+    let linear = apply_sky_height_fog(
+        dir,
+        sky_height_fog_z0(in.clip.xy),
+        sample_sky_only(dir) + eval_sun_and_moon_at_pixel(px_int, dir),
+    );
     return vec4<f32>(hdr_cap_rgb(max(linear, vec3<f32>(0.0))), 0.0);
 }

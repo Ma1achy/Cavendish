@@ -196,7 +196,7 @@ fn splat_height_fog_above_tau(sigma0: f32, inv_h: f32, h_a: f32, h_b: f32, seg_l
     let h_lo = max(min(h_a, h_b), 0.0);
     let delta = abs(h_b - h_a) * inv_h;
     var phi = 1.0;
-    if delta < 1.0e-4 {
+    if delta < 1.0e-2 {
         phi = 1.0 - delta * (0.5 - delta * ((1.0 / 6.0) - delta * (1.0 / 24.0)));
     } else {
         phi = (1.0 - exp(-delta)) / delta;
