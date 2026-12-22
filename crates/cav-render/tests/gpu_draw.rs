@@ -792,7 +792,7 @@ fn gpu_pieces_slice2_lods_plic_and_shadows() {
         ring: 8,
         levels: 2,
         world: 9001,
-        chunks,
+        chunks: Arc::new(chunks),
         waiting: HashSet::new(),
         ..WorldFrame::default()
     };

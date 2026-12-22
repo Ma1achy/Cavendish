@@ -41,8 +41,8 @@ pub type CardMenu<'a> = &'a dyn Fn(&mut Shell, &mut egui::Ui);
 /// A card's ⋮ menu for the part of the scene at `path`: put it back as the scene was opened or
 /// saved, copy it, paste what was copied of the same kind; each one edit.
 pub fn part_menu(shell: &mut Shell, ui: &mut egui::Ui, path: &str) {
-    let saved = cav_sim::paths::get(&shell.engine.baseline().to_value(), path).ok().cloned();
-    let now = cav_sim::paths::get(&shell.engine.spec().to_value(), path).ok().cloned();
+    let saved = cav_sim::paths::get(&shell.baseline_value(), path).ok().cloned();
+    let now = cav_sim::paths::get(&shell.spec_value(), path).ok().cloned();
     let reset = ui.add_enabled(saved.is_some() && saved != now, egui::Button::new("Reset"));
     shell.layout.buttons.push((format!("reset card {path}"), reset.rect));
     if reset.clicked()
@@ -226,14 +226,27 @@ fn paths_of(target: Option<Target>) -> (String, Option<String>) {
     }
 }
 
+/// Direct display name for `target` from `spec` without serialising `SceneSpec` to JSON.
+pub(crate) fn header_display_name(spec: &cav_sim::SceneSpec, target: Option<Target>) -> String {
+    let direct = match target {
+        None => Some(spec.name.clone()),
+        Some(Target::Tower(n)) => spec.array.towers.get(n - 1).map(|t| t.label.clone()),
+        Some(Target::Body(n)) => spec.bodies.get(n - 1).map(|b| b.label.clone()),
+        Some(Target::WorldPiece(n)) => {
+            spec.world.as_ref().and_then(|w| w.pieces.get(n - 1)).map(|p| p.label.clone())
+        }
+        Some(Target::Room | Target::Floor | Target::World) => None,
+    };
+    direct.unwrap_or_else(|| kind_words(spec, target))
+}
+
 /// The header: the selection's name (typed in place), what it is, an eye for a body, and the ⋮
 /// menu of what can be done to the whole of it.
 pub fn header(shell: &mut Shell, ui: &mut egui::Ui) {
-    let spec = shell.engine.spec().clone();
+    let spec = shell.engine.spec_arc();
     let target = shell.engine.selection();
     let (path, label_path) = paths_of(target);
-    let name = label_path.as_deref().and_then(|p| cav_sim::paths::get(&spec.to_value(), p).ok().cloned());
-    let name = name.and_then(|v| v.as_str().map(str::to_owned)).unwrap_or_else(|| kind_words(&spec, target));
+    let name = header_display_name(&spec, target);
     shell.building.add("inspector", "inspector/header", "Header", Kind::Scope);
     let top = ui.cursor().min;
     ui.horizontal(|ui| {
@@ -349,12 +362,11 @@ fn header_menu(shell: &mut Shell, ui: &mut egui::Ui, target: Option<Target>, pat
     ui.separator();
     // Reset all: the whole of it as the scene was opened or saved, one edit.
     let saved = (!path.is_empty())
-        .then(|| cav_sim::paths::get(&shell.engine.baseline().to_value(), path).ok().cloned())
+        .then(|| cav_sim::paths::get(&shell.baseline_value(), path).ok().cloned())
         .flatten();
     item(shell, ui, "Reset all", saved.map(|v| format!("set {path} {v}")));
-    let now = (!path.is_empty())
-        .then(|| cav_sim::paths::get(&shell.engine.spec().to_value(), path).ok().cloned())
-        .flatten();
+    let now =
+        (!path.is_empty()).then(|| cav_sim::paths::get(&shell.spec_value(), path).ok().cloned()).flatten();
     let copy = ui.add_enabled(now.is_some(), egui::Button::new("Copy"));
     shell.layout.buttons.push(("copy".to_owned(), copy.rect));
     if copy.clicked() {
@@ -375,7 +387,7 @@ fn header_menu(shell: &mut Shell, ui: &mut egui::Ui, target: Option<Target>, pat
 
 /// The Info card: what is worked out from the selection, read only.
 pub fn info(shell: &mut Shell, ui: &mut egui::Ui) {
-    let spec = shell.engine.spec().clone();
+    let spec = shell.engine.spec_arc();
     let rows: Vec<(&str, String)> = match shell.engine.selection() {
         Some(Target::Body(n)) => {
             let body = &spec.bodies[n - 1];
@@ -396,7 +408,7 @@ pub fn info(shell: &mut Shell, ui: &mut egui::Ui) {
             rows
         }
         Some(Target::Tower(n)) => {
-            let reply = shell.reading().clone();
+            let reply = shell.reading();
             match reply.towers.get(n - 1) {
                 Some(r) => vec![
                     ("ΔΦ", crate::shell::phase_text(r.gradiometer)),
@@ -462,7 +474,7 @@ pub fn info(shell: &mut Shell, ui: &mut egui::Ui) {
 /// `parent`). What the Lifetime card and the Scene card use.
 pub fn fields_menu(shell: &mut Shell, ui: &mut egui::Ui, parent: &str, fields: &[&str]) {
     let get = |root: &Value, at: &str| cav_sim::paths::get(root, &join(parent, at)).ok().cloned();
-    let (now, saved) = (shell.engine.spec().to_value(), shell.engine.baseline().to_value());
+    let (now, saved) = (shell.spec_value(), shell.baseline_value());
     let parent_now = cav_sim::paths::get(&now, parent).ok().cloned();
     let with = |values: &[(String, Value)]| -> Option<Value> {
         let mut whole = parent_now.clone()?;
@@ -527,10 +539,10 @@ fn under(entries: &[Entry], path: &str) -> Vec<Entry> {
 /// under a header of its own), Motion (its kind and its numbers), Lifetime (when it is there), Contact (whether and how it collides).
 /// Info comes after, from [`info`]. Every card has a ⋮.
 pub fn body(shell: &mut Shell, ui: &mut egui::Ui, n: usize) {
-    let spec = shell.engine.spec().clone();
+    let spec = shell.engine.spec_arc();
     let Some(body) = spec.bodies.get(n) else { return };
     let at = format!("bodies[{n}]");
-    let entries = match cav_sim::paths::leaves(&spec, &at, crate::editors::MAX_FIELDS) {
+    let entries = match shell.cached_leaves(&at, crate::editors::MAX_FIELDS) {
         Ok(entries) => entries,
         Err(why) => {
             ui.label(RichText::new(why).size(theme::SMALL_PT).color(theme::WARN));
@@ -657,9 +669,9 @@ pub fn body(shell: &mut Shell, ui: &mut egui::Ui, n: usize) {
         card(shell, ui, "inspector", "inspector/rig", &title, "body", true, Some(&menu), |shell, ui| {
             // The rig's own walk, so that the body's cap on fields never cuts a long skeleton short
             // for the card (nor the rest of the body, listed first, short for the other cards).
-            let rig_entries =
-                cav_sim::paths::leaves(&spec, &rig_path, crate::editors::MAX_FIELDS).unwrap_or_default();
-            let whole = rig_entries.clone();
+            let rig_entries = shell
+                .cached_leaves(&rig_path, crate::editors::MAX_FIELDS)
+                .unwrap_or_else(|_| std::sync::Arc::from([]));
             for (i, bone) in rig.bones.iter().enumerate() {
                 let bone_path = format!("{rig_path}.bones[{i}]");
                 ui.label(
@@ -671,8 +683,11 @@ pub fn body(shell: &mut Shell, ui: &mut egui::Ui, n: usize) {
                 crate::editors::draw_rows(shell, ui, "inspector/rig", &bone_path, &fields);
             }
             // What is under the rig but not under a bone: its gait and its skin.
-            let rest: Vec<Entry> =
-                whole.into_iter().filter(|e| !e.path.starts_with(&format!("{rig_path}.bones"))).collect();
+            let rest: Vec<Entry> = rig_entries
+                .iter()
+                .filter(|e| !e.path.starts_with(&format!("{rig_path}.bones")))
+                .cloned()
+                .collect();
             crate::editors::draw_rows(shell, ui, "inspector/rig", &rig_path, &rest);
         });
     }
@@ -708,7 +723,7 @@ pub fn body(shell: &mut Shell, ui: &mut egui::Ui, n: usize) {
 /// point mass when unticked). Choosing is one edit of the whole body: a point keeps what the body
 /// weighs ([`cav_sim::BodySpec::mass_in`]); a shape starts as the sphere starter's.
 fn kind_row(shell: &mut Shell, ui: &mut egui::Ui, n: usize) {
-    let spec = shell.engine.spec().clone();
+    let spec = shell.engine.spec_arc();
     let Some(body) = spec.bodies.get(n) else { return };
     let choices = ["Point mass".to_owned(), "Shape (voxels)".to_owned()];
     let current = usize::from(body.shape.is_some());
@@ -751,7 +766,7 @@ fn kind_row(shell: &mut Shell, ui: &mut egui::Ui, n: usize) {
 /// so the rows walked from the scene's value would not hold it. Choosing is one edit of the shape;
 /// a choice the shape cannot take is refused by the scene's check, in its words.
 fn representation_row(shell: &mut Shell, ui: &mut egui::Ui, n: usize) {
-    let spec = shell.engine.spec().clone();
+    let spec = shell.engine.spec_arc();
     let Some(shape) = spec.bodies.get(n).and_then(|b| b.shape.as_ref()) else { return };
     let path = format!("bodies[{n}].shape.representation");
     let schema = cav_sim::paths::schema_at(&path).unwrap_or(serde_json::Value::Null);
@@ -788,7 +803,7 @@ fn representation_row(shell: &mut Shell, ui: &mut egui::Ui, n: usize) {
 /// · Sphere") with a ⋮ to move it up or down or remove it (one edit each), its fields below; and
 /// Add part at the foot.
 fn parts(shell: &mut Shell, ui: &mut egui::Ui, n: usize, entries: &[Entry]) {
-    let spec = shell.engine.spec().clone();
+    let spec = shell.engine.spec_arc();
     let Some(shape) = spec.bodies.get(n).and_then(|b| b.shape.as_ref()) else { return };
     let list = format!("bodies[{n}].shape.parts");
     let own = shape.material.clone().unwrap_or_default();
@@ -861,7 +876,7 @@ fn parts(shell: &mut Shell, ui: &mut egui::Ui, n: usize, entries: &[Entry]) {
 
 /// A part's ⋮: move it up, move it down, remove it; each one edit of the list.
 fn part_item_menu(shell: &mut Shell, ui: &mut egui::Ui, n: usize, i: usize) {
-    let spec = shell.engine.spec().clone();
+    let spec = shell.engine.spec_arc();
     let Some(parts) = spec.bodies.get(n).and_then(|b| b.shape.as_ref()).map(|s| s.parts.clone()) else {
         return;
     };
@@ -893,5 +908,39 @@ fn part_item_menu(shell: &mut Shell, ui: &mut egui::Ui, n: usize, i: usize) {
     if remove.clicked() {
         shell.apply(Command::Remove { path: format!("{list}[{i}]") });
         ui.close();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn header_display_name_matches_spec_paths_for_all_targets() {
+        let mut spec = cav_sim::load("aegean-village").expect("aegean-village");
+        assert!(!spec.bodies.is_empty());
+        assert!(!spec.array.towers.is_empty());
+        assert!(spec.world.as_ref().is_some_and(|w| !w.pieces.is_empty()));
+        spec.room = cav_sim::SceneSpec::room().room;
+
+        let cases = [
+            None,
+            Some(Target::Body(1)),
+            Some(Target::Tower(1)),
+            Some(Target::World),
+            Some(Target::WorldPiece(1)),
+            Some(Target::Room),
+            Some(Target::Floor),
+        ];
+        let val = spec.to_value();
+        for target in cases {
+            let (_, label_path) = paths_of(target);
+            let legacy_expected = label_path
+                .as_deref()
+                .and_then(|p| cav_sim::paths::get(&val, p).ok())
+                .and_then(|v| v.as_str().map(str::to_owned))
+                .unwrap_or_else(|| kind_words(&spec, target));
+            assert_eq!(header_display_name(&spec, target), legacy_expected, "mismatch for target {target:?}");
+        }
     }
 }

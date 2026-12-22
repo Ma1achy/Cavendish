@@ -33,7 +33,21 @@ use cav_core::Vec3;
 use cav_core::voxel::ray;
 use serde::Deserialize;
 
+pub use cav_audio::FootstepSurface;
+
 use crate::camera::{MAX_DT, ease};
+
+/// Nominal walking single-step stride length, metres.
+pub const WALK_STRIDE_LENGTH_M: f64 = 0.72;
+
+/// Nominal sprinting single-step stride length, metres.
+pub const SPRINT_STRIDE_LENGTH_M: f64 = 1.05;
+
+/// Lateral foot placement offset `±0.14 m` perpendicular to heading.
+pub const FOOT_LATERAL_OFFSET_M: f64 = 0.14;
+
+/// Minimum downward landing speed `|v_z|` required to trigger a landing thud, metres per second.
+pub const LANDING_SPEED_THRESHOLD_MPS: f64 = 0.5;
 
 /// How close two faces are to count as touching, metres. A box rests *on* a face, to rounding;
 /// tests of "inside" allow this much.
@@ -434,6 +448,21 @@ impl Walker {
     /// `wish` asks, and the box moved through `world` (see the module's notes). With
     /// [`Self::noclip`] nothing stops it.
     pub fn step(&mut self, dt: f64, wish: &Wish, world: &dyn Occupancy, settings: &Settings, env: Env) {
+        let _ = self.step_tracked(dt, wish, world, settings, env);
+    }
+
+    /// Like [`Self::step`], also returning the downward impact speed `|v_z|` (`m/s`) if the
+    /// walker transitioned onto ground during this step (`None` when already grounded, airborne,
+    /// flying, or in `noclip`).
+    pub fn step_tracked(
+        &mut self,
+        dt: f64,
+        wish: &Wish,
+        world: &dyn Occupancy,
+        settings: &Settings,
+        env: Env,
+    ) -> Option<f64> {
+        let was_on_ground = self.on_ground && !self.flying && !self.noclip;
         let dt = dt.clamp(0.0, MAX_DT);
         self.flying |= self.noclip;
         let mut d = [0.0; 3];
@@ -465,15 +494,19 @@ impl Walker {
                 self.feet[axis] += d[axis];
             }
             self.on_ground = false;
-            return;
+            return None;
         }
         let length = d[0].hypot(d[1]).hypot(d[2]);
         let parts = (length / MAX_SWEEP).ceil().max(1.0);
         let part = d.map(|x| x / parts);
         let mut near = Near::default();
+        let mut landing_speed = None;
         for _ in 0..parts as usize {
-            self.sweep(part, wish, world, settings, &mut near);
+            if let Some(vz) = self.sweep(part, wish, world, settings, &mut near) {
+                landing_speed = Some(landing_speed.map_or(vz, |prev: f64| prev.max(vz)));
+            }
         }
+        if !was_on_ground && self.on_ground && !self.flying { landing_speed } else { None }
     }
 
     /// One swept move of `d` metres (no longer than [`MAX_SWEEP`]), axis by axis.
@@ -484,7 +517,7 @@ impl Walker {
         world: &dyn Occupancy,
         settings: &Settings,
         near: &mut Near,
-    ) {
+    ) -> Option<f64> {
         let start = self.bounds(settings);
         // Everything the move could touch: the box here and there, a step's height above (to
         // climb) and below (to know an edge), and a hair round.
@@ -495,20 +528,25 @@ impl Walker {
             // Inside matter: out of it first, upward; the move waits for the next step.
             self.lift_through(world, settings, near);
             self.on_ground = false;
-            return;
+            return None;
         }
         let mut b = start;
         // Up and down first, so that a landing is known before the walk along the ground.
+        let pre_clip_vz = self.velocity[2];
         let (dz, under) = near.clip(&b, 2, d[2]);
         b = b.along(2, dz);
         if dz != d[2] {
             self.velocity[2] = 0.0;
         }
         let landed = d[2] < 0.0 && dz != d[2];
+        let mut impact_vz = None;
         if landed {
             self.stood_on = under.unwrap_or(0.0);
             if self.flying && wish.up < 0.0 {
                 self.flying = false;
+            }
+            if !self.flying {
+                impact_vz = Some(pre_clip_vz.abs());
             }
         }
         if !self.flying || d[2] != 0.0 {
@@ -554,6 +592,7 @@ impl Walker {
         }
         let half = 0.5 * settings.width;
         self.feet = [b.min[0] + half, b.min[1] + half, b.min[2]];
+        impact_vz
     }
 
     /// Sneaking: how much of a walk of `(dx, dy)` metres keeps something under the box `b`
@@ -574,6 +613,157 @@ impl Walker {
             (dx, dy) = (shorter(dx), shorter(dy));
         }
         (dx, dy)
+    }
+}
+
+/// Structured discrete event emitted on a heel-strike walking/sprinting step or jump landing.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct FootstepEvent {
+    /// World-frame position of the foot contact `[x, y, z]` metres (`±0.14 m` lateral offset).
+    pub position_m: [f64; 3],
+    /// Ground surface material category directly under the foot.
+    pub surface: FootstepSurface,
+    /// Horizontal speed during gait steps or downward impact speed `|v_z|` on landing, `m/s`.
+    pub impact_speed_mps: f64,
+    /// Ground wetness fraction in `[0.0, 1.0]` (`0.0` dry, `1.0` wet/puddled).
+    pub wetness: f32,
+    /// `true` on jump/fall landing, `false` on regular alternating stride steps.
+    pub is_landing: bool,
+    /// `true` for left foot, `false` for right foot.
+    pub is_left: bool,
+    /// Monotonic step index for seeded deterministic timbral variation.
+    pub step_index: u64,
+}
+
+/// Frame inputs for [`FootstepTracker::advance`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct FootstepStep {
+    /// Walker foot position before [`Walker::step_tracked`], metres.
+    pub prev_feet: [f64; 3],
+    /// Downward vertical impact speed `|v_z|` if a landing occurred this step, `m/s`.
+    pub landing_vz: Option<f64>,
+    /// Elapsed frame time, seconds.
+    pub dt: f64,
+    /// Whether sprint gait stride length is active.
+    pub sprinting: bool,
+    /// Horizontal heading forward vector `[x, y]` used to orient `±0.14 m` left/right foot offsets.
+    pub forward_xy: [f64; 2],
+}
+
+/// Deterministic gait-phase and landing-event accumulator for [`Walker`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct FootstepTracker {
+    stride_phase: f64,
+    next_is_left: bool,
+    step_index: u64,
+}
+
+impl Default for FootstepTracker {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl FootstepTracker {
+    /// Creates a fresh gait tracker starting cleanly on left-foot stride phase `0`.
+    #[must_use]
+    pub const fn new() -> Self {
+        Self { stride_phase: 0.0, next_is_left: true, step_index: 0 }
+    }
+
+    /// Current normalised stride phase in `[0.0, 1.0)`.
+    #[must_use]
+    pub const fn stride_phase(&self) -> f64 {
+        self.stride_phase
+    }
+
+    /// Advances the gait tracker from `step.prev_feet` to `next` over `step.dt` seconds and emits
+    /// any resulting [`FootstepEvent`]s into `out`. Silent when stationary, airborne, flying, or
+    /// `noclip`.
+    pub fn advance(
+        &mut self,
+        step: FootstepStep,
+        next: &Walker,
+        mut classify: impl FnMut([f64; 3]) -> (FootstepSurface, f32),
+        out: &mut Vec<FootstepEvent>,
+    ) {
+        let FootstepStep { prev_feet, landing_vz, dt, sprinting, forward_xy } = step;
+        out.clear();
+        if next.noclip || next.flying || dt <= 0.0 {
+            self.stride_phase = 0.0;
+            return;
+        }
+        let len_xy = forward_xy[0].hypot(forward_xy[1]);
+        let right =
+            if len_xy > 1.0e-9 { [forward_xy[1] / len_xy, -forward_xy[0] / len_xy] } else { [1.0, 0.0] };
+
+        if let Some(vz) = landing_vz {
+            if vz >= LANDING_SPEED_THRESHOLD_MPS && vz.is_finite() {
+                let is_left = self.next_is_left;
+                let sign = if is_left { -1.0 } else { 1.0 };
+                let foot_pos = [
+                    next.feet[0] + sign * FOOT_LATERAL_OFFSET_M * right[0],
+                    next.feet[1] + sign * FOOT_LATERAL_OFFSET_M * right[1],
+                    next.feet[2],
+                ];
+                let (surface, wetness) = classify(foot_pos);
+                let step_index = self.step_index;
+                self.next_is_left = !self.next_is_left;
+                self.step_index = self.step_index.saturating_add(1);
+                self.stride_phase = 0.0;
+                out.push(FootstepEvent {
+                    position_m: foot_pos,
+                    surface,
+                    impact_speed_mps: vz,
+                    wetness,
+                    is_landing: true,
+                    is_left,
+                    step_index,
+                });
+            }
+            return;
+        }
+
+        if !next.on_ground {
+            return;
+        }
+
+        let dist = (next.feet[0] - prev_feet[0]).hypot(next.feet[1] - prev_feet[1]);
+        if dist <= 1.0e-6 || !dist.is_finite() {
+            return;
+        }
+        let stride_len = if sprinting { SPRINT_STRIDE_LENGTH_M } else { WALK_STRIDE_LENGTH_M };
+        let speed_mps = dist / dt;
+        self.stride_phase += dist / stride_len;
+
+        let mut emitted = 0usize;
+        while self.stride_phase >= 1.0 && emitted < 4 {
+            self.stride_phase -= 1.0;
+            let is_left = self.next_is_left;
+            let sign = if is_left { -1.0 } else { 1.0 };
+            let foot_pos = [
+                next.feet[0] + sign * FOOT_LATERAL_OFFSET_M * right[0],
+                next.feet[1] + sign * FOOT_LATERAL_OFFSET_M * right[1],
+                next.feet[2],
+            ];
+            let (surface, wetness) = classify(foot_pos);
+            let step_index = self.step_index;
+            self.next_is_left = !self.next_is_left;
+            self.step_index = self.step_index.saturating_add(1);
+            out.push(FootstepEvent {
+                position_m: foot_pos,
+                surface,
+                impact_speed_mps: speed_mps,
+                wetness,
+                is_landing: false,
+                is_left,
+                step_index,
+            });
+            emitted += 1;
+        }
+        if self.stride_phase >= 1.0 {
+            self.stride_phase = self.stride_phase.fract();
+        }
     }
 }
 
@@ -1208,5 +1398,156 @@ mod tests {
             on_vox_only.feet[2].abs() < 1e-9 && (2.0 - on_vox_only.bounds(&s).max[0]).abs() < 1e-3,
             "control: 0.5 m of 0.25 m voxels alone is 2 voxels tall and not climbed: {on_vox_only:?}"
         );
+    }
+
+    #[test]
+    fn footstep_cadence_stride_invariance_left_right_and_landing_thresholds() {
+        let s = settings();
+        let world = Blocks(vec![floor()]);
+        let forward = [1.0, 0.0];
+
+        // 1. Stationary grounded walker emits zero footsteps.
+        let mut tracker = FootstepTracker::new();
+        let mut walker = standing([0.0, 0.0, 0.0]);
+        let mut events = Vec::new();
+        for _ in 0..60 {
+            let prev_feet = walker.feet;
+            let landing_vz = walker.step_tracked(DT, &Wish::default(), &world, &s, ENV);
+            tracker.advance(
+                FootstepStep { prev_feet, landing_vz, dt: DT, sprinting: false, forward_xy: forward },
+                &walker,
+                |_| (FootstepSurface::Stone, 0.0),
+                &mut events,
+            );
+            assert!(events.is_empty(), "stationary walker must emit zero steps");
+        }
+
+        // 2. Walking vs sprinting stride-distance invariance & left/right ±0.14 m alternation.
+        let mut walk_events = Vec::new();
+        let mut walk_tracker = FootstepTracker::new();
+        let mut walk_w = standing([0.0, 0.0, 0.0]);
+        let walk_wish = Wish { along: [s.speed, 0.0], ..Wish::default() };
+        for _ in 0..180 {
+            let prev_feet = walk_w.feet;
+            let landing_vz = walk_w.step_tracked(DT, &walk_wish, &world, &s, ENV);
+            walk_tracker.advance(
+                FootstepStep { prev_feet, landing_vz, dt: DT, sprinting: false, forward_xy: forward },
+                &walk_w,
+                |_| (FootstepSurface::Wood, 0.25),
+                &mut events,
+            );
+            walk_events.extend_from_slice(&events);
+        }
+        let walk_dist = walk_w.feet[0];
+        let expected_walk = (walk_dist / WALK_STRIDE_LENGTH_M).floor() as usize;
+        assert!(
+            walk_events.len().abs_diff(expected_walk) <= 1 && walk_events.len() >= 10,
+            "walk steps {} vs expected ~{expected_walk} over {walk_dist} m",
+            walk_events.len()
+        );
+        for (i, ev) in walk_events.iter().enumerate() {
+            let expect_left = i % 2 == 0;
+            assert_eq!(ev.is_left, expect_left, "step {i} must alternate left/right");
+            assert!(!ev.is_landing);
+            assert_eq!(ev.surface, FootstepSurface::Wood);
+            assert!((ev.wetness - 0.25).abs() < 1e-6);
+            // Walking along +X => right = [0, -1], so left foot has y = +0.14, right foot y = -0.14.
+            let expected_y = if expect_left { FOOT_LATERAL_OFFSET_M } else { -FOOT_LATERAL_OFFSET_M };
+            assert!(
+                (ev.position_m[1] - expected_y).abs() < 1e-9,
+                "foot lateral offset y={}",
+                ev.position_m[1]
+            );
+        }
+
+        // Sprinting: larger stride (1.05 m vs 0.72 m) -> fewer steps per metre over same distance!
+        let mut sprint_events = Vec::new();
+        let mut sprint_tracker = FootstepTracker::new();
+        let mut sprint_w = standing([0.0, 0.0, 0.0]);
+        let sprint_wish = Wish { along: [s.speed * s.sprint, 0.0], ..Wish::default() };
+        while sprint_w.feet[0] < walk_dist {
+            let prev_feet = sprint_w.feet;
+            let landing_vz = sprint_w.step_tracked(DT, &sprint_wish, &world, &s, ENV);
+            sprint_tracker.advance(
+                FootstepStep { prev_feet, landing_vz, dt: DT, sprinting: true, forward_xy: forward },
+                &sprint_w,
+                |_| (FootstepSurface::Stone, 0.0),
+                &mut events,
+            );
+            sprint_events.extend_from_slice(&events);
+        }
+        let expected_sprint = (sprint_w.feet[0] / SPRINT_STRIDE_LENGTH_M).floor() as usize;
+        assert!(
+            sprint_events.len().abs_diff(expected_sprint) <= 1,
+            "sprint steps {} vs expected ~{expected_sprint}",
+            sprint_events.len()
+        );
+        assert!(
+            sprint_events.len() < walk_events.len(),
+            "same distance must take fewer sprinting steps ({}) than walking ({})",
+            sprint_events.len(),
+            walk_events.len()
+        );
+
+        // 3. Landing threshold: micro-drop < 0.5 m/s stays silent; jump landing >= 0.5 m/s fires once.
+        let mut tiny_drop =
+            Walker { feet: [0.0, 0.0, 0.005], flying: false, on_ground: false, ..Walker::default() };
+        let mut drop_tracker = FootstepTracker::new();
+        let mut tiny_landed = Vec::new();
+        for _ in 0..20 {
+            let prev_feet = tiny_drop.feet;
+            let landing_vz = tiny_drop.step_tracked(DT, &Wish::default(), &world, &s, ENV);
+            drop_tracker.advance(
+                FootstepStep { prev_feet, landing_vz, dt: DT, sprinting: false, forward_xy: forward },
+                &tiny_drop,
+                |_| (FootstepSurface::Stone, 0.0),
+                &mut events,
+            );
+            tiny_landed.extend_from_slice(&events);
+        }
+        assert!(tiny_drop.on_ground && tiny_landed.is_empty(), "micro-jitter < 0.5 m/s must stay silent");
+
+        let mut jumper = standing([0.0, 0.0, 0.0]);
+        let mut jump_tracker = FootstepTracker::new();
+        let mut jump_events = Vec::new();
+        let prev_feet = jumper.feet;
+        let landing_vz = jumper.step_tracked(DT, &Wish { jump: true, ..Wish::default() }, &world, &s, ENV);
+        jump_tracker.advance(
+            FootstepStep { prev_feet, landing_vz, dt: DT, sprinting: false, forward_xy: forward },
+            &jumper,
+            |_| (FootstepSurface::GravelDirt, 0.0),
+            &mut events,
+        );
+        jump_events.extend_from_slice(&events);
+        for _ in 0..120 {
+            let prev_feet = jumper.feet;
+            let landing_vz = jumper.step_tracked(DT, &Wish::default(), &world, &s, ENV);
+            jump_tracker.advance(
+                FootstepStep { prev_feet, landing_vz, dt: DT, sprinting: false, forward_xy: forward },
+                &jumper,
+                |_| (FootstepSurface::GravelDirt, 0.0),
+                &mut events,
+            );
+            jump_events.extend_from_slice(&events);
+        }
+        assert_eq!(jump_events.len(), 1, "single jump must produce one landing thud");
+        assert!(jump_events[0].is_landing && jump_events[0].impact_speed_mps > 3.0);
+
+        // 4. Flying and noclip emit zero footsteps even while moving fast.
+        for (flying, noclip) in [(true, false), (false, true)] {
+            let mut ghost = Walker { feet: [0.0, 0.0, 2.0], flying, noclip, ..Walker::default() };
+            let mut g_tracker = FootstepTracker::new();
+            for _ in 0..60 {
+                let prev_feet = ghost.feet;
+                let landing_vz = ghost.step_tracked(DT, &walk_wish, &world, &s, ENV);
+                g_tracker.advance(
+                    FootstepStep { prev_feet, landing_vz, dt: DT, sprinting: false, forward_xy: forward },
+                    &ghost,
+                    |_| (FootstepSurface::Stone, 0.0),
+                    &mut events,
+                );
+                assert!(events.is_empty(), "flying={flying}/noclip={noclip} must emit zero footsteps");
+            }
+        }
     }
 }

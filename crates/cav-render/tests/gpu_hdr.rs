@@ -81,7 +81,7 @@ fn cube_frame(albedo: [u8; 3], world_id: u64) -> WorldFrame {
     };
     let cells =
         ChunkCells { key, leaves: vec![Leaf { key: 0, level: 5, count: 1, material: 0 }], palette: vec![0] };
-    frame.chunks.insert(key, Arc::new(cells));
+    frame.chunks_mut().insert(key, Arc::new(cells));
     frame
 }
 
@@ -114,8 +114,8 @@ fn small_world_frame(spec: &SceneSpec) -> WorldFrame {
         ring: ring(world_spec.lod.error_px),
         levels: 2,
         extent: world.extent(),
-        chunks,
-        bricks,
+        chunks: Arc::new(chunks),
+        bricks: Arc::new(bricks),
         world: world_spec.hash(),
         pending: 0,
         waiting: HashSet::new(),
@@ -377,7 +377,7 @@ fn emitter_step_world() -> WorldFrame {
         world: 2117,
         ..WorldFrame::default()
     };
-    frame.chunks.insert(key, Arc::new(ChunkCells { key, leaves, palette: vec![0] }));
+    frame.chunks_mut().insert(key, Arc::new(ChunkCells { key, leaves, palette: vec![0] }));
     frame
 }
 

@@ -97,7 +97,7 @@ fn foliage_world_frame(materials: &[MaterialSpec]) -> WorldFrame {
         world: 42,
         ..WorldFrame::default()
     };
-    frame.chunks.insert(key, Arc::new(ChunkCells { key, leaves, palette: vec![0] }));
+    frame.chunks_mut().insert(key, Arc::new(ChunkCells { key, leaves, palette: vec![0] }));
     frame
 }
 
@@ -300,7 +300,7 @@ fn gpu_vsw_3_inflated_bounds_and_one_px_flutter_fade() {
         world: 7,
         ..WorldFrame::default()
     };
-    world_frame.chunks.insert(key, cells);
+    world_frame.chunks_mut().insert(key, cells);
 
     // Step `v.target` laterally along `cam0.right` until the uninflated `[0..8, 0..8, 0..8]` chunk
     // exits the left frustum edge by <= 0.05 m (inside `inflate = 0.30`).
@@ -532,7 +532,7 @@ fn gpu_vsw_5_striped_flag_and_rope_watertight_no_cracks() {
         world: 77,
         ..WorldFrame::default()
     };
-    frame.chunks.insert(key, Arc::new(ChunkCells { key, leaves, palette: vec![0, 1, 2] }));
+    frame.chunks_mut().insert(key, Arc::new(ChunkCells { key, leaves, palette: vec![0, 1, 2] }));
 
     let mut scene = dev::void();
     scene.materials = mats.clone();

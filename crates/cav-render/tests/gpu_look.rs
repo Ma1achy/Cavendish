@@ -71,7 +71,7 @@ fn cube_frame() -> WorldFrame {
         leaves: vec![cav_core::voxel::Leaf { key: 0, level: 5, count: 1, material: 0 }],
         palette: vec![0],
     };
-    frame.chunks.insert(key, Arc::new(cells));
+    frame.chunks_mut().insert(key, Arc::new(cells));
     frame
 }
 

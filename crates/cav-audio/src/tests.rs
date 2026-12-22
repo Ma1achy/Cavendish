@@ -30,8 +30,8 @@ use crate::{
     DEFAULT_HRTF_LICENCE_TEXT, DEFAULT_MAX_TL_DB, DEFAULT_RAMP_SAMPLES, DEFAULT_SH_RIDGE_LAMBDA, DelayKind,
     DelayLine, DiffractionParams, DirectConfig, DirectModel, Directivity, DistanceGainLaw,
     EAR_BAND_CENTRES_HZ, EAR_BANDS, ECHO_FAN_RAYS, EarBands, EchoFanConfig, EchoTapParams, EigenrayOutcome,
-    FDN_LINES, FdnConfig, FdnReverb, FootstepSpec, GainLaw, Generator, HrirConvolver, HrirPair,
-    HrtfInterpolation, HrtfLicence, HrtfSet, HrtfStorage, IMPACT_WINDOW_SAMPLES, INFRA_BANDS,
+    FDN_LINES, FdnConfig, FdnReverb, FootstepSpec, FootstepTransientSpec, GainLaw, Generator, HrirConvolver,
+    HrirPair, HrtfInterpolation, HrtfLicence, HrtfSet, HrtfStorage, IMPACT_WINDOW_SAMPLES, INFRA_BANDS,
     KEMAR_ILD_AZIMUTHS_DEG, KEMAR_ILD_DB, KEMAR_ILD_FREQS_HZ, KEMAR_ITD_AZIMUTHS_DEG, KEMAR_ITD_US,
     LateTickEvent, MAX_AMBISONIC_CHANNELS, MAX_CLIPMAP_CELLS, MAX_DELAY_SAMPLES, MAX_ECHO_FAN_RAYS,
     MAX_ECHO_HIST_BINS, MAX_ECHO_TAPS, MAX_FDN_DELAY_SAMPLES, MAX_HRIR_TAPS, MAX_HRTF_DIRECTIONS,
@@ -6905,6 +6905,62 @@ fn wire_codec_round_trips_r1_to_r3_and_refuses_corrupt_or_oversized_messages() {
     assert!(decode_message(&over_sources).is_err());
 
     assert!(decode_status(&[0u8; AUDIO_STATUS_BYTES - 1]).is_err());
+}
+
+#[test]
+fn trigger_footstep_wire_codec_roundtrip_and_hostile_rejection() {
+    let valid = AudioWireMessage::TriggerFootstep(FootstepTransientSpec {
+        surface: crate::FootstepSurface::WaterShallow,
+        impact_speed_mps: 6.4,
+        wetness: 0.85,
+        is_landing: true,
+        is_left: false,
+        step_index: 42,
+        pan: -0.35,
+        gain: 1.5,
+    });
+    let bytes = encode_message(&valid).unwrap();
+    assert_eq!(decode_message(&bytes).unwrap(), valid);
+
+    // Truncated & trailing bytes refused.
+    assert!(decode_message(&bytes[..bytes.len() - 1]).is_err());
+    let mut trailing = bytes.clone();
+    trailing.push(0);
+    assert!(decode_message(&trailing).is_err());
+
+    // Invalid surface tag (`bytes[6]`) refused.
+    let mut bad_surface = bytes.clone();
+    bad_surface[6] = 99;
+    assert!(decode_message(&bad_surface).is_err());
+
+    // Hostile out-of-range / non-finite fields refused by both encode_message and crafted wire bytes.
+    // Wire layout after header(6) + surface(1) = 7:
+    //   [7..15] impact_speed_mps (f64), [15..19] wetness (f32), [19] is_landing, [20] is_left,
+    //   [21..29] step_index, [29..37] pan (f64), [37..45] gain (f64).
+    let base = match valid {
+        AudioWireMessage::TriggerFootstep(s) => s,
+        _ => unreachable!(),
+    };
+    let bad_specs = [
+        FootstepTransientSpec { impact_speed_mps: f64::NAN, ..base },
+        FootstepTransientSpec { impact_speed_mps: f64::INFINITY, ..base },
+        FootstepTransientSpec { impact_speed_mps: -1.0, ..base },
+        FootstepTransientSpec { wetness: f32::NAN, ..base },
+        FootstepTransientSpec { wetness: 1.5, ..base },
+        FootstepTransientSpec { pan: 1.5, ..base },
+        FootstepTransientSpec { gain: f64::MAX, ..base },
+        FootstepTransientSpec { gain: f64::NAN, ..base },
+        FootstepTransientSpec { gain: -0.1, ..base },
+    ];
+    for s in bad_specs {
+        assert!(encode_message(&AudioWireMessage::TriggerFootstep(s)).is_err());
+        let mut crafted = bytes.clone();
+        crafted[7..15].copy_from_slice(&s.impact_speed_mps.to_le_bytes());
+        crafted[15..19].copy_from_slice(&s.wetness.to_bits().to_le_bytes());
+        crafted[29..37].copy_from_slice(&s.pan.to_le_bytes());
+        crafted[37..45].copy_from_slice(&s.gain.to_le_bytes());
+        assert!(decode_message(&crafted).is_err(), "crafted wire bytes for {s:?} must fail");
+    }
 }
 
 #[test]

@@ -1624,22 +1624,26 @@ impl Streaming {
     fn retain_resident(&mut self, keep: &HashSet<Want>) {
         let mut freed = 0usize;
         let mut removed = false;
-        self.frame.chunks.retain(|key, cells| {
-            let stays = keep.contains(&(0, *key));
-            if !stays {
-                freed += cells.bytes();
-                removed = true;
-            }
-            stays
-        });
-        self.frame.bricks.retain(|want, brick| {
-            let stays = keep.contains(want);
-            if !stays {
-                freed += brick.bytes();
-                removed = true;
-            }
-            stays
-        });
+        if self.frame.chunks.keys().any(|key| !keep.contains(&(0, *key))) {
+            Arc::make_mut(&mut self.frame.chunks).retain(|key, cells| {
+                let stays = keep.contains(&(0, *key));
+                if !stays {
+                    freed += cells.bytes();
+                    removed = true;
+                }
+                stays
+            });
+        }
+        if self.frame.bricks.keys().any(|want| !keep.contains(want)) {
+            Arc::make_mut(&mut self.frame.bricks).retain(|want, brick| {
+                let stays = keep.contains(want);
+                if !stays {
+                    freed += brick.bytes();
+                    removed = true;
+                }
+                stays
+            });
+        }
         self.frame.surfaces.retain(|want, surface| {
             let stays = keep.contains(want);
             if !stays {
@@ -2114,7 +2118,7 @@ impl Streaming {
                 match brick {
                     Some(brick) if self.fits(brick.bytes()) => {
                         self.bytes += brick.bytes();
-                        self.frame.bricks.insert((level, key), Arc::new(brick));
+                        self.frame.bricks_mut().insert((level, key), Arc::new(brick));
                         self.bump_frame_revision();
                         true
                     }
@@ -2136,7 +2140,7 @@ impl Streaming {
                         let total = brick.bytes() + surface_bytes;
                         if self.fits(total) {
                             self.bytes += total;
-                            self.frame.bricks.insert((level, key), brick);
+                            self.frame.bricks_mut().insert((level, key), brick);
                             self.frame.surfaces.insert((level, key), surface);
                             self.bump_frame_revision();
                             true
@@ -2306,7 +2310,7 @@ impl Streaming {
             Some(cells) if !self.fits(cells.bytes()) => false,
             Some(cells) => {
                 self.bytes += cells.bytes();
-                self.frame.chunks.insert(want.1, cells);
+                self.frame.chunks_mut().insert(want.1, cells);
                 self.bump_frame_revision();
                 true
             }

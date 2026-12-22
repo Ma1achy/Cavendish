@@ -12,10 +12,11 @@ use crate::{
     AmbisonicOrder, AudificationConfig, AudificationInterpolation, Audifier, AudioError, AudioEvent,
     AudioRenderer, BLOCKS_PER_TICK, BandFilterKind, BinauralParams, BinauralSpatialiser,
     CONTROL_TICK_SAMPLES, ControlTick, DelayKind, DiffractionParams, Directivity, EAR_BANDS, EarconKind,
-    EchoTapParams, GainLaw, Generator, HrtfInterpolation, INFRA_BANDS, MAX_AUDIFICATION_READINGS,
-    MAX_DELAY_SAMPLES, MAX_ECHO_TAPS, MAX_SAMPLE_TABLE_LEN, MAX_SOURCES, QualityRung, RenderConfig,
-    ReverbParams, SAMPLE_RATE_HZ, SonificationBus, SonificationSettings, SoundSource, SourceAttachment,
-    SourceId, SourceParams, StereoFrame, TickSnapshot, TonePartial,
+    EchoTapParams, FootstepSurface, FootstepTransientSpec, GainLaw, Generator, HrtfInterpolation,
+    INFRA_BANDS, MAX_AUDIFICATION_READINGS, MAX_DELAY_SAMPLES, MAX_ECHO_TAPS, MAX_SAMPLE_TABLE_LEN,
+    MAX_SOURCES, QualityRung, RenderConfig, ReverbParams, SAMPLE_RATE_HZ, SonificationBus,
+    SonificationSettings, SoundSource, SourceAttachment, SourceId, SourceParams, StereoFrame, TickSnapshot,
+    TonePartial, TransientMixer,
 };
 
 /// 4-byte wire magic (`"CAVA"`).
@@ -44,6 +45,7 @@ const TAG_STATUS: u8 = 5;
 const TAG_SET_SONIFICATION: u8 = 6;
 const TAG_TRIGGER_EARCON_NOW: u8 = 7;
 const TAG_SET_AUDIFIER: u8 = 8;
+const TAG_TRIGGER_FOOTSTEP: u8 = 9;
 
 /// Control-plane -> audio-plane message transferred via `postMessage` without shared memory.
 #[derive(Clone, Debug, PartialEq)]
@@ -84,6 +86,8 @@ pub enum AudioWireMessage {
     },
     /// Installs or clears an [`Audifier`] reading buffer on the worklet's [`SonificationBus`].
     SetAudifier(Option<Box<Audifier>>),
+    /// Triggers one physical interactive footstep or landing transient on the audio plane.
+    TriggerFootstep(FootstepTransientSpec),
 }
 
 /// Audio-plane -> control-plane progress report posted from the `AudioWorklet` over `MessagePort`.
@@ -105,6 +109,7 @@ pub struct WorkletAudioEngine {
     sample_rate_hz: u32,
     renderer: Option<AudioRenderer>,
     sonify_bus: SonificationBus,
+    transient_mixer: TransientMixer,
     active_epoch: u64,
     master_gain: f64,
     played_samples: u64,
@@ -123,10 +128,12 @@ impl WorkletAudioEngine {
     /// Returns [`AudioError::InvalidSampleRate`] if `sample_rate_hz == 0`.
     pub fn try_new(sample_rate_hz: u32) -> Result<Self, AudioError> {
         let sonify_bus = SonificationBus::try_new_preallocated(sample_rate_hz)?;
+        let transient_mixer = TransientMixer::try_new(sample_rate_hz)?;
         Ok(Self {
             sample_rate_hz,
             renderer: None,
             sonify_bus,
+            transient_mixer,
             active_epoch: 0,
             master_gain: 1.0,
             played_samples: 0,
@@ -231,6 +238,10 @@ impl WorkletAudioEngine {
                 self.sonify_bus.set_audifier(audifier.map(|b| *b));
                 Ok(())
             }
+            AudioWireMessage::TriggerFootstep(spec) => {
+                self.transient_mixer.trigger(&spec);
+                Ok(())
+            }
         }
     }
 
@@ -249,6 +260,7 @@ impl WorkletAudioEngine {
         } else {
             world_buf.fill(StereoFrame::ZERO);
         }
+        self.transient_mixer.render_add(world_buf);
         let buf = &mut self.scratch[..frame_count];
         if self.sonify_bus.is_active() {
             let sonify_buf = &mut self.sonify_scratch[..frame_count];
@@ -273,7 +285,11 @@ impl WorkletAudioEngine {
             Some(r) => left.len().min(r.len()),
             None => left.len(),
         };
-        if (self.renderer.is_none() && !self.sonify_bus.is_active()) || frame_count == 0 {
+        if (self.renderer.is_none()
+            && !self.sonify_bus.is_active()
+            && !self.transient_mixer.has_active_voices())
+            || frame_count == 0
+        {
             left.fill(0.0);
             if let Some(r) = right {
                 r.fill(0.0);
@@ -293,6 +309,7 @@ impl WorkletAudioEngine {
         } else {
             world_buf.fill(StereoFrame::ZERO);
         }
+        self.transient_mixer.render_add(world_buf);
         let buf = &mut self.scratch[..frame_count];
         if self.sonify_bus.is_active() {
             let sonify_buf = &mut self.sonify_scratch[..frame_count];
@@ -487,6 +504,18 @@ pub fn encode_message(msg: &AudioWireMessage) -> Result<Vec<u8>, AudioError> {
                 }
             }
         }
+        AudioWireMessage::TriggerFootstep(spec) => {
+            spec.validate()?;
+            out.push(TAG_TRIGGER_FOOTSTEP);
+            out.push(spec.surface.tag());
+            push_f64(&mut out, spec.impact_speed_mps);
+            push_u32(&mut out, spec.wetness.to_bits());
+            out.push(u8::from(spec.is_landing));
+            out.push(u8::from(spec.is_left));
+            push_u64(&mut out, spec.step_index);
+            push_f64(&mut out, spec.pan);
+            push_f64(&mut out, spec.gain);
+        }
     }
     if out.len() > MAX_WIRE_BYTES {
         return Err(AudioError::InvalidHrtfDataset { reason: "audio wire message exceeds MAX_WIRE_BYTES" });
@@ -647,6 +676,30 @@ pub fn decode_message(bytes: &[u8]) -> Result<AudioWireMessage, AudioError> {
             }
             _ => return Err(AudioError::InvalidHrtfDataset { reason: "invalid audifier presence tag" }),
         },
+        TAG_TRIGGER_FOOTSTEP => {
+            let tag_s = r.read_u8()?;
+            let surface = FootstepSurface::from_tag(tag_s)
+                .ok_or(AudioError::InvalidHrtfDataset { reason: "invalid footstep surface tag" })?;
+            let impact_speed_mps = r.read_f64()?;
+            let wetness = f32::from_bits(r.read_u32()?);
+            let is_landing = r.read_bool()?;
+            let is_left = r.read_bool()?;
+            let step_index = r.read_u64()?;
+            let pan = r.read_f64()?;
+            let gain = r.read_f64()?;
+            let spec = FootstepTransientSpec {
+                surface,
+                impact_speed_mps,
+                wetness,
+                is_landing,
+                is_left,
+                step_index,
+                pan,
+                gain,
+            };
+            spec.validate()?;
+            AudioWireMessage::TriggerFootstep(spec)
+        }
         _ => return Err(AudioError::InvalidHrtfDataset { reason: "unknown audio wire message tag" }),
     };
     if !r.is_empty() {

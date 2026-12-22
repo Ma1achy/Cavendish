@@ -125,9 +125,11 @@ pub use ambisonics::{
 };
 pub use bands::{BandFilterKind, EarBands, FourBands, OctaveShelfBank, OnePole, OnePoleBands};
 pub use builders::{
-    ContactImpactSpec, DEFAULT_TYRE_REF_POWER_W, DEFAULT_TYRE_REF_SPEED_M_S, DEFAULT_TYRE_SPEED_EXPONENT,
-    DEFAULT_WIND_REF_POWER_W, FootstepSpec, IMPACT_WINDOW_SAMPLES, VehicleEngineSpec, VehicleTyreSpec,
-    WindNoiseSpec,
+    ClothFlutterSpec, ContactImpactSpec, DEFAULT_CLOTH_REF_POWER_W, DEFAULT_TYRE_REF_POWER_W,
+    DEFAULT_TYRE_REF_SPEED_M_S, DEFAULT_TYRE_SPEED_EXPONENT, DEFAULT_WATER_REF_POWER_W,
+    DEFAULT_WIND_REF_POWER_W, FootstepSpec, FootstepSurface, FootstepTransientSpec, IMPACT_WINDOW_SAMPLES,
+    MAX_TRANSIENT_VOICES, TransientMixer, VehicleEngineSpec, VehicleTyreSpec, WaterLapSpec, WindNoiseSpec,
+    synthesise_footstep_transient,
 };
 pub use clock::{ControlTick, PoseKeyframe, PoseTrack, SampleClock};
 pub use delay::{DelayKind, DelayLine};

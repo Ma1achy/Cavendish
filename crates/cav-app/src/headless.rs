@@ -222,3 +222,40 @@ mod tests {
         );
     }
 }
+
+#[cfg(test)]
+mod bench_wave8c {
+    use super::*;
+    use crate::panes::NoSurface;
+    use cav_engine::{Command, Target};
+
+    #[test]
+    #[ignore = "paired Wave 8C release CPU microbenchmark"]
+    fn opt_wave8c_bench_shell_ui() {
+        let size = [1440, 900];
+        let frames = 200usize;
+        for scene in ["sway-garden", "aegean-village", "alpine-valley"] {
+            for (sel_label, target) in [("none", None), ("body1", Some(Target::Body(1)))] {
+                let mut shell = Shell::new();
+                shell.engine.hold_workers(true);
+                shell.engine.set_background_streaming(false);
+                shell.run(&format!("load {scene}")).unwrap();
+                shell.apply(Command::Select(target));
+
+                let ctx = context();
+                let mut clock = 0.0;
+                // Warm up egui panel layout and font atlas.
+                run_frames(&ctx, &mut shell, &mut NoSurface, size, &mut clock, vec![Vec::new(); 5]);
+
+                let started = web_time::Instant::now();
+                run_frames(&ctx, &mut shell, &mut NoSurface, size, &mut clock, vec![Vec::new(); frames]);
+                let total_ms = started.elapsed().as_secs_f64() * 1e3;
+                let per_frame_ms = total_ms / frames as f64;
+                eprintln!(
+                    "OPT_WAVE8C_SHELL_UI scene={scene} selection={sel_label} frames={frames} \
+                     total_ms={total_ms:.2} mean_ms={per_frame_ms:.4}"
+                );
+            }
+        }
+    }
+}

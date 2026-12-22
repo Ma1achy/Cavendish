@@ -590,17 +590,20 @@ fn item(
     // What it is ("point mass", "tower") is the row's tooltip, not painted on it.
     let response = response.on_hover_text(words);
     shell.layout.outline.push((target, response.rect));
-    // (The last text painted for this row: a frame may be laid out twice.)
-    let painted = shell
-        .layout
-        .row_texts
-        .iter()
-        .rev()
-        .find(|(row, _)| *row == id)
-        .map_or(String::new(), |(_, t)| t.clone());
+    let renaming = shell.renaming.as_ref().is_some_and(|(t, _)| *t == target);
+    let painted = if !renaming {
+        label.to_owned()
+    } else {
+        shell
+            .layout
+            .row_texts
+            .iter()
+            .rev()
+            .find(|(row, _)| *row == id)
+            .map_or(String::new(), |(_, t)| t.clone())
+    };
     shell.layout.outline_words.push((target, label.to_owned(), painted));
     let keyed = shell.take_click(&id);
-    let renaming = shell.renaming.as_ref().is_some_and(|(t, _)| *t == target);
     if renaming {
         let at = Rect::from_min_max(
             pos2(response.rect.left() + NAME_AT + INDENT * depth as f32 - 2.0, response.rect.top()),
@@ -687,7 +690,7 @@ fn item(
 /// The "Move to" list of a right-click menu: none, and the folders `item` may go into (those of
 /// its group, in the tree's order, indented by their depth), each a `folder move`.
 pub(crate) fn move_menu(shell: &mut Shell, ui: &mut egui::Ui, item: &FolderItem) {
-    let spec = shell.engine.spec().clone();
+    let spec = shell.engine.spec_arc();
     let Some((group, _)) = place_of(&spec, item) else { return };
     let mut places: Vec<(Option<String>, String)> = vec![(None, "none".to_owned())];
     fn walk(
@@ -1138,8 +1141,8 @@ pub fn outliner(shell: &mut Shell, ui: &mut egui::Ui) {
     ui.add_space(theme::GRID);
     let filter = shell.tree_filter.trim().to_lowercase();
     let wanted = |label: &str| filter.is_empty() || label.to_lowercase().contains(&filter);
-    let spec = shell.engine.spec().clone();
-    let reply = shell.reading().clone();
+    let spec = shell.engine.spec_arc();
+    let reply = shell.reading_arc();
     let silent = crate::panels::silent(&spec);
     // The folder in focus, and the one being renamed, are folders of this scene.
     if shell.tree_focus.as_ref().is_some_and(|f| spec.folder(f).is_none()) {
@@ -1301,8 +1304,8 @@ fn heading(text: impl Into<String>) -> RichText {
 /// points stand under one another (S20, `docs/design/workspace.md` §0).
 pub fn readings(shell: &mut Shell, ui: &mut egui::Ui) {
     theme::dense(ui, 0.0);
-    let reply = shell.reading().clone();
-    let spec = shell.engine.spec().clone();
+    let reply = shell.reading_arc();
+    let spec = shell.engine.spec_arc();
     let silent = crate::panels::silent(&spec);
     let towers = spec.array.towers.len().min(crate::panels::MAX_OUTLINE_ROWS);
     let values =
@@ -1379,7 +1382,7 @@ pub fn probe(shell: &mut Shell, ui: &mut egui::Ui) {
             .on_hover_text("with the Probe tool in hand, click a point of the view");
         return;
     };
-    let spec = shell.engine.spec().clone();
+    let spec = shell.engine.spec_arc();
     let [x, y, z] = probed.point;
     let short = crate::panels::short_number;
     let g = cav_core::Vec3::from_array(probed.g);

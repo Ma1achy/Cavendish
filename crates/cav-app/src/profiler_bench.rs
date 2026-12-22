@@ -1385,7 +1385,7 @@ pub(crate) fn draw_window(shell: &mut Shell, ctx: &egui::Context) {
     let default_w = (room.width() - 48.0).clamp(360.0, 560.0);
     let max_h = (room.height() - 96.0).max(260.0);
 
-    egui::Window::new("Profiler & Benchmark")
+    let resp = egui::Window::new("Profiler & Benchmark")
         .open(&mut open)
         .collapsible(false)
         .resizable(true)
@@ -1397,13 +1397,16 @@ pub(crate) fn draw_window(shell: &mut Shell, ctx: &egui::Context) {
                 ui.separator();
                 draw_sparkline(shell, ui);
                 ui.separator();
-                draw_subsystems(shell, ui);
-                ui.separator();
                 draw_benchmark_controls(shell, ui);
                 ui.separator();
                 draw_export_bar(shell, ctx, ui);
+                ui.separator();
+                draw_subsystems(shell, ui);
             });
         });
+    if let Some(inner) = resp {
+        shell.layout.buttons.push(("profiler/window".to_owned(), inner.response.rect));
+    }
 
     shell.profiler.set_open(open);
 }
@@ -1502,7 +1505,7 @@ fn draw_sparkline(shell: &Shell, ui: &mut egui::Ui) {
     }
 }
 
-fn draw_subsystems(shell: &Shell, ui: &mut egui::Ui) {
+fn draw_subsystems(shell: &mut Shell, ui: &mut egui::Ui) {
     let last = shell.profiler.live_frames.back();
     let engine_mean = summarize_phase_ms(
         &shell.profiler.live_frames.iter().map(|s| s.cpu_phases.engine_step_ms).collect::<Vec<_>>(),
@@ -1517,7 +1520,8 @@ fn draw_subsystems(shell: &Shell, ui: &mut egui::Ui) {
         &shell.profiler.live_frames.iter().map(|s| s.cpu_phases.render_submit_ms).collect::<Vec<_>>(),
     );
 
-    ui.label(RichText::new("CPU Subsystems").strong().size(theme::BODY_PT));
+    let cpu_heading = ui.label(RichText::new("CPU Subsystems").strong().size(theme::BODY_PT));
+    shell.layout.buttons.push(("profiler/cpu_subsystems".to_owned(), cpu_heading.rect));
     egui::Grid::new("prof_cpu_grid").num_columns(3).spacing([14.0, 2.0]).show(ui, |ui| {
         ui.label(RichText::new("Phase").size(theme::SMALL_PT).color(theme::WEAK));
         ui.label(RichText::new("Last").size(theme::SMALL_PT).color(theme::WEAK));
@@ -1578,22 +1582,61 @@ fn draw_subsystems(shell: &Shell, ui: &mut egui::Ui) {
         );
 
         if let Some(gpu_ms) = sample.gpu_frame_ms {
-            let passes_text = if sample.gpu_passes.is_empty() {
+            let mut sorted_passes = sample.gpu_passes.clone();
+            sorted_passes.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(b.0)));
+            let top_text = if sorted_passes.is_empty() {
                 "no pass scopes".to_owned()
             } else {
-                sample
-                    .gpu_passes
+                const TOP_PASSES: usize = 4;
+                let mut text = sorted_passes
                     .iter()
-                    .map(|(name, ms)| format!("{} {:.2}", name.trim_start_matches("gpu."), ms))
+                    .take(TOP_PASSES)
+                    .map(|(name, ms)| format!("{} {ms:.2}", name.trim_start_matches("gpu.")))
                     .collect::<Vec<_>>()
-                    .join(" · ")
+                    .join(" · ");
+                if sorted_passes.len() > TOP_PASSES {
+                    text.push_str(&format!(" · +{} more", sorted_passes.len() - TOP_PASSES));
+                }
+                text
             };
             ui.label(
-                RichText::new(format!("GPU frame {gpu_ms:.2} ms ({passes_text})"))
+                RichText::new(format!("GPU frame {gpu_ms:.2} ms (top: {top_text})"))
                     .monospace()
                     .size(theme::SMALL_PT)
                     .color(theme::GOLD),
             );
+            if !sorted_passes.is_empty() {
+                egui::CollapsingHeader::new(
+                    RichText::new(format!("All GPU passes ({})", sorted_passes.len()))
+                        .size(theme::SMALL_PT)
+                        .color(theme::WEAK),
+                )
+                .id_salt("prof_gpu_passes_all")
+                .default_open(false)
+                .show(ui, |ui| {
+                    egui::Grid::new("prof_gpu_passes_grid").num_columns(4).spacing([10.0, 2.0]).show(
+                        ui,
+                        |ui| {
+                            for pair in sorted_passes.chunks(2) {
+                                for (name, ms) in pair {
+                                    ui.label(
+                                        RichText::new(name.trim_start_matches("gpu."))
+                                            .monospace()
+                                            .size(theme::SMALL_PT)
+                                            .color(theme::WEAK),
+                                    );
+                                    ui.label(
+                                        RichText::new(format!("{ms:.2} ms"))
+                                            .monospace()
+                                            .size(theme::SMALL_PT),
+                                    );
+                                }
+                                ui.end_row();
+                            }
+                        },
+                    );
+                });
+            }
         }
         if let Some(w) = sample.workers {
             ui.label(
@@ -1636,11 +1679,11 @@ fn draw_benchmark_controls(shell: &mut Shell, ui: &mut egui::Ui) {
     let running = shell.profiler.is_running();
 
     ui.horizontal_wrapped(|ui| {
-        if ui
+        let run_active = ui
             .add_enabled(!running, Button::new("Run Active Scene"))
-            .on_hover_text("180 frames of deterministic camera orbit + pan + zoom on the active scene")
-            .clicked()
-        {
+            .on_hover_text("180 frames of deterministic camera orbit + pan + zoom on the active scene");
+        shell.layout.buttons.push(("profiler/run_active".to_owned(), run_active.rect));
+        if run_active.clicked() {
             let reload = shell.profiler.include_fresh_reload;
             if let Err(why) = shell
                 .profiler
@@ -1649,16 +1692,16 @@ fn draw_benchmark_controls(shell: &mut Shell, ui: &mut egui::Ui) {
                 shell.profiler.feedback = Some((why, Instant::now()));
             }
         }
-        if ui
-            .add_enabled(!running, Button::new("Run Complex Suite"))
-            .on_hover_text(
-                "Loads and benchmarks lighting-plaza, tree-arboretum, aegean-village, alpine-valley",
-            )
-            .clicked()
-        {
+        let run_suite = ui.add_enabled(!running, Button::new("Run Complex Suite")).on_hover_text(
+            "Loads and benchmarks lighting-plaza, tree-arboretum, aegean-village, alpine-valley",
+        );
+        shell.layout.buttons.push(("profiler/run_suite".to_owned(), run_suite.rect));
+        if run_suite.clicked() {
             let _ = shell.profiler.start_benchmark(BenchMode::ComplexSuite, &mut shell.engine);
         }
-        if ui.add_enabled(running, Button::new("Stop")).clicked()
+        let stop_btn = ui.add_enabled(running, Button::new("Stop"));
+        shell.layout.buttons.push(("profiler/stop".to_owned(), stop_btn.rect));
+        if stop_btn.clicked()
             && let Some(msg) = shell.profiler.stop_benchmark(&mut shell.engine)
         {
             shell.profiler.feedback = Some((msg, Instant::now()));
@@ -1721,10 +1764,11 @@ fn draw_export_bar(shell: &mut Shell, ctx: &egui::Context, ui: &mut egui::Ui) {
         .unwrap_or_else(|| shell.engine.spec().name.clone());
 
     ui.horizontal(|ui| {
-        if ui
+        let copy_btn = ui
             .add_enabled(has_json, Button::new("Copy JSON"))
-            .on_hover_text("Copy the benchmark (or live snapshot) JSON report to the clipboard")
-            .clicked()
+            .on_hover_text("Copy the benchmark (or live snapshot) JSON report to the clipboard");
+        shell.layout.buttons.push(("profiler/copy_json".to_owned(), copy_btn.rect));
+        if copy_btn.clicked()
             && let Some(json) = shell.profiler.latest_or_live_json()
         {
             match crate::platform::copy_text_to_clipboard(ctx, &json) {
@@ -1738,10 +1782,11 @@ fn draw_export_bar(shell: &mut Shell, ctx: &egui::Context, ui: &mut egui::Ui) {
             }
         }
 
-        if ui
+        let download_btn = ui
             .add_enabled(has_json, Button::new("Download JSON"))
-            .on_hover_text("Download cavendish-benchmark-<scene>.json")
-            .clicked()
+            .on_hover_text("Download cavendish-benchmark-<scene>.json");
+        shell.layout.buttons.push(("profiler/download_json".to_owned(), download_btn.rect));
+        if download_btn.clicked()
             && let Some(json) = shell.profiler.latest_or_live_json()
         {
             let filename = format!("cavendish-benchmark-{scene_slug}.json");
@@ -2104,5 +2149,53 @@ mod tests {
         // Preview JSON cache populates cleanly and matches cached_preview_json across frames.
         assert!(shell.profiler.cached_preview_json().is_some());
         shell.run("bench stop").unwrap();
+    }
+
+    #[test]
+    fn window_places_benchmark_controls_and_export_above_subsystems() {
+        let mut shell = Shell::new();
+        shell.profiler.set_open(true);
+        shell.profiler.live_frames.push_back(FrameSample {
+            frame_dt_ms: 8.5,
+            cpu_frame_ms: 3.1,
+            gpu_frame_ms: Some(4.8),
+            gpu_passes: vec![
+                ("gpu.scene", 2.9),
+                ("gpu.hiz_phase1", 0.5),
+                ("gpu.hiz", 0.4),
+                ("gpu.cull", 0.3),
+                ("gpu.clouds", 0.7),
+            ],
+            ..Default::default()
+        });
+
+        let ctx = context();
+        let mut clock = 0.0;
+        let size = [1280, 720];
+        run_frames(&ctx, &mut shell, &mut NoSurface, size, &mut clock, vec![Vec::new(), Vec::new()]);
+
+        let win = shell.layout().button("profiler/window").expect("profiler/window rect");
+        let run_active = shell.layout().button("profiler/run_active").expect("profiler/run_active rect");
+        let run_suite = shell.layout().button("profiler/run_suite").expect("profiler/run_suite rect");
+        let copy_json = shell.layout().button("profiler/copy_json").expect("profiler/copy_json rect");
+        let download_json =
+            shell.layout().button("profiler/download_json").expect("profiler/download_json rect");
+        let subsystems = shell.layout().button("profiler/cpu_subsystems").expect("profiler/cpu_subsystems");
+
+        for (label, rect) in [
+            ("run_active", run_active),
+            ("run_suite", run_suite),
+            ("copy_json", copy_json),
+            ("download_json", download_json),
+        ] {
+            assert!(
+                win.contains_rect(rect),
+                "{label} ({rect:?}) must be visible inside profiler window ({win:?}) without scrolling"
+            );
+            assert!(
+                rect.bottom() <= subsystems.top() + 1.0,
+                "{label} ({rect:?}) must sit above CPU Subsystems ({subsystems:?})"
+            );
+        }
     }
 }
