@@ -75,6 +75,7 @@ pub(crate) struct AutoExposureGpu {
     uniform: TrackedBuffer,
     histogram: TrackedBuffer,
     cached_group: Option<(u64, wgpu::BindGroup)>,
+    last_uniform: Option<AutoExposureUniform>,
 }
 
 impl AutoExposureGpu {
@@ -172,6 +173,7 @@ impl AutoExposureGpu {
             uniform,
             histogram,
             cached_group: None,
+            last_uniform: None,
         }
     }
 
@@ -203,7 +205,13 @@ impl AutoExposureGpu {
             dims: [pane_size[0].max(1), pane_size[1].max(1), ctrl_code, mode_code],
             params: [manual_ev, AUTO_EXPOSURE_KEY_TARGET, AUTO_EXPOSURE_VIRTUAL_DT_S, AUTO_EXPOSURE_TAU_S],
         };
-        tracked::write_buffer(gpu, &self.uniform, 0, bytemuck::bytes_of(&u));
+        let uploaded = if self.last_uniform == Some(u) {
+            0
+        } else {
+            tracked::write_buffer(gpu, &self.uniform, 0, bytemuck::bytes_of(&u));
+            self.last_uniform = Some(u);
+            size_of::<AutoExposureUniform>() as u64
+        };
 
         if !self.cached_group.as_ref().is_some_and(|(id, _)| *id == source_id) {
             let bg = gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -228,33 +236,19 @@ impl AutoExposureGpu {
 
         {
             let mut cpass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                label: Some("auto exposure clear"),
-                timestamp_writes: timing.compute_writes("gpu.auto_exposure_clear"),
+                label: Some("auto exposure"),
+                timestamp_writes: timing.compute_writes("gpu.auto_exposure"),
             });
-            cpass.set_pipeline(&self.clear_pipeline);
             cpass.set_bind_group(0, bg, &[]);
+            cpass.set_pipeline(&self.clear_pipeline);
             cpass.dispatch_workgroups(4, 1, 1);
-        }
-        {
-            let mut hpass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                label: Some("auto exposure histogram"),
-                timestamp_writes: timing.compute_writes("gpu.auto_exposure_histogram"),
-            });
-            hpass.set_pipeline(&self.hist_pipeline);
-            hpass.set_bind_group(0, bg, &[]);
-            hpass.dispatch_workgroups(hist_wgs, 1, 1);
-        }
-        {
-            let mut rpass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                label: Some("auto exposure reduce"),
-                timestamp_writes: timing.compute_writes("gpu.auto_exposure_reduce"),
-            });
-            rpass.set_pipeline(&self.reduce_pipeline);
-            rpass.set_bind_group(0, bg, &[]);
-            rpass.dispatch_workgroups(1, 1, 1);
+            cpass.set_pipeline(&self.hist_pipeline);
+            cpass.dispatch_workgroups(hist_wgs, 1, 1);
+            cpass.set_pipeline(&self.reduce_pipeline);
+            cpass.dispatch_workgroups(1, 1, 1);
         }
 
-        (3, 3, size_of::<AutoExposureUniform>() as u64)
+        (1, 3, uploaded)
     }
 
     pub(crate) fn readback(

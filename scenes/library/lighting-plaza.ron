@@ -151,20 +151,20 @@
                 label: "lamp-glow",
                 density: 2200.0,
                 colour: "#ffe699",
-                glow: Some((colour: "#ffbe4f", radiance: 0.06, mode: Surface)),
+                glow: Some((colour: "#ffbe4f", radiance: 0.0032, mode: Surface)),
                 sway: Some((kind: RopeHanging, amplitude_m: 0.07, frequency_hz: 0.85, stiffness: 1.0, wavenumber_rad_per_m: 0.8, flutter_amplitude_m: 0.01, flutter_frequency_hz: 2.5, fade_distance_m: 170.0, height_scale_m: 1.5)),
             ),
             (
                 label: "window-glow",
                 density: 2200.0,
                 colour: "#ffd580",
-                glow: Some((colour: "#ffb447", radiance: 0.015, mode: Surface)),
+                glow: Some((colour: "#ffb447", radiance: 0.0009, mode: Surface)),
             ),
             (
                 label: "lantern-cool",
                 density: 2200.0,
                 colour: "#b8f2ff",
-                glow: Some((colour: "#7ce3ff", radiance: 0.05, mode: Surface)),
+                glow: Some((colour: "#7ce3ff", radiance: 0.0030, mode: Surface)),
             ),
             (
                 label: "cloth-sail",
@@ -359,7 +359,7 @@
         post: Some((
             exposure_ev: 0.0,
             bloom: (
-                strength: 0.04,
+                strength: 0.03,
                 sun_glare: 0.005,
                 psf: PowerLaw(
                     r0_frac: 0.0027777778,

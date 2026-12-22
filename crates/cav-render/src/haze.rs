@@ -924,6 +924,8 @@ pub(crate) struct HazeGpu {
     cores: TrackedBuffer,
     scratch: Option<HazeScratch>,
     frame_index: u32,
+    last_uniform: Option<HazeUniform>,
+    last_cores: Vec<HazeCoreGpu>,
     stamp: crate::renderer::ResourceStamp,
 }
 
@@ -1051,6 +1053,8 @@ impl HazeGpu {
             cores,
             scratch: None,
             frame_index: 0,
+            last_uniform: None,
+            last_cores: Vec::new(),
             stamp: crate::renderer::ResourceStamp::new(),
         }
     }
@@ -1093,15 +1097,26 @@ impl HazeGpu {
             return (0, 0, 0);
         }
         let mut u = *uniform;
-        u.counts[3] = self.frame_index;
-        self.frame_index = self.frame_index.wrapping_add(1);
+        if u.counts[2] == HazeControl::PerFrameDither.shader_code() {
+            u.counts[3] = self.frame_index;
+            self.frame_index = self.frame_index.wrapping_add(1);
+        } else {
+            u.counts[3] = 0;
+        }
 
-        tracked::write_buffer(gpu, &self.uniform, 0, bytemuck::bytes_of(&u));
-        let mut uploaded = size_of::<HazeUniform>() as u64;
+        let mut uploaded = 0u64;
+        if self.last_uniform != Some(u) {
+            tracked::write_buffer(gpu, &self.uniform, 0, bytemuck::bytes_of(&u));
+            self.last_uniform = Some(u);
+            uploaded += size_of::<HazeUniform>() as u64;
+        }
         let core_n = cores.len().min(MAX_HAZE_CORES);
-        if core_n > 0 {
-            let core_bytes = bytemuck::cast_slice(&cores[..core_n]);
+        let active_cores = &cores[..core_n];
+        if core_n > 0 && self.last_cores.as_slice() != active_cores {
+            let core_bytes = bytemuck::cast_slice(active_cores);
             tracked::write_buffer(gpu, &self.cores, 0, core_bytes);
+            self.last_cores.clear();
+            self.last_cores.extend_from_slice(active_cores);
             uploaded += core_bytes.len() as u64;
         }
 
@@ -1653,5 +1668,90 @@ mod tests {
         let resolved = state.resolve(None);
         assert_eq!(resolved.sigma_s, HazeParams::default().sigma_s);
         assert_eq!(HazeParams::default().resolve_with_weather(None, false).sigma_s, DEFAULT_HAZE_SIGMA_S);
+    }
+
+    #[test]
+    fn haze_cube_level_axis_pair_single_pass_matches_six_face_sum() {
+        fn trilinear_6face(corners: [[[f32; 4]; 6]; 8], weights: [f32; 8]) -> [f32; 3] {
+            let mut masked = [0.0f32; 3];
+            let mut kept = 0.0f32;
+            for corner in 0..8 {
+                let w = weights[corner];
+                let v0 = corners[corner][0];
+                if v0[3] < 0.5 {
+                    kept += w;
+                    for face in &corners[corner] {
+                        for c in 0..3 {
+                            masked[c] += face[c] * w;
+                        }
+                    }
+                }
+            }
+            if kept > 1.0e-4 {
+                return masked.map(|v| v / kept);
+            }
+            let mut plain = [0.0f32; 3];
+            for corner in 0..8 {
+                let w = weights[corner];
+                for face in &corners[corner] {
+                    for c in 0..3 {
+                        plain[c] += face[c] * w;
+                    }
+                }
+            }
+            plain
+        }
+
+        fn trilinear_axis_pair(corners: [[[f32; 4]; 6]; 8], weights: [f32; 8]) -> [f32; 3] {
+            let mut masked = [0.0f32; 3];
+            let mut plain = [0.0f32; 3];
+            let mut kept = 0.0f32;
+            for corner in 0..8 {
+                let w = weights[corner];
+                let c0 = corners[corner][0];
+                let sum = [0, 1, 2].map(|ch| {
+                    (corners[corner][0][ch] + corners[corner][1][ch])
+                        + (corners[corner][2][ch] + corners[corner][3][ch])
+                        + (corners[corner][4][ch] + corners[corner][5][ch])
+                });
+                for ch in 0..3 {
+                    plain[ch] += sum[ch] * w;
+                }
+                if c0[3] < 0.5 {
+                    kept += w;
+                    for ch in 0..3 {
+                        masked[ch] += sum[ch] * w;
+                    }
+                }
+            }
+            if kept > 1.0e-4 { masked.map(|v| v / kept) } else { plain }
+        }
+
+        let weights = [0.06, 0.14, 0.11, 0.09, 0.18, 0.12, 0.17, 0.13];
+        for case in 0..3u32 {
+            let mut corners = [[[0.0f32; 4]; 6]; 8];
+            for (ci, c) in corners.iter_mut().enumerate() {
+                let solid = match case {
+                    0 => false,
+                    1 => ci % 2 == 0,
+                    _ => true,
+                };
+                for (fi, face) in c.iter_mut().enumerate() {
+                    let seed = (ci * 7 + fi * 13 + 3) as f32 * 0.125;
+                    *face = [seed, seed * 0.7 + 0.1, seed * 0.4 + 0.2, if solid { 1.0 } else { 0.0 }];
+                }
+            }
+            let a = trilinear_6face(corners, weights);
+            let b = trilinear_axis_pair(corners, weights);
+            for ch in 0..3 {
+                let tol = 1.0e-5 * a[ch].abs().max(1.0);
+                assert!(
+                    (a[ch] - b[ch]).abs() <= tol,
+                    "case {case} ch {ch}: 6face={} vs axis_pair={} (tol={tol})",
+                    a[ch],
+                    b[ch]
+                );
+            }
+        }
     }
 }
