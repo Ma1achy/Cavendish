@@ -11,6 +11,7 @@ const SPLAT_THIN_LONG_MIN: f32 = 1.5;
 const SPLAT_THIN_PUSH: f32 = 5.0e-5;
 const SPLAT_TANGENT_PAD: f32 = 8.0e-3;
 const SPLAT_SIDE_MAX: u32 = 256u;
+const SPLAT_HF_PI: f32 = 3.14159265358979323846;
 
 struct SplatUniform {
     view_proj: mat4x4<f32>,
@@ -39,6 +40,11 @@ struct SplatUniform {
     aerial_mie_ext: vec4<f32>,
     aerial_ozone: vec4<f32>,
     aerial_extra: vec4<f32>,
+    aerial_height_fog0: vec4<f32>,
+    aerial_height_fog1: vec4<f32>,
+    aerial_height_fog_ambient: vec4<f32>,
+    aerial_height_fog_sun: vec4<f32>,
+    aerial_height_fog_sun_dir: vec4<f32>,
 };
 
 struct SplatSlot {
@@ -181,6 +187,64 @@ fn splat_aerial_transmittance(dir_z: f32, distance_m: f32) -> vec3<f32> {
         tau = tau + ext * dt;
     }
     return exp(-tau);
+}
+
+fn splat_height_fog_above_tau(sigma0: f32, inv_h: f32, h_a: f32, h_b: f32, seg_len: f32) -> f32 {
+    if seg_len <= 0.0 || sigma0 <= 0.0 {
+        return 0.0;
+    }
+    let h_lo = max(min(h_a, h_b), 0.0);
+    let delta = abs(h_b - h_a) * inv_h;
+    var phi = 1.0;
+    if delta < 1.0e-2 {
+        phi = 1.0 - delta * (0.5 - delta * ((1.0 / 6.0) - delta * (1.0 / 24.0)));
+    } else {
+        phi = (1.0 - exp(-delta)) / delta;
+    }
+    return sigma0 * seg_len * exp(-h_lo * inv_h) * phi;
+}
+
+fn splat_height_fog_transmittance(z0: f32, dir_z: f32, distance_m: f32) -> f32 {
+    let sigma0 = su.aerial_height_fog0.x;
+    let max_op = clamp(su.aerial_height_fog0.w, 0.0, 1.0);
+    let d = max(distance_m, 0.0);
+    if su.aerial_viewport.z < 0.5 || sigma0 <= 0.0 || max_op <= 0.0 || d <= 0.0 {
+        return 1.0;
+    }
+    let base_z = su.aerial_height_fog0.y;
+    let inv_h = su.aerial_height_fog0.z;
+    let h_a = z0 - base_z;
+    let h_b = h_a + d * dir_z;
+    var tau = 0.0;
+    if h_a <= 0.0 && h_b <= 0.0 {
+        tau = sigma0 * d;
+    } else if h_a >= 0.0 && h_b >= 0.0 {
+        tau = splat_height_fog_above_tau(sigma0, inv_h, h_a, h_b, d);
+    } else {
+        let abs_a = abs(h_a);
+        let abs_b = abs(h_b);
+        let denom = abs_a + abs_b;
+        let frac = select(0.5, clamp(abs_a / denom, 0.0, 1.0), denom > 1.0e-6);
+        let l1 = frac * d;
+        let l2 = d - l1;
+        if h_a < 0.0 {
+            tau = sigma0 * l1 + splat_height_fog_above_tau(sigma0, inv_h, 0.0, max(h_b, 0.0), l2);
+        } else {
+            tau = splat_height_fog_above_tau(sigma0, inv_h, max(h_a, 0.0), 0.0, l1) + sigma0 * l2;
+        }
+    }
+    return max(exp(-tau), 1.0 - max_op);
+}
+
+fn splat_height_fog_colour(dir: vec3<f32>) -> vec3<f32> {
+    let cos_theta = clamp(dot(dir, su.aerial_height_fog_sun_dir.xyz), -1.0, 1.0);
+    let g = su.aerial_height_fog1.z;
+    let g2 = g * g;
+    let base = max(1.0 + g2 - 2.0 * g * cos_theta, 1.0e-6);
+    let phase = (3.0 / (8.0 * SPLAT_HF_PI)) * ((1.0 - g2) * (1.0 + cos_theta * cos_theta))
+        / ((2.0 + g2) * base * sqrt(base));
+    let sun_w = su.aerial_height_fog1.y * 0.5 * SPLAT_HF_PI * phase;
+    return su.aerial_height_fog_ambient.xyz + su.aerial_height_fog_sun.xyz * sun_w;
 }
 
 fn splat_surface_shade(base: vec3<f32>, normal: vec3<f32>) -> vec3<f32> {
@@ -369,13 +433,22 @@ fn cs_emitter_splat(@builtin(global_invocation_id) gid: vec3<u32>) {
     let ortho = su.eye.w > 0.5;
     let raw_dist = select(length(from_eye), dot(from_eye, su.forward.xyz), ortho);
     let dist = max(raw_dist, 0.0);
-    var dir_z = clamp(su.forward.z, -1.0, 1.0);
+    var dir = su.forward.xyz;
     if !ortho && raw_dist > 1.0e-6 {
-        dir_z = clamp(from_eye.z / raw_dist, -1.0, 1.0);
+        dir = from_eye / raw_dist;
     }
+    let dir_z = clamp(dir.z, -1.0, 1.0);
     let t_rgb = splat_aerial_transmittance(dir_z, dist);
+    let hf_on = su.aerial_viewport.z >= 0.5 && su.aerial_height_fog0.x > 0.0 && su.aerial_height_fog0.w > 0.0;
+    var t_fog = 1.0;
+    var fog_col = vec3<f32>(0.0);
+    if hf_on {
+        let z0 = select(su.aerial_height_fog1.x, su.aerial_height_fog1.x + (from_eye.z - dist * dir_z), ortho);
+        t_fog = splat_height_fog_transmittance(z0, dir_z, dist);
+        fog_col = splat_height_fog_colour(dir);
+    }
     // `rad` and `shaded` already carry CPU `PreExposure`; do not multiply by `pre` again here.
-    let flux_rgb = rad * t_rgb * area_px;
+    let flux_rgb = rad * (t_rgb * t_fog) * area_px;
     let max_flux = max(flux_rgb.r, max(flux_rgb.g, flux_rgb.b));
     let cap = su.splat_params.w;
     let fp_side = splat_footprint_side(max_flux, cap);
@@ -387,7 +460,10 @@ fn cs_emitter_splat(@builtin(global_invocation_id) gid: vec3<u32>) {
     let fy = clamp(start.y - j0, 0.0, 1.0);
 
     let shaded = splat_surface_shade(splat_colour_palette[material].rgb, normal);
-    let linear_total = (shaded + rad) * t_rgb;
+    var linear_total = (shaded + rad) * t_rgb;
+    if hf_on {
+        linear_total = linear_total * t_fog + fog_col * (1.0 - t_fog);
+    }
     let capped_total = hdr_cap_rgb(max(linear_total, vec3<f32>(0.0)));
     var readd = vec4<f32>(capped_total, 0.0);
     if su.daylight_params.x > 0.5

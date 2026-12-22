@@ -3790,10 +3790,39 @@ impl WorldPipelines {
         &self.aerial_dummy.bind_group
     }
 
+    /// The layout of bind group 3, which the direct sun and cloud shadow group must have.
+    #[must_use]
+    pub fn sun_shadow_layout(&self) -> &wgpu::BindGroupLayout {
+        &self.sun_shadow_layout
+    }
+
     /// Compiles the world's shaders for targets of `format`, `samples` samples and depth
     /// `depth`.
     #[must_use]
     pub fn new(gpu: &Gpu, format: wgpu::TextureFormat, samples: u32, depth: wgpu::TextureFormat) -> Self {
+        Self::new_inner(gpu, format, samples, depth, None)
+    }
+
+    /// Compiles HDR-route world pipelines while sharing `@group(1..=3)` [`wgpu::BindGroupLayout`]
+    /// handles (`light`, `aerial`, `sun_shadow`) from `shared` for strict WebGPU handle identity.
+    #[must_use]
+    pub(crate) fn new_sharing_layouts(
+        &self,
+        gpu: &Gpu,
+        format: wgpu::TextureFormat,
+        samples: u32,
+        depth: wgpu::TextureFormat,
+    ) -> Self {
+        Self::new_inner(gpu, format, samples, depth, Some(self))
+    }
+
+    fn new_inner(
+        gpu: &Gpu,
+        format: wgpu::TextureFormat,
+        samples: u32,
+        depth: wgpu::TextureFormat,
+        shared: Option<&Self>,
+    ) -> Self {
         let device = &gpu.device;
         let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("world"),
@@ -3849,11 +3878,17 @@ impl WorldPipelines {
             256 * 16,
             wgpu::BufferUsages::UNIFORM,
         );
-        let light_layout = crate::light_volume::fetch_layout(device);
-        let light_dummy = crate::light_volume::LightVolume::dummy_group(gpu, &light_layout);
-        let aerial_layout = crate::aerial::fetch_layout(device);
+        let light_layout =
+            shared.map_or_else(|| crate::light_volume::fetch_layout(device), |s| s.light_layout.clone());
+        let light_dummy = shared.map_or_else(
+            || crate::light_volume::LightVolume::dummy_group(gpu, &light_layout),
+            |s| s.light_dummy.clone(),
+        );
+        let aerial_layout =
+            shared.map_or_else(|| crate::aerial::fetch_layout(device), |s| s.aerial_layout.clone());
         let aerial_dummy = crate::aerial::AerialDummy::new(gpu, &aerial_layout);
-        let sun_shadow_layout = crate::sun_shadow::fetch_layout(device);
+        let sun_shadow_layout =
+            shared.map_or_else(|| crate::sun_shadow::fetch_layout(device), |s| s.sun_shadow_layout.clone());
         let sun_shadow_dummy = crate::sun_shadow::SunShadowDummy::new(gpu, &sun_shadow_layout);
         let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("world"),
@@ -10726,12 +10761,11 @@ impl WorldGpu {
         crate::tracked::write_buffer(gpu, buf, 0, bytemuck::bytes_of(&u));
     }
 
-    pub(crate) fn piece_bind_groups<'a>(
+    pub(crate) fn rig_bind_groups<'a>(
         &'a self,
         pipelines: &'a WorldPipelines,
         draw: Option<&WorldDraw>,
-    ) -> (&'a wgpu::BindGroup, &'a wgpu::BindGroup, &'a wgpu::BindGroup) {
-        let bg0 = &self.piece_uniform.as_ref().expect("prepare_piece_uniform called").1;
+    ) -> (&'a wgpu::BindGroup, &'a wgpu::BindGroup) {
         let emitter_on = draw.is_some_and(|d| d.light_volume);
         let sun_on = draw.is_some_and(|d| d.sun_shadows);
         let bg1 = self.light.as_ref().filter(|_| emitter_on).unwrap_or(&pipelines.light_dummy);
@@ -10745,6 +10779,16 @@ impl WorldGpu {
                 .filter(|_| sun_on)
                 .map_or(&pipelines.sun_shadow_dummy.bind_group, crate::sun_shadow::SunShadowGpu::bind_group)
         };
+        (bg1, bg3)
+    }
+
+    pub(crate) fn piece_bind_groups<'a>(
+        &'a self,
+        pipelines: &'a WorldPipelines,
+        draw: Option<&WorldDraw>,
+    ) -> (&'a wgpu::BindGroup, &'a wgpu::BindGroup, &'a wgpu::BindGroup) {
+        let bg0 = &self.piece_uniform.as_ref().expect("prepare_piece_uniform called").1;
+        let (bg1, bg3) = self.rig_bind_groups(pipelines, draw);
         (bg0, bg1, bg3)
     }
 

@@ -131,4 +131,6 @@ pub use view::{
     DrawStyle, FOV_Y_DEGREES, FRAMING_ASPECT, FRAMING_MARGIN, NamedView, PaneContent, Projection, SceneView,
     ViewSpec,
 };
-pub use weather::{CloudKind, CloudWeatherSpec, GroundFogSpec, WeatherPreset, WeatherSpec, WeatherWindSpec};
+pub use weather::{
+    CloudKind, CloudWeatherSpec, GroundFogSpec, HeightFogSpec, WeatherPreset, WeatherSpec, WeatherWindSpec,
+};

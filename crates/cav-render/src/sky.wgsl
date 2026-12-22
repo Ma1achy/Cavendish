@@ -27,6 +27,7 @@ const SKY_W: u32 = 200u;
 const SKY_H: u32 = 100u;
 const SKY_DOME_ROW_45: i32 = 85;
 const SKY_HORIZ_BLEND: f32 = 0.06;
+const SKY_HEIGHT_FOG_DISTANCE_M: f32 = 50000.0;
 const TRANS_W: u32 = 256u;
 const TRANS_H: u32 = 64u;
 const LIMB_N: u32 = 65u;
@@ -83,6 +84,16 @@ struct SkyUniform {
     moon_v: vec4<f32>,
     // 65 Neckel-Labs P5 limb-darkening knots at mu = i / 64 across [0, 1] ([R, G, B, 0]).
     limb_table: array<vec4<f32>, 65>,
+    // [sigma0 (1/m), base_altitude_m, inv_scale_height (1/m), max_opacity]
+    height_fog0: vec4<f32>,
+    // [eye_world_z (m), sun_inscatter (0..1), anisotropy_g (0..0.85), is_ortho (0/1)]
+    height_fog1: vec4<f32>,
+    // [amb.r, amb.g, amb.b, 0.0]
+    height_fog_ambient: vec4<f32>,
+    // [sun.r, sun.g, sun.b, ortho_right_z_half_w]
+    height_fog_sun: vec4<f32>,
+    // [sun_dir.x, sun_dir.y, sun_dir.z, ortho_up_z_half_h]
+    height_fog_sun_dir: vec4<f32>,
 };
 
 @group(0) @binding(0) var<uniform> sky: SkyUniform;
@@ -656,6 +667,91 @@ fn eval_sun_and_moon_at_pixel(px_int: vec2<f32>, ray_c: vec3<f32>) -> vec3<f32> 
     return sun.rgb + moon.rgb * (1.0 - sun.w);
 }
 
+fn sky_height_fog_is_on() -> bool {
+    return sky.height_fog0.x > 0.0 && sky.height_fog0.w > 0.0;
+}
+
+fn sky_height_fog_z0(frag_xy: vec2<f32>) -> f32 {
+    var z0 = sky.height_fog1.x;
+    if sky.height_fog1.w >= 0.5 {
+        let u = frag_xy.x * sky.cam_forward.w;
+        let v = frag_xy.y * sky.cam_right.w;
+        var sx = 2.0 * u - 1.0;
+        if sky.analytic_ground.w >= 0.5 {
+            sx = -sx;
+        }
+        let sy = 1.0 - 2.0 * v;
+        z0 = z0 + sx * sky.height_fog_sun.w + sy * sky.height_fog_sun_dir.w;
+    }
+    return z0;
+}
+
+fn sky_height_fog_above_tau(sigma0: f32, inv_h: f32, h_a: f32, h_b: f32, seg_len: f32) -> f32 {
+    if seg_len <= 0.0 || sigma0 <= 0.0 {
+        return 0.0;
+    }
+    let h_lo = max(min(h_a, h_b), 0.0);
+    let delta = abs(h_b - h_a) * inv_h;
+    var phi = 1.0;
+    if delta < 1.0e-2 {
+        phi = 1.0 - delta * (0.5 - delta * ((1.0 / 6.0) - delta * (1.0 / 24.0)));
+    } else {
+        phi = (1.0 - exp(-delta)) / delta;
+    }
+    return sigma0 * seg_len * exp(-h_lo * inv_h) * phi;
+}
+
+fn sky_height_fog_transmittance(dir: vec3<f32>, z0: f32) -> f32 {
+    if !sky_height_fog_is_on() {
+        return 1.0;
+    }
+    let d = SKY_HEIGHT_FOG_DISTANCE_M;
+    let sigma0 = sky.height_fog0.x;
+    let base_z = sky.height_fog0.y;
+    let inv_h = sky.height_fog0.z;
+    let h_a = z0 - base_z;
+    let h_b = h_a + d * dir.z;
+    var tau = 0.0;
+    if h_a <= 0.0 && h_b <= 0.0 {
+        tau = sigma0 * d;
+    } else if h_a >= 0.0 && h_b >= 0.0 {
+        tau = sky_height_fog_above_tau(sigma0, inv_h, h_a, h_b, d);
+    } else {
+        let abs_a = abs(h_a);
+        let abs_b = abs(h_b);
+        let denom = abs_a + abs_b;
+        let frac = select(0.5, clamp(abs_a / denom, 0.0, 1.0), denom > 1.0e-6);
+        let l1 = frac * d;
+        let l2 = d - l1;
+        if h_a < 0.0 {
+            tau = sigma0 * l1 + sky_height_fog_above_tau(sigma0, inv_h, 0.0, max(h_b, 0.0), l2);
+        } else {
+            tau = sky_height_fog_above_tau(sigma0, inv_h, max(h_a, 0.0), 0.0, l1) + sigma0 * l2;
+        }
+    }
+    return max(exp(-tau), 1.0 - clamp(sky.height_fog0.w, 0.0, 1.0));
+}
+
+fn sky_height_fog_colour(dir: vec3<f32>) -> vec3<f32> {
+    let cos_theta = clamp(dot(dir, sky.height_fog_sun_dir.xyz), -1.0, 1.0);
+    let g = sky.height_fog1.z;
+    let g2 = g * g;
+    let base = max(1.0 + g2 - 2.0 * g * cos_theta, 1.0e-6);
+    let phase = (3.0 / (8.0 * PI)) * ((1.0 - g2) * (1.0 + cos_theta * cos_theta))
+        / ((2.0 + g2) * base * sqrt(base));
+    let sun_w = sky.height_fog1.y * 0.5 * PI * phase;
+    return sky.height_fog_ambient.xyz + sky.height_fog_sun.xyz * sun_w;
+}
+
+fn apply_sky_height_fog(dir: vec3<f32>, z0: f32, linear: vec3<f32>) -> vec3<f32> {
+    if !sky_height_fog_is_on() {
+        return linear;
+    }
+    let t_fog = sky_height_fog_transmittance(dir, z0);
+    let fog_col = sky_height_fog_colour(dir);
+    return linear * t_fog + fog_col * (1.0 - t_fog);
+}
+
 @fragment
 fn fs_sky(@builtin(position) frag_pos: vec4<f32>) -> @location(0) vec4<f32> {
     let px_int = floor(frag_pos.xy);
@@ -665,6 +761,7 @@ fn fs_sky(@builtin(position) frag_pos: vec4<f32>) -> @location(0) vec4<f32> {
         linear = linear + eval_sun_and_moon_at_pixel(px_int, dir);
     }
     linear = apply_c1_clouds(dir, linear);
+    linear = apply_sky_height_fog(dir, sky_height_fog_z0(frag_pos.xy), linear);
     if sky.analytic_glow.w >= 1.5 {
         // HDR route (`TASK-S21-17`): store hue-capped linear sky radiance (`alpha = 0.0` marks
         // pre-tone HDR samples so `hdr.wgsl`'s final pass applies `expo_final` and `neutral_tone`
