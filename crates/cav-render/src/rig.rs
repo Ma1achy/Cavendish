@@ -2960,7 +2960,7 @@ mod tests {
     }
 
     #[test]
-    fn rig_quad_refs_respects_webgpu_storage_binding_limit() {
+    fn rig_quad_refs_respects_storage_binding_limit() {
         let limit_128mib = 128u64 << 20;
         let max_refs = (limit_128mib / 8) as u32; // 16_777_216 entries
 
