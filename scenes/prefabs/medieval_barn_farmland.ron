@@ -1,5 +1,8 @@
 (
     description: "Timber-and-stone medieval barn, thatched haystack, stacked hay bales, rustic split-rail fences, and swaying golden wheat farmland (15.6 x 12.2 x 8.6 m) with deep stone foundation skirt down to z = -8.0, wide double barn doors, upper hayloft with hoist beam, glowing windows, hanging lantern, and tall swaying golden wheat rows (Grass).",
+    palette: {
+        "grass": "meadow-grass",
+    },
     parts: [
         // --- Deep stone foundation skirts (z = -8.0..0.40 m) & barn lower stone walls ---
         Cuboid(
@@ -181,8 +184,8 @@
         Ellipsoid(centre: (5.18, -5.78, 1.30), radii: (0.44, 0.36, 0.28), material: "wildflower-gold", sway: Some(Grass(base_z: 0.0, height_m: 1.45))),
         RotatedBox(centre: (7.05, -5.75, 0.34), size: (0.48, 0.42, 1.62), rot_deg: (6.0, 5.0, 25.0), material: "wildflower-gold", sway: Some(Grass(base_z: 0.0, height_m: 1.35))),
         Ellipsoid(centre: (7.12, -5.68, 1.22), radii: (0.42, 0.36, 0.28), material: "wildflower-gold", sway: Some(Grass(base_z: 0.0, height_m: 1.40))),
-        RotatedBox(centre: (4.10, -5.75, 0.15), size: (0.46, 0.40, 1.20), rot_deg: (-5.0, -4.0, 8.0), material: "meadow-grass", sway: Some(Grass(base_z: 0.0, height_m: 0.90))),
-        RotatedBox(centre: (6.10, -5.75, 0.15), size: (0.46, 0.40, 1.20), rot_deg: (4.0, 6.0, -14.0), material: "meadow-grass", sway: Some(Grass(base_z: 0.0, height_m: 0.90))),
+        RotatedBox(centre: (4.10, -5.75, 0.15), size: (0.46, 0.40, 1.20), rot_deg: (-5.0, -4.0, 8.0), material: "grass", sway: Some(Grass(base_z: 0.0, height_m: 0.90))),
+        RotatedBox(centre: (6.10, -5.75, 0.15), size: (0.46, 0.40, 1.20), rot_deg: (4.0, 6.0, -14.0), material: "grass", sway: Some(Grass(base_z: 0.0, height_m: 0.90))),
 
         // Row 2 (y = -4.65)
         RotatedBox(centre: (3.15, -4.65, 0.38), size: (0.50, 0.42, 1.70), rot_deg: (-5.0, 5.0, -10.0), material: "wildflower-gold", sway: Some(Grass(base_z: 0.0, height_m: 1.40))),
@@ -191,8 +194,8 @@
         Ellipsoid(centre: (5.08, -4.60, 1.24), radii: (0.42, 0.36, 0.28), material: "wildflower-gold", sway: Some(Grass(base_z: 0.0, height_m: 1.40))),
         RotatedBox(centre: (7.00, -4.65, 0.36), size: (0.48, 0.42, 1.68), rot_deg: (-4.0, -6.0, -22.0), material: "wildflower-gold", sway: Some(Grass(base_z: 0.0, height_m: 1.38))),
         Ellipsoid(centre: (6.92, -4.68, 1.26), radii: (0.44, 0.36, 0.28), material: "wildflower-gold", sway: Some(Grass(base_z: 0.0, height_m: 1.42))),
-        RotatedBox(centre: (4.15, -4.65, 0.15), size: (0.46, 0.40, 1.20), rot_deg: (5.0, -5.0, 16.0), material: "meadow-grass", sway: Some(Grass(base_z: 0.0, height_m: 0.90))),
-        RotatedBox(centre: (6.10, -4.65, 0.15), size: (0.46, 0.40, 1.20), rot_deg: (-6.0, 4.0, -8.0), material: "meadow-grass", sway: Some(Grass(base_z: 0.0, height_m: 0.90))),
+        RotatedBox(centre: (4.15, -4.65, 0.15), size: (0.46, 0.40, 1.20), rot_deg: (5.0, -5.0, 16.0), material: "grass", sway: Some(Grass(base_z: 0.0, height_m: 0.90))),
+        RotatedBox(centre: (6.10, -4.65, 0.15), size: (0.46, 0.40, 1.20), rot_deg: (-6.0, 4.0, -8.0), material: "grass", sway: Some(Grass(base_z: 0.0, height_m: 0.90))),
 
         // Row 3 (y = -3.55)
         RotatedBox(centre: (3.08, -3.55, 0.36), size: (0.48, 0.42, 1.68), rot_deg: (4.0, 6.0, 20.0), material: "wildflower-gold", sway: Some(Grass(base_z: 0.0, height_m: 1.38))),
@@ -201,8 +204,8 @@
         Ellipsoid(centre: (4.98, -3.60, 1.32), radii: (0.44, 0.38, 0.28), material: "wildflower-gold", sway: Some(Grass(base_z: 0.0, height_m: 1.46))),
         RotatedBox(centre: (7.05, -3.55, 0.35), size: (0.48, 0.42, 1.64), rot_deg: (5.0, -6.0, 12.0), material: "wildflower-gold", sway: Some(Grass(base_z: 0.0, height_m: 1.35))),
         Ellipsoid(centre: (6.98, -3.50, 1.24), radii: (0.42, 0.36, 0.28), material: "wildflower-gold", sway: Some(Grass(base_z: 0.0, height_m: 1.40))),
-        RotatedBox(centre: (4.05, -3.55, 0.15), size: (0.46, 0.40, 1.20), rot_deg: (-4.0, 5.0, -12.0), material: "meadow-grass", sway: Some(Grass(base_z: 0.0, height_m: 0.90))),
-        RotatedBox(centre: (6.05, -3.55, 0.15), size: (0.46, 0.40, 1.20), rot_deg: (6.0, -4.0, 14.0), material: "meadow-grass", sway: Some(Grass(base_z: 0.0, height_m: 0.90))),
+        RotatedBox(centre: (4.05, -3.55, 0.15), size: (0.46, 0.40, 1.20), rot_deg: (-4.0, 5.0, -12.0), material: "grass", sway: Some(Grass(base_z: 0.0, height_m: 0.90))),
+        RotatedBox(centre: (6.05, -3.55, 0.15), size: (0.46, 0.40, 1.20), rot_deg: (6.0, -4.0, 14.0), material: "grass", sway: Some(Grass(base_z: 0.0, height_m: 0.90))),
 
         // Row 4 (y = -2.45)
         RotatedBox(centre: (3.12, -2.45, 0.36), size: (0.48, 0.42, 1.66), rot_deg: (-6.0, -4.0, -16.0), material: "wildflower-gold", sway: Some(Grass(base_z: 0.0, height_m: 1.36))),
@@ -211,8 +214,8 @@
         Ellipsoid(centre: (5.18, -2.40, 1.30), radii: (0.44, 0.36, 0.28), material: "wildflower-gold", sway: Some(Grass(base_z: 0.0, height_m: 1.45))),
         RotatedBox(centre: (7.02, -2.45, 0.35), size: (0.48, 0.42, 1.64), rot_deg: (-5.0, 6.0, -24.0), material: "wildflower-gold", sway: Some(Grass(base_z: 0.0, height_m: 1.35))),
         Ellipsoid(centre: (7.10, -2.50, 1.24), radii: (0.42, 0.36, 0.28), material: "wildflower-gold", sway: Some(Grass(base_z: 0.0, height_m: 1.40))),
-        RotatedBox(centre: (4.12, -2.45, 0.15), size: (0.46, 0.40, 1.20), rot_deg: (4.0, 4.0, 6.0), material: "meadow-grass", sway: Some(Grass(base_z: 0.0, height_m: 0.90))),
-        RotatedBox(centre: (6.08, -2.45, 0.15), size: (0.46, 0.40, 1.20), rot_deg: (-5.0, -5.0, -10.0), material: "meadow-grass", sway: Some(Grass(base_z: 0.0, height_m: 0.90))),
+        RotatedBox(centre: (4.12, -2.45, 0.15), size: (0.46, 0.40, 1.20), rot_deg: (4.0, 4.0, 6.0), material: "grass", sway: Some(Grass(base_z: 0.0, height_m: 0.90))),
+        RotatedBox(centre: (6.08, -2.45, 0.15), size: (0.46, 0.40, 1.20), rot_deg: (-5.0, -5.0, -10.0), material: "grass", sway: Some(Grass(base_z: 0.0, height_m: 0.90))),
 
         // Row 5 (y = -1.35)
         RotatedBox(centre: (3.10, -1.35, 0.35), size: (0.48, 0.42, 1.64), rot_deg: (5.0, -5.0, 14.0), material: "wildflower-gold", sway: Some(Grass(base_z: 0.0, height_m: 1.35))),
@@ -221,7 +224,7 @@
         Ellipsoid(centre: (5.16, -1.40, 1.28), radii: (0.44, 0.36, 0.28), material: "wildflower-gold", sway: Some(Grass(base_z: 0.0, height_m: 1.42))),
         RotatedBox(centre: (7.00, -1.35, 0.36), size: (0.48, 0.42, 1.66), rot_deg: (6.0, 4.0, 22.0), material: "wildflower-gold", sway: Some(Grass(base_z: 0.0, height_m: 1.36))),
         Ellipsoid(centre: (7.06, -1.28, 1.25), radii: (0.42, 0.36, 0.28), material: "wildflower-gold", sway: Some(Grass(base_z: 0.0, height_m: 1.40))),
-        RotatedBox(centre: (4.10, -1.35, 0.15), size: (0.46, 0.40, 1.20), rot_deg: (-5.0, 5.0, -8.0), material: "meadow-grass", sway: Some(Grass(base_z: 0.0, height_m: 0.90))),
-        RotatedBox(centre: (6.05, -1.35, 0.15), size: (0.46, 0.40, 1.20), rot_deg: (5.0, -4.0, 12.0), material: "meadow-grass", sway: Some(Grass(base_z: 0.0, height_m: 0.90))),
+        RotatedBox(centre: (4.10, -1.35, 0.15), size: (0.46, 0.40, 1.20), rot_deg: (-5.0, 5.0, -8.0), material: "grass", sway: Some(Grass(base_z: 0.0, height_m: 0.90))),
+        RotatedBox(centre: (6.05, -1.35, 0.15), size: (0.46, 0.40, 1.20), rot_deg: (5.0, -4.0, 12.0), material: "grass", sway: Some(Grass(base_z: 0.0, height_m: 0.90))),
     ],
 )

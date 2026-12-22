@@ -24,6 +24,7 @@ const SKIRT_EMPTY: u8 = 0;
 const SKIRT_SOLID_RIGID: u8 = 1;
 const SKIRT_MASK: u8 = 2;
 const SKIRT_MASK_WITH_RIGID: u8 = 3;
+const SKIRT_SOLID_SWAY: u8 = 4;
 
 /// Hard upper bound on quads in a single `32³` chunk (`6` faces per cell).
 pub const MAX_CHUNK_QUADS: usize = CHUNK_CELLS * 6;
@@ -494,15 +495,7 @@ impl Writer {
         match skirt {
             NeighbourSkirt::Empty => self.byte(SKIRT_EMPTY),
             NeighbourSkirt::Solid { rigid: true } => self.byte(SKIRT_SOLID_RIGID),
-            NeighbourSkirt::Solid { rigid: false } => {
-                self.byte(SKIRT_MASK_WITH_RIGID);
-                for _ in 0..32 {
-                    self.u32(u32::MAX);
-                }
-                for _ in 0..32 {
-                    self.u32(0);
-                }
-            }
+            NeighbourSkirt::Solid { rigid: false } => self.byte(SKIRT_SOLID_SWAY),
             NeighbourSkirt::Mask { total, rigid: None } => {
                 self.byte(SKIRT_MASK);
                 for &row in total {
@@ -568,6 +561,9 @@ impl<'a> Reader<'a> {
             return Err(format!("palette length {pal_len} exceeds {MAX_MATERIALS}"));
         }
         let palette = self.take(pal_len)?.to_vec();
+        if let Some(&bad) = palette.iter().find(|&&m| usize::from(m) >= MAX_MATERIALS) {
+            return Err(format!("chunk palette material {bad} >= {MAX_MATERIALS}"));
+        }
         let leaf_count = self.u32()? as usize;
         if leaf_count > CHUNK_CELLS {
             return Err(format!("leaf count {leaf_count} exceeds {CHUNK_CELLS}"));
@@ -584,6 +580,19 @@ impl<'a> Reader<'a> {
             let material = self.byte()?;
             if level > 5 {
                 return Err(format!("chunk leaf level {level} exceeds 5"));
+            }
+            let [cx, cy, cz] = morton::decode(lkey);
+            let side = 1u32 << level;
+            if cx >= CHUNK_SIDE
+                || cy >= CHUNK_SIDE
+                || cz >= CHUNK_SIDE
+                || cx + side > CHUNK_SIDE
+                || cy + side > CHUNK_SIDE
+                || cz + side > CHUNK_SIDE
+            {
+                return Err(format!(
+                    "chunk leaf [{cx}, {cy}, {cz}] level {level} exceeds chunk side {CHUNK_SIDE}"
+                ));
             }
             if usize::from(material) >= pal_len {
                 return Err(format!("chunk leaf material {material} out of palette {pal_len}"));
@@ -608,10 +617,14 @@ impl<'a> Reader<'a> {
         match self.byte()? {
             SKIRT_EMPTY => Ok(NeighbourSkirt::Empty),
             SKIRT_SOLID_RIGID => Ok(NeighbourSkirt::Solid { rigid: true }),
+            SKIRT_SOLID_SWAY => Ok(NeighbourSkirt::Solid { rigid: false }),
             SKIRT_MASK => Ok(NeighbourSkirt::Mask { total: self.rows()?, rigid: None }),
             SKIRT_MASK_WITH_RIGID => {
                 let total = self.rows()?;
                 let rigid = self.rows()?;
+                if total.iter().zip(rigid.iter()).any(|(&t, &r)| (r & !t) != 0) {
+                    return Err("skirt rigid mask sets non-occupied bits".to_owned());
+                }
                 Ok(NeighbourSkirt::Mask { total, rigid: Some(rigid) })
             }
             other => Err(format!("invalid neighbour skirt tag {other}")),
@@ -743,5 +756,50 @@ mod tests {
         let mut bad_ao = encode_request(&cells, &skirts, true, false, &sway_kinds);
         bad_ao[1] = 7;
         assert!(decode_answer(&serve(&bad_ao)).unwrap().is_err());
+
+        // Out-of-bounds Morton leaf coordinates, invalid palette id, and rigid bits outside total
+        // occupancy must all be rejected cleanly without panic.
+        let oob_cells = ChunkCells {
+            key: ChunkKey::new(0, 0, 0),
+            leaves: vec![Leaf { key: morton::encode([32, 0, 0]), level: 0, count: 1, material: 0 }],
+            palette: vec![0],
+        };
+        assert!(
+            decode_answer(&serve(&encode_request(&oob_cells, &skirts, true, false, &sway_kinds)))
+                .unwrap()
+                .is_err()
+        );
+
+        let straddle_cells = ChunkCells {
+            key: ChunkKey::new(0, 0, 0),
+            leaves: vec![Leaf { key: morton::encode([31, 0, 0]), level: 1, count: 1, material: 0 }],
+            palette: vec![0],
+        };
+        assert!(
+            decode_answer(&serve(&encode_request(&straddle_cells, &skirts, true, false, &sway_kinds)))
+                .unwrap()
+                .is_err()
+        );
+
+        let bad_pal_cells = ChunkCells {
+            key: ChunkKey::new(0, 0, 0),
+            leaves: vec![Leaf { key: 0, level: 0, count: 1, material: 0 }],
+            palette: vec![MAX_MATERIALS as u8],
+        };
+        assert!(
+            decode_answer(&serve(&encode_request(&bad_pal_cells, &skirts, true, false, &sway_kinds)))
+                .unwrap()
+                .is_err()
+        );
+
+        let solid_sway_skirt = NeighbourSkirt::Solid { rigid: false };
+        let mut sw = Writer(Vec::new());
+        sw.skirt(&solid_sway_skirt);
+        assert_eq!(sw.0, [SKIRT_SOLID_SWAY]);
+        assert_eq!(Reader { bytes: &sw.0, at: 0 }.skirt().unwrap(), solid_sway_skirt);
+
+        let mut bad_rigid_skirt = Writer(Vec::new());
+        bad_rigid_skirt.skirt(&NeighbourSkirt::Mask { total: [0; 32], rigid: Some([1; 32]) });
+        assert!(Reader { bytes: &bad_rigid_skirt.0, at: 0 }.skirt().is_err());
     }
 }

@@ -843,8 +843,9 @@ impl cav_render::world::mesh_wire::Remote for Remote {
 }
 
 /// In a stage's Web Worker (`web/worker.js` started the module): answers each job with
-/// [`cav_engine::forward::wire::serve`] or [`cav_engine::world::wire::serve`], after saying it
-/// is ready. True when this is such a worker, which then starts nothing else.
+/// [`cav_engine::forward::wire::serve`], [`cav_engine::world::wire::serve`], or
+/// [`cav_render::world::mesh_wire::serve`], after saying it is ready. True when this is such a
+/// worker, which then starts nothing else.
 fn serve_if_worker() -> bool {
     let Ok(scope) = js_sys::global().dyn_into::<web_sys::DedicatedWorkerGlobalScope>() else { return false };
     let replies = scope.clone();

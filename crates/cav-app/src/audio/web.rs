@@ -245,6 +245,9 @@ impl Default for AudioHost {
 }
 
 impl AudioHost {
+    /// Whether this platform host supports `R4` full traced propagation (`false` on web: `R0`–`R3`).
+    pub const SUPPORTS_R4: bool = false;
+
     /// Creates an audio host in `R0` ([`AudioHostState::Off`]), opening no `AudioContext`.
     #[must_use]
     pub fn new() -> Self {

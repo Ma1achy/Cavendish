@@ -481,13 +481,14 @@ pub const MAX_VIS_STREAMLINES: usize = 256;
 pub const MAX_VIS_STREAMLINE_STEPS: usize = 2_048;
 
 impl<T: FluidScalar> MacGrid<T> {
-    /// Computes cell-centred vorticity magnitude `|curl u|` at cell `(i, j, k)`, `1/s`
-    /// (`0.0` on solid cells; uses central differences on fluid neighbours and one-sided at walls).
+    /// Computes cell-centred velocity Jacobian `jac[comp][axis] = d(u_comp) / d(x_axis)` at
+    /// cell `(i, j, k)`, `1/s` (zero on solid cells; central differences on fluid neighbours and
+    /// one-sided at walls).
     #[must_use]
-    pub fn cell_vorticity_mag(&self, i: usize, j: usize, k: usize) -> f64 {
+    pub fn cell_velocity_jacobian(&self, i: usize, j: usize, k: usize) -> [[f64; 3]; 3] {
         let idx = self.dims.cell_idx(i, j, k);
         if self.mask.solid[idx] != 0 {
-            return 0.0;
+            return [[0.0; 3]; 3];
         }
         let vel_at_cell = |ii: usize, jj: usize, kk: usize| -> [f64; 3] {
             let ux = 0.5
@@ -552,10 +553,37 @@ impl<T: FluidScalar> MacGrid<T> {
             }
         };
 
-        let ox = deriv_y(2) - deriv_z(1);
-        let oy = deriv_z(0) - deriv_x(2);
-        let oz = deriv_x(1) - deriv_y(0);
+        [
+            [deriv_x(0), deriv_y(0), deriv_z(0)],
+            [deriv_x(1), deriv_y(1), deriv_z(1)],
+            [deriv_x(2), deriv_y(2), deriv_z(2)],
+        ]
+    }
+
+    /// Computes cell-centred vorticity magnitude `|curl u|` at cell `(i, j, k)`, `1/s`
+    /// (`0.0` on solid cells; uses central differences on fluid neighbours and one-sided at walls).
+    #[must_use]
+    pub fn cell_vorticity_mag(&self, i: usize, j: usize, k: usize) -> f64 {
+        let jac = self.cell_velocity_jacobian(i, j, k);
+        let ox = jac[2][1] - jac[1][2];
+        let oy = jac[0][2] - jac[2][0];
+        let oz = jac[1][0] - jac[0][1];
         (ox * ox + oy * oy + oz * oz).sqrt()
+    }
+
+    /// Computes cell-centred symmetric strain-rate magnitude `|S| = sqrt(2 * S_ij * S_ij)` at cell
+    /// `(i, j, k)`, `1/s` (`0.0` on solid cells, uniform flow, or rigid-body rotation).
+    #[must_use]
+    pub fn cell_strain_rate_mag(&self, i: usize, j: usize, k: usize) -> f64 {
+        let jac = self.cell_velocity_jacobian(i, j, k);
+        let mut sum_sq = 0.0;
+        for (a, row_a) in jac.iter().enumerate() {
+            for (b, &j_ab) in row_a.iter().enumerate() {
+                let s_ab = 0.5 * (j_ab + jac[b][a]);
+                sum_sq += s_ab * s_ab;
+            }
+        }
+        (2.0 * sum_sq).sqrt()
     }
 
     /// Extracts `field` and the solid-fluid mask into a dense 3D `f32` volume ready for CPU slice

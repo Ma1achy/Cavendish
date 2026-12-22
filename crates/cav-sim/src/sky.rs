@@ -40,6 +40,9 @@ const fn default_sky_day() -> u8 {
 const fn default_sun_glare() -> f32 {
     DEFAULT_SUN_GLARE
 }
+const fn is_false(v: &bool) -> bool {
+    !*v
+}
 
 /// Returns the number of days in `month` (`1..=12`) of proleptic Gregorian `year`.
 #[must_use]
@@ -369,6 +372,11 @@ pub struct SkySpec {
     pub sun_glare: f32,
     /// White-balance illuminant reference (`None` or `SunZenith`).
     pub white_balance: WhiteBalanceSpec,
+    /// When `true`, an existing scene-level `look.solar` is preserved (used when `sky_spec` is
+    /// seeded solely for weather, cloud rung, glare, or white-balance edits). Explicit clock,
+    /// time-of-day, or site edits clear this flag so `SkyClock` drives solar/lunar angles.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub preserve_solar: bool,
 }
 
 impl Default for SkySpec {
@@ -390,17 +398,38 @@ impl SkySpec {
             cloud_rung: CloudRungSpec::C2,
             sun_glare: DEFAULT_SUN_GLARE,
             white_balance: WhiteBalanceSpec::None,
+            preserve_solar: false,
         }
     }
 
+    /// Seeds a [`SkySpec`] from `look`, preserving scene-level `weather`, `clouds`, and
+    /// `solar` (`preserve_solar = look.solar.is_some()`) when `look.sky_spec` is not yet set.
+    #[must_use]
+    pub const fn seed_from_look(look: &crate::look::LookSpec) -> Self {
+        if let Some(s) = look.sky_spec {
+            return s;
+        }
+        let mut base = Self::from_presets(TimeOfDayPreset::Midday, WeatherPreset::Clear);
+        if let Some(w) = look.weather {
+            base.weather = w;
+        }
+        if !look.clouds {
+            base.cloud_rung = CloudRungSpec::Off;
+        }
+        base.preserve_solar = look.solar.is_some();
+        base
+    }
+
     /// Returns a copy with `tod` updated and `time` synchronised to that preset's UTC time (when not
-    /// `TimeOfDayPreset::Custom`).
+    /// `TimeOfDayPreset::Custom`), clearing [`Self::preserve_solar`] so the astronomical clock
+    /// drives solar/lunar positions.
     #[must_use]
     pub const fn with_tod(mut self, tod: TimeOfDayPreset) -> Self {
         self.tod = tod;
         if !matches!(tod, TimeOfDayPreset::Custom) {
             self.time = tod.utc_time();
         }
+        self.preserve_solar = false;
         self
     }
 

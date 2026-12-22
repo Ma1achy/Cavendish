@@ -19,9 +19,11 @@
 //! - Grid-path displaced-air gravity read and moving-ball Archimedes oracle (`TASK-S8-05`, [`gravity`]).
 //! - Differentially heated square cavity benchmark (`heated_cavity` / [`cavity`]) validated against
 //!   de Vahl Davis (1983) and Hortmann, Peric & Scheuerer (1990).
+//! - 2:1 balanced Morton octree grid with conservative level transfers (`TASK-S9-01`, [`octree`]).
 
 pub mod cavity;
 pub mod gravity;
+pub mod octree;
 mod pressure;
 pub mod response;
 pub mod stamp;
@@ -40,6 +42,11 @@ pub use gravity::{
     ArchimedesSphereOracle, FluidGravityGrid, FluidGravitySample, MovingBallGridSource,
     MovingBallOracleControl, read_fluid_gravity_gradient, read_fluid_gravity_potential_and_accel,
     read_moving_ball_interferometer_phase,
+};
+pub use octree::{
+    BalanceRule, CoarseSide, CoarsenResult, FaceAxis, FaceKind, FaceNeighbour, MAX_OCTREE_LEAVES,
+    MAX_OCTREE_LEVEL, OctreeControl, OctreeDims, OctreeFace, OctreeFaces, OctreeGrid, OctreeIndexTable,
+    OctreeLeaf, OctreePackedGpu, RefinementRegion, TJunctionFace,
 };
 pub use pressure::{MultigridLevel, PressureStats};
 pub use response::{
@@ -1094,11 +1101,10 @@ impl<T: FluidScalar> MacGrid<T> {
         if den > 0.0 { num / den } else { 0.0 }
     }
 
-    /// Trilinearly interpolates cell-centred temperature anomaly `theta = T - T_0` (K) at world
-    /// position `pos`, clamping to the fluid grid domain and excluding solid cells when at least one
+    /// Trilinearly interpolates a cell-centred scalar field (`theta` or `p`) at world position
+    /// `pos`, clamping to the fluid grid domain and excluding solid cells when at least one
     /// surrounding corner is fluid.
-    #[must_use]
-    pub fn sample_theta_trilinear(&self, pos: Vec3) -> f64 {
+    fn sample_cell_scalar_trilinear(&self, field: &[T], pos: Vec3) -> f64 {
         if !pos.x.is_finite() || !pos.y.is_finite() || !pos.z.is_finite() {
             return 0.0;
         }
@@ -1124,7 +1130,7 @@ impl<T: FluidScalar> MacGrid<T> {
                     if self.mask.solid[idx] == 0 {
                         let w = wx[ix] * wy[jy] * wz[kz];
                         if w > 0.0 {
-                            sum += w * self.theta[idx].to_f64();
+                            sum += w * field[idx].to_f64();
                             weight += w;
                         }
                     }
@@ -1132,6 +1138,48 @@ impl<T: FluidScalar> MacGrid<T> {
             }
         }
         if weight > 0.0 { sum / weight } else { 0.0 }
+    }
+
+    /// Trilinearly interpolates cell-centred temperature anomaly `theta = T - T_0` (K) at world
+    /// position `pos`, clamping to the fluid grid domain and excluding solid cells when at least one
+    /// surrounding corner is fluid.
+    #[must_use]
+    pub fn sample_theta_trilinear(&self, pos: Vec3) -> f64 {
+        self.sample_cell_scalar_trilinear(&self.theta, pos)
+    }
+
+    /// Trilinearly interpolates cell-centred kinematic pressure perturbation `p' / rho_0` (`m^2/s^2`)
+    /// at world position `pos`, clamping to the fluid grid domain and excluding solid cells when at
+    /// least one surrounding corner is fluid.
+    #[must_use]
+    pub fn sample_pressure_trilinear(&self, pos: Vec3) -> f64 {
+        self.sample_cell_scalar_trilinear(&self.p, pos)
+    }
+
+    /// Returns `true` when world position `pos` lies inside the grid domain and its containing
+    /// cell is fluid (`solid == 0`).
+    #[must_use]
+    pub fn is_fluid_at(&self, pos: Vec3) -> bool {
+        if !pos.x.is_finite() || !pos.y.is_finite() || !pos.z.is_finite() {
+            return false;
+        }
+        let inv_h = 1.0 / self.dims.h;
+        let gx = (pos.x - self.dims.origin.x) * inv_h;
+        let gy = (pos.y - self.dims.origin.y) * inv_h;
+        let gz = (pos.z - self.dims.origin.z) * inv_h;
+        if gx < 0.0
+            || gx >= (self.dims.nx as f64)
+            || gy < 0.0
+            || gy >= (self.dims.ny as f64)
+            || gz < 0.0
+            || gz >= (self.dims.nz as f64)
+        {
+            return false;
+        }
+        let i = (gx.floor() as usize).min(self.dims.nx - 1);
+        let j = (gy.floor() as usize).min(self.dims.ny - 1);
+        let k = (gz.floor() as usize).min(self.dims.nz - 1);
+        self.mask.solid[self.dims.cell_idx(i, j, k)] == 0
     }
 
     /// Trilinearly interpolates the staggered MAC face velocities `(u, v, w)` (`m/s`) at world

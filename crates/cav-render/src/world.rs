@@ -5813,6 +5813,8 @@ impl WorldGpu {
             self.sent_bricks.clear();
             self.ready_bricks.clear();
             self.staged.clear();
+            self.refused_meshes.clear();
+            self.refused_bricks.clear();
         }
         if !self.background_auto_light {
             self.auto_light_job = None;
@@ -7098,6 +7100,23 @@ impl WorldGpu {
         )
     }
 
+    fn handle_brick_ready(&mut self, item: (u8, ChunkKey), then: [bool; 6], data: ChunkMeshData) {
+        if let Some((brick, sent_around, smear, cell_ref, sway_hash)) = self.sent_bricks.remove(&item)
+            && sent_around == then
+        {
+            self.ready_bricks.insert(item, (brick, then, smear, cell_ref, sway_hash, data));
+        }
+    }
+
+    fn handle_brick_refused(&mut self, item: (u8, ChunkKey), why: String, refused_notes: &mut Vec<String>) {
+        if let Some((brick, ..)) = self.sent_bricks.remove(&item)
+            && !self.refused_bricks.get(&item).is_some_and(|b| Arc::ptr_eq(b, &brick))
+        {
+            self.refused_bricks.insert(item, brick);
+            refused_notes.push(why);
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn prepare_handover_with_hiz(
         &mut self,
@@ -7324,8 +7343,11 @@ impl WorldGpu {
             self.refused_meshes.retain(|k, c| near_now.get(k).is_some_and(|cur| Arc::ptr_eq(c, cur)));
             let mut refused_notes: Vec<String> = Vec::new();
             {
-                let mesher = self.mesher.get_or_insert_with(|| mesher::Mesher::new(threads));
-                for event in mesher.done() {
+                let events = {
+                    let mesher = self.mesher.get_or_insert_with(|| mesher::Mesher::new(threads));
+                    mesher.done()
+                };
+                for event in events {
                     match event {
                         DoneEvent::Ready { item: (0, key), cells, around: then, data } => {
                             let was_near = self.sent_near.remove(&key);
@@ -7343,13 +7365,7 @@ impl WorldGpu {
                             }
                         }
                         DoneEvent::Ready { item: (lvl, key), around: then, data, .. } => {
-                            if let Some((brick, sent_around, smear, cell_ref, sway_hash)) =
-                                self.sent_bricks.remove(&(lvl, key))
-                                && sent_around == then
-                            {
-                                self.ready_bricks
-                                    .insert((lvl, key), (brick, then, smear, cell_ref, sway_hash, data));
-                            }
+                            self.handle_brick_ready((lvl, key), then, data);
                         }
                         DoneEvent::Refused { item: (0, key), cells, why } => {
                             self.sent_near.remove(&key);
@@ -7359,18 +7375,11 @@ impl WorldGpu {
                             }
                         }
                         DoneEvent::Refused { item: (lvl, key), why, .. } => {
-                            if let Some((brick, ..)) = self.sent_bricks.remove(&(lvl, key))
-                                && !self
-                                    .refused_bricks
-                                    .get(&(lvl, key))
-                                    .is_some_and(|b| Arc::ptr_eq(b, &brick))
-                            {
-                                self.refused_bricks.insert((lvl, key), brick);
-                                refused_notes.push(why);
-                            }
+                            self.handle_brick_refused((lvl, key), why, &mut refused_notes);
                         }
                     }
                 }
+                let mesher = self.mesher.get_or_insert_with(|| mesher::Mesher::new(threads));
                 if !accept_stale {
                     let stale_sent: Vec<ChunkKey> =
                         self.sent_near.keys().copied().filter(|k| !near_now.contains_key(k)).collect();
@@ -8754,7 +8763,6 @@ impl WorldGpu {
             );
             return (bytes, false);
         }
-        self.seal_cache_epoch = self.seal_cache_epoch.wrapping_add(1);
         let unmeshed = self.bricks.get(&key).is_some_and(|gb| gb.count == u32::MAX);
         if off_frame && allow_defer_unmeshed && unmeshed {
             if self.refused_bricks.get(&key).is_some_and(|b| Arc::ptr_eq(b, &src_brick)) {
@@ -8826,6 +8834,7 @@ impl WorldGpu {
         {
             return (0, true);
         }
+        self.seal_cache_epoch = self.seal_cache_epoch.wrapping_add(1);
         let nb_bricks: [Option<Arc<Brick>>; 6] = std::array::from_fn(|face| {
             if !around_now[face] {
                 return None;
@@ -9476,7 +9485,9 @@ impl WorldGpu {
                             self.staged.insert(key, (cells, then, data));
                         }
                     }
-                    DoneEvent::Ready { .. } => {}
+                    DoneEvent::Ready { item: (lvl, key), around: then, data, .. } => {
+                        self.handle_brick_ready((lvl, key), then, data);
+                    }
                     DoneEvent::Refused { item: (0, key), cells, why } => {
                         self.sent_near.remove(&key);
                         if !self.refused_meshes.get(&key).is_some_and(|c| Arc::ptr_eq(c, &cells)) {
@@ -9484,7 +9495,9 @@ impl WorldGpu {
                             refused_notes.push(why);
                         }
                     }
-                    DoneEvent::Refused { .. } => {}
+                    DoneEvent::Refused { item: (lvl, key), why, .. } => {
+                        self.handle_brick_refused((lvl, key), why, &mut refused_notes);
+                    }
                 }
             }
             for why in refused_notes {
@@ -15523,7 +15536,7 @@ mod tests {
     }
 
     #[test]
-    fn mesher_web_dispatches_cancels_stale_and_guards_refusals() {
+    fn mesher_web_dispatches_cancels_stale_and_handles_refusals() {
         use std::cell::RefCell;
         use std::collections::{BTreeMap, HashSet};
         use std::rc::Rc;
@@ -15619,7 +15632,7 @@ mod tests {
             _ => panic!("expected Ready packed mesh"),
         }
 
-        // 2. Empty worker answer (worker failure/trap) emits Refused and guards against re-queueing same Arc.
+        // 2. Empty worker answer emits Refused carrying owning Arc, and WorldGpu clears refused caches on set_background(false).
         let item1 = (1u8, ChunkKey::new(1, 0, 0));
         mesher.send(
             item1,
@@ -15634,21 +15647,22 @@ mod tests {
         );
         mock.replies.borrow_mut().insert(2, Vec::new());
         let refused_ev = mesher.done();
-        assert!(matches!(&refused_ev[..], [DoneEvent::Refused { item, .. }] if *item == item1));
-        mesher.send(
-            item1,
-            Arc::clone(&cells),
-            skirts,
-            [false; 6],
-            true,
-            false,
-            true,
-            Arc::clone(&sway),
-            cav_prof::context(),
-        );
-        assert!(!mesher.in_flight.contains(&item1), "refused Arc must not be re-queued");
+        assert!(!mesher.in_flight.contains(&item1));
+        assert!(matches!(
+            &refused_ev[..],
+            [DoneEvent::Refused { item, cells: ev_cells, .. }] if *item == item1 && Arc::ptr_eq(ev_cells, &cells)
+        ));
 
-        // Edited chunk (new Arc) clears refusal and dispatches cleanly.
+        let mut world_gpu = WorldGpu::default();
+        world_gpu.refused_meshes.insert(ChunkKey::new(1, 0, 0), Arc::clone(&cells));
+        assert!(
+            world_gpu.refused_meshes.get(&ChunkKey::new(1, 0, 0)).is_some_and(|c| Arc::ptr_eq(c, &cells))
+        );
+        world_gpu.set_background(false);
+        assert!(world_gpu.refused_meshes.is_empty());
+        assert!(world_gpu.refused_bricks.is_empty());
+
+        // 3. Superseding with stale check cancels ticket 3, and Drop cancels ticket 4.
         mesher.send(
             item1,
             Arc::clone(&cells_v2),
@@ -15661,7 +15675,6 @@ mod tests {
             cav_prof::context(),
         );
         assert!(mesher.in_flight.contains(&item1));
-        // Superseding with stale check cancels ticket 3, and Drop cancels ticket 4.
         mesher.cancel_stale(item1, Some(&cells));
         assert!(mock.cancelled.borrow().contains(&3));
         assert!(!mesher.in_flight.contains(&item1));

@@ -29,24 +29,18 @@ struct InFlightJob {
     around: [bool; 6],
 }
 
-/// Browser off-thread mesher tracking in-flight worker tickets and per-`Arc` refusal guards.
+/// Browser off-thread mesher tracking in-flight worker tickets.
 pub(super) struct Mesher {
     /// Handed out, not yet taken in.
     pub in_flight: HashSet<(u8, ChunkKey)>,
     pending: HashMap<(u8, ChunkKey), InFlightJob>,
     local_done: Vec<DoneEvent>,
-    refused: HashMap<(u8, ChunkKey), usize>,
 }
 
 impl Mesher {
     /// Creates a web mesher backed by the installed [`mesh_wire::Remote`].
     pub fn new(_threads: usize) -> Self {
-        Self {
-            in_flight: HashSet::new(),
-            pending: HashMap::new(),
-            local_done: Vec::new(),
-            refused: HashMap::new(),
-        }
+        Self { in_flight: HashSet::new(), pending: HashMap::new(), local_done: Vec::new() }
     }
 
     /// Parallel worker count backing this mesher (`1` when no remote pool is installed).
@@ -69,10 +63,6 @@ impl Mesher {
         sway_kinds: Arc<[SwayKind]>,
         _prof_ctx: cav_prof::Context,
     ) {
-        let cells_ptr = Arc::as_ptr(&cells) as usize;
-        if self.refused.get(&item).copied() == Some(cells_ptr) {
-            return;
-        }
         if let Some(remote) = mesh_wire::remote() {
             if let Some(old) = self.pending.remove(&item) {
                 remote.cancel(old.ticket);
@@ -146,7 +136,6 @@ impl Mesher {
             let Some(job) = self.pending.remove(&item) else { continue };
             self.in_flight.remove(&item);
             if bytes.is_empty() {
-                self.refused.insert(item, Arc::as_ptr(&job.cells) as usize);
                 out.push(DoneEvent::Refused {
                     item,
                     cells: job.cells,
@@ -164,7 +153,6 @@ impl Mesher {
                     });
                 }
                 Ok(Err(why)) | Err(why) => {
-                    self.refused.insert(item, Arc::as_ptr(&job.cells) as usize);
                     out.push(DoneEvent::Refused {
                         item,
                         cells: job.cells,

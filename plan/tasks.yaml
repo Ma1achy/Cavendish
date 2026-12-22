@@ -417,6 +417,7 @@
   title: Slices, volumes and streamlines in the viewer
 - id: TASK-S9-01
   milestone: S9
+  status: done
   title: Balanced octree grid with level transfers
 - id: TASK-S9-02
   milestone: S9
@@ -1680,6 +1681,7 @@
   title: "Medium coupling, after S8 (docs/research/audio.md section 5.1): the (T, u) medium clipmap from the air solver, c from T, curved rays with convection by the wind; SA-13 an RK4 ray in a linear c(z) lands within 1e-9 m of the closed-form arc, the shadow-zone distance equals sqrt(2R)(sqrt(h_s) + sqrt(h_r)) within 3 %, c(T) within 1e-4 of 331.3 sqrt(1 + T/273.15), and coupling off (uniform T, u = 0) is bit-identical to the uncoupled tracer (controls: a straight ray in a gradient is 69 m off after 300 m at g = 0.5, the sign of the Snell bending flipped). After S8 and -05"
 - id: TASK-S31-14
   milestone: S31
+  status: done
   title: "Aeroacoustic sources, after S8 to S9 (docs/research/audio.md section 5.2): models driven by resolved flow (Aeolian tones, wind, fans and vents by specific sound power, Proudman subgrid power), not a Lighthill integral, constants fitted to a published case; SA-14 Aeolian f = St U/d within 5 % over U 2 to 20 m/s and zero flow gives exact silence (controls: a constant tone independent of U, a noise floor at zero flow). After -13, -10"
 - id: TASK-S31-15
   milestone: S31

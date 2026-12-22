@@ -1913,7 +1913,7 @@ impl Streaming {
     fn step_cut_errors_bg(&mut self, hash: u64, world: &Arc<World>) -> bool {
         self.ensure_maker(hash, world);
         let answers = self.maker.as_mut().map(maker::Maker::take_cut_errors).unwrap_or_default();
-        if !answers.is_empty() {
+        let changed = if !answers.is_empty() {
             let mut delta = CutMemory::default();
             let mut built_count = 0u64;
             for (want, res) in answers {
@@ -1937,8 +1937,10 @@ impl Streaming {
             }
             self.cuts.recall(&delta);
             self.cuts.record_external_builds(built_count);
-        }
-        let changed = self.cuts.refresh_known();
+            self.cuts.refresh_known()
+        } else {
+            false
+        };
         if let Some(maker) = self.maker.as_mut()
             && self.cuts.provisional() > 0
         {

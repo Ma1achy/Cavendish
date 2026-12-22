@@ -1,6 +1,6 @@
 # Optimisation Wave 7 — Multi-Core Browser Voxel Meshing, Non-Blocking Cut Evaluation & Runtime Load Optimisation
 
-Base commit: `d8942305` (`origin/main` merged cleanly into `opt/wave7-browser-worker-meshing-and-runtime`)  
+Base commit: `4a659fa5` (`origin/main` merged cleanly into `opt/wave7-browser-worker-meshing-and-runtime`)  
 Branch: `opt/wave7-browser-worker-meshing-and-runtime`
 
 Every optimisation in Wave 7 is **100% lossless** (bit-identical voxel chunk and coarse brick quad arrays, identical baked AO and sway metadata, bit-identical LOD cut partitions, identical `f64` IEEE-754 modal wind-sway poses, and bit-identical 64-bit `WorldSpec::hash()` keys).
@@ -8,9 +8,9 @@ Every optimisation in Wave 7 is **100% lossless** (bit-identical voxel chunk and
 ## Summary of Lossless Optimisations
 
 1. **Multi-Core Browser Voxel Chunk & Coarse Brick Meshing (`cav-render`, `cav-app`):**
-   - Created `crates/cav-render/src/world/mesh_wire.rs` implementing a bounds-checked binary wire codec (`KIND_MESH_CHUNK`, `MeshWorkerCache`, `NeighbourSkirt`, `PackedChunkMesh` 8 B/quad) and `Remote` trait, plus worker-side `serve` with hostile input guards (length limits, truncated/trailing checks, invalid flag refusal).
-   - Replaced full 6-neighbour `32^3` `ChunkCells` payloads on the wire with compact 1-voxel `NeighbourSkirt` boundary slices (`Empty`, `Solid { rigid }`, or 1024-bit occupancy skirt) — **96.3×–199.0× smaller neighbour transfers** and **9.1× smaller quad replies** with **0-bit diff** against direct synchronous greedy+AO+colour+sway meshing.
-   - Wired `crates/cav-render/src/world/mesher_web.rs` (`AVAILABLE = true`) onto the existing `2..6` Dedicated Web Worker pool (`cav_app::lane::Lane`, `JobKind::Mesh`, priority `Forward > Mesh > World` with 1 reserved `Forward` slot, zero `SharedArrayBuffer`) and updated `crates/cav-app/web/worker.js`, `platform/web.rs`, and `mesher_native.rs` to handle both L0 chunks and L1..L3 brick meshing with stale cancellation on `Drop` and non-looping refusal tracking.
+   - Created `crates/cav-render/src/world/mesh_wire.rs` implementing a bounds-checked binary wire codec (`KIND_MESH_CHUNK`, `MeshWorkerCache`, `NeighbourSkirt`, `PackedChunkMesh` 8 B/quad) and `Remote` trait, plus worker-side `serve` with hostile input guards (length limits, Morton `[0..32]` leaf coordinate bounds, rigid/total skirt bitmask consistency, trailing checks, invalid flag refusal).
+   - Replaced full 6-neighbour `32^3` `ChunkCells` payloads on the wire with compact 1-voxel `NeighbourSkirt` boundary slices (`Empty`, `Solid { rigid }` as 1 byte each, or 1024-bit occupancy skirt) — **96.3×–199.0× smaller neighbour transfers** and **9.1× smaller quad replies** with **0-bit diff** against direct synchronous greedy+AO+colour+sway meshing.
+   - Wired `crates/cav-render/src/world/mesher_web.rs` (`AVAILABLE = true`) onto the existing `2..6` Dedicated Web Worker pool (`cav_app::lane::Lane`, `JobKind::Mesh`, `Forward` highest priority with 1 reserved slot and alternating fair round-robin between `World` and `Mesh`, zero `SharedArrayBuffer`) and updated `crates/cav-app/web/worker.js`, `platform/web.rs`, `mesher_native.rs`, and `WorldGpu` to handle both L0 chunks and L1..L3 brick meshing across `prepare` and `prepare_list_with_hiz` with owning-`Arc` refusal tracking and cancellation on `Drop`.
 
 2. **Eliminated 18+ Second `alpine-valley` Browser Main-Thread Cut Freeze (`cav-sim`, `cav-engine`):**
    - Added `KIND_CUT_ERROR` wire messages in `crates/cav-engine/src/world/wire.rs`, dispatching unknown provisional `NodeKey`s onto the Web Worker pool using each worker's cached `(Arc<World>, Arc<SharedCoarseMemo>)` and `LiveCut::node_error_from_brick`.
@@ -33,7 +33,7 @@ Every optimisation in Wave 7 is **100% lossless** (bit-identical voxel chunk and
 
 | Benchmark (`--release -- --ignored --nocapture`) | Before | After (`opt/wave7`) | Speedup / Reduction |
 | --- | ---: | ---: | ---: |
-| `PaneCuts::step(6.0)` vs `bg_dispatch + bg_recall_refresh` (UI thread) | `1,561.09 ms` (sync UI stall) | `134.7 us` (`25.7 us` + `109.0 us`) | **11,589×** (`-99.991%`) |
+| `PaneCuts::step(6.0)` (sync `TIMED_BATCH = 1` step) vs 1 async UI dispatch+recall tick (`bg_dispatch + bg_recall_refresh`, idle ticks skip `refresh_known`) | `1,561.09 ms` (sync UI stall) | `134.7 us` (`25.7 us` + `109.0 us`) | **11,589×** (`-99.991%`) |
 | `SceneSpec::validate()` (on `Command::Load` after `from_ron`) | `202.29 ms` | `14.69 ms` | **13.77×** (`-92.7%`) |
 | `rig.validate()` across 26 expanded `TreeRigSpec` trees | `190.83 ms` | `5.15 ms` | **37.05×** (`-97.3%`) |
 | `RigSpec::compiled()` across 26 trees (`CompiledRig::new`) | `187.31 ms` | `1.66 ms` | **112.84×** (`-99.1%`) |
@@ -57,10 +57,10 @@ Every optimisation in Wave 7 is **100% lossless** (bit-identical voxel chunk and
 
 ## Verification Summary
 
-- Added +6 quick unit tests (`xtask/floors.txt`: `quick 2452 -> 2458`, `gpu 257`, `slow 97`, `oracle 72`):
+- Added +6 quick unit tests (`xtask/floors.txt`: `quick 2470 -> 2476`, `gpu 257`, `slow 97`, `oracle 72`):
   - `cav-sim::world::tests::sway_cache_and_world_hash_are_bit_identical`
   - `cav-engine::world::tests::maker_web_cut_errors_recall_nonblockingly_and_handle_refusals`
   - `cav-render::world::mesh_wire::tests::mesh_wire_codec_and_skirts_are_bit_identical_and_reject_hostile_bytes`
   - `cav-render::world::tests::sway_and_ao_occ_y_optimizations_match_reference_bit_for_bit`
-  - `cav-render::world::tests::mesher_web_dispatches_cancels_stale_and_guards_refusals`
+  - `cav-render::world::tests::mesher_web_dispatches_cancels_stale_and_handles_refusals`
   - `cav-app::lane::tests::mesh_jobs_respect_forward_priority_and_reserve_slot`

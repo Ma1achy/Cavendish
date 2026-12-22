@@ -3020,3 +3020,77 @@ cav_validate::case! {
         cav_validate::Measured::Error(err)
     },
 }
+
+#[test]
+fn mac_grid_strain_rate_and_pressure_sampling_hold() {
+    let dims = FluidDims::new(10, 10, 10, 0.5, Vec3::new(-2.0, -2.0, 0.0)).unwrap();
+    let mut grid = FluidGridF64::new(dims, FluidParams::default(), SolidMask::sealed_box(dims)).unwrap();
+
+    // 1. Quiescent flow gives exact 0.0 strain rate and 0.0 pressure everywhere.
+    for k in 0..dims.nz {
+        for j in 0..dims.ny {
+            for i in 0..dims.nx {
+                assert_eq!(grid.cell_strain_rate_mag(i, j, k), 0.0);
+            }
+        }
+    }
+    assert_eq!(grid.sample_pressure_trilinear(Vec3::new(0.2, 0.3, 2.1)), 0.0);
+
+    // 2. Linear pressure field p(x,y,z) = 2.5*x - 1.2*y + 0.8*z + 3.0 is recovered to < 1e-12.
+    for k in 0..dims.nz {
+        for j in 0..dims.ny {
+            for i in 0..dims.nx {
+                let c = dims.cell_centre(i, j, k);
+                grid.p[dims.cell_idx(i, j, k)] = 2.5 * c.x - 1.2 * c.y + 0.8 * c.z + 3.0;
+            }
+        }
+    }
+    let pt = Vec3::new(0.37, -0.41, 2.13);
+    let p_expected = 2.5 * pt.x - 1.2 * pt.y + 0.8 * pt.z + 3.0;
+    assert!((grid.sample_pressure_trilinear(pt) - p_expected).abs() < 1e-12);
+    assert!(grid.is_fluid_at(pt));
+    assert!(!grid.is_fluid_at(Vec3::new(99.0, 0.0, 0.0))); // outside domain
+    let mut solid_flags = vec![0u8; dims.cell_count()];
+    solid_flags[dims.cell_idx(0, 0, 0)] = 1;
+    let solid_grid = FluidGridF64::new(
+        dims,
+        FluidParams::default(),
+        SolidMask::from_solid_cells(dims, &solid_flags).unwrap(),
+    )
+    .unwrap();
+    assert!(!solid_grid.is_fluid_at(Vec3::new(-1.9, -1.9, 0.1))); // solid cell (0, 0, 0)
+
+    // 3. Solid-body rotation u = -omega * y, v = omega * x has vorticity = 2*omega and ZERO strain!
+    let omega = 1.8;
+    for k in 0..dims.nz {
+        for j in 0..dims.ny {
+            let yc = dims.origin.y + (j as f64 + 0.5) * dims.h;
+            for i in 0..=dims.nx {
+                grid.u[dims.u_idx(i, j, k)] = -omega * yc;
+            }
+        }
+        for j in 0..=dims.ny {
+            for i in 0..dims.nx {
+                let xc = dims.origin.x + (i as f64 + 0.5) * dims.h;
+                grid.v[dims.v_idx(i, j, k)] = omega * xc;
+            }
+        }
+    }
+    assert!(grid.cell_strain_rate_mag(5, 5, 5) < 1e-12);
+    assert!((grid.cell_vorticity_mag(5, 5, 5) - 2.0 * omega).abs() < 1e-12);
+
+    // 4. Pure simple shear u_x(z) = gamma * z has strain rate |S| == |gamma|.
+    let gamma = 3.4;
+    grid.u.fill(0.0);
+    grid.v.fill(0.0);
+    grid.w.fill(0.0);
+    for k in 0..dims.nz {
+        let zc = dims.origin.z + (k as f64 + 0.5) * dims.h;
+        for j in 0..dims.ny {
+            for i in 0..=dims.nx {
+                grid.u[dims.u_idx(i, j, k)] = gamma * zc;
+            }
+        }
+    }
+    assert!((grid.cell_strain_rate_mag(5, 5, 5) - gamma).abs() < 1e-12);
+}
