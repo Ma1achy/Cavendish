@@ -35,7 +35,10 @@ pub(super) struct Maker {
     pub threads: usize,
     /// Handed out, not yet taken in.
     pub in_flight: HashSet<Want>,
+    /// Cut-error nodes currently being evaluated on Web Workers.
+    pub cut_in_flight: HashSet<Want>,
     tickets: Vec<(u64, Want)>,
+    cut_tickets: Vec<(u64, Want)>,
     remote: Option<Rc<dyn wire::Remote>>,
 }
 
@@ -61,7 +64,9 @@ impl Maker {
             surface_min_level,
             threads,
             in_flight: HashSet::new(),
+            cut_in_flight: HashSet::new(),
             tickets: Vec::new(),
+            cut_tickets: Vec::new(),
             remote,
         }
     }
@@ -73,6 +78,44 @@ impl Maker {
         let ticket = remote.send(req);
         self.tickets.push((ticket, want));
         self.in_flight.insert(want);
+    }
+
+    /// Hands an unknown cut-error node `want` (`KIND_CUT_ERROR`) to the browser Web Worker pool.
+    pub fn send_cut_error(&mut self, want: Want) {
+        let Some(remote) = &self.remote else { return };
+        let req = wire::cut_error_request(self.wire_key, want);
+        let ticket = remote.send(req);
+        self.cut_tickets.push((ticket, want));
+        self.cut_in_flight.insert(want);
+    }
+
+    /// Collects completed cut-error worker answers non-blockingly.
+    pub fn take_cut_errors(&mut self) -> Vec<(Want, wire::CutErrorAnswer)> {
+        let Some(remote) = &self.remote else {
+            self.cut_in_flight.clear();
+            self.cut_tickets.clear();
+            return Vec::new();
+        };
+        if !self.cut_tickets.is_empty() {
+            remote.flush();
+        }
+        let mut out = Vec::new();
+        let mut pending = Vec::with_capacity(self.cut_tickets.len());
+        for (ticket, want) in self.cut_tickets.drain(..) {
+            if let Some(bytes) = remote.take_ready(ticket) {
+                self.cut_in_flight.remove(&want);
+                let res = if bytes.is_empty() {
+                    Err(format!("cut error {:?} could not be evaluated: web worker returned no data", want))
+                } else {
+                    wire::decode_cut_error_answer(&bytes).unwrap_or_else(Err)
+                };
+                out.push((want, res));
+            } else {
+                pending.push((ticket, want));
+            }
+        }
+        self.cut_tickets = pending;
+        out
     }
 
     /// Collects completed worker jobs non-blockingly.
@@ -113,6 +156,9 @@ impl Drop for Maker {
     fn drop(&mut self) {
         if let Some(remote) = &self.remote {
             for (ticket, _) in self.tickets.drain(..) {
+                remote.cancel(ticket);
+            }
+            for (ticket, _) in self.cut_tickets.drain(..) {
                 remote.cancel(ticket);
             }
         }

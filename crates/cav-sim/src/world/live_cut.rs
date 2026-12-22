@@ -306,6 +306,17 @@ impl CutMemory {
         self.0.is_empty()
     }
 
+    /// Records `(info, geom_error, app_error)` for `node` in this memory.
+    pub fn insert(&mut self, node: NodeKey, info: NodeInfo, geom_error: u64, app_error: u64) {
+        self.0.insert(node, (info, geom_error, app_error));
+    }
+
+    /// Returns the stored `(NodeInfo, geom_error, app_error)` for `node`, if known.
+    #[must_use]
+    pub fn get(&self, node: NodeKey) -> Option<(NodeInfo, u64, u64)> {
+        self.0.get(&node).copied()
+    }
+
     /// Adds what `other` knows of nodes this does not.
     pub fn merge(&mut self, other: &Self) {
         for (&node, &info) in &other.0 {
@@ -499,6 +510,40 @@ impl LiveCut {
     #[must_use]
     pub fn known(&self) -> usize {
         self.memo.borrow().len()
+    }
+
+    /// Top octree level of this live cut.
+    #[must_use]
+    pub const fn top_level(&self) -> u8 {
+        self.top
+    }
+
+    /// Whether `node`'s error metrics have already been memoized (or adopted via [`Self::recall`]).
+    #[must_use]
+    pub fn is_known(&self, node: NodeKey) -> bool {
+        self.memo.borrow().contains_key(&node)
+    }
+
+    /// Computes `(NodeInfo, geom_error, app_error)` from `grid` and a coarse brick build result
+    /// (`None` when the node holds no matter). Shared between synchronous builds and off-thread
+    /// worker cut-error answers so both emit bit-identical values.
+    #[must_use]
+    pub fn node_error_from_brick(
+        grid: &cav_core::voxel::world::WorldGrid,
+        brick: Option<&cav_core::voxel::coarse::CoarseBrick>,
+    ) -> (NodeInfo, u64, u64) {
+        match brick {
+            None => (NodeInfo { empty: true, error: 0, cost: 0 }, 0, 0),
+            Some(brick) => (
+                NodeInfo {
+                    empty: false,
+                    error: to_error_units(grid, f64::from(brick.error.total())),
+                    cost: 1,
+                },
+                to_error_units(grid, f64::from(brick.error.geom_total())),
+                to_error_units(grid, f64::from(brick.error.app_total())),
+            ),
+        }
     }
 
     /// Heap bytes held: the memo, the empty-node set and any coarse bricks uniquely held in the
@@ -701,11 +746,25 @@ impl LiveCut {
 
     fn count_provisional(&self, cut: &Cut) -> u64 {
         let memo = self.memo.borrow();
-        cut.drawn
-            .iter()
-            .filter(|&&(level, key)| level > 0 && !memo.contains_key(&(level, key)))
-            .filter(|&&(level, key)| self.world.reaches_brick(level, key))
-            .count() as u64
+        let mut unseen_anc = HashSet::with_hasher(FxBuildHasher);
+        let mut count = 0u64;
+        for &(level, key) in &cut.drawn {
+            if level > 0 && !memo.contains_key(&(level, key)) && self.world.reaches_brick(level, key) {
+                count += 1;
+            }
+            // If `balance` split an unknown coarse ancestor while its children are drawn (or
+            // already memoized), that ancestor must still be built before the cut is rule-exact.
+            for anc_l in (level + 1)..=self.top {
+                let anc = (anc_l, super::clipmap::ancestor(level, key, anc_l));
+                if !memo.contains_key(&anc)
+                    && self.world.reaches_brick(anc.0, anc.1)
+                    && unseen_anc.insert(anc)
+                {
+                    count += 1;
+                }
+            }
+        }
+        count
     }
 
     fn trim_cache(&self, settled: bool) {
@@ -770,16 +829,7 @@ impl LiveCut {
         made: Result<Option<Arc<cav_core::voxel::coarse::CoarseBrick>>, String>,
     ) -> NodeInfo {
         let (info, geom_error, app_error) = match made {
-            Ok(None) => (NodeInfo { empty: true, error: 0, cost: 0 }, 0, 0),
-            Ok(Some(brick)) => (
-                NodeInfo {
-                    empty: false,
-                    error: to_error_units(&self.world.grid, f64::from(brick.error.total())),
-                    cost: 1,
-                },
-                to_error_units(&self.world.grid, f64::from(brick.error.geom_total())),
-                to_error_units(&self.world.grid, f64::from(brick.error.app_total())),
-            ),
+            Ok(brick) => Self::node_error_from_brick(&self.world.grid, brick.as_deref()),
             Err(_) => {
                 // Drawn as it is, counted once and remembered: the caller must not wait for a node
                 // that cannot be made (a world over its caps does not heal).

@@ -797,7 +797,7 @@ pub fn validate_world_prefabs(
             instances.len()
         )));
     }
-    let mut cache: BTreeMap<String, PrefabSpec> = BTreeMap::new();
+    let mut cache: BTreeMap<&str, PrefabSpec> = BTreeMap::new();
     for (n, inst) in instances.iter().enumerate() {
         let at = format!("world.instances[{n}]");
         crate::spec::short(&format!("{at}.label"), &inst.label, limits::LABEL)?;
@@ -807,15 +807,15 @@ pub fn validate_world_prefabs(
         }
         crate::spec::finite(&format!("{at}.yaw_deg"), &[inst.yaw_deg])?;
         crate::spec::within(&format!("{at}.scale"), inst.scale, (0.01, 100.0))?;
-        let prefab_spec = if let Some(cached) = cache.get(&inst.prefab) {
-            cached.clone()
-        } else {
-            let loaded =
-                load_prefab(&inst.prefab, prefabs).map_err(|e| SpecError(format!("{at}.prefab: {}", e.0)))?;
-            cache.insert(inst.prefab.clone(), loaded.clone());
-            loaded
+        let prefab_spec = match cache.entry(inst.prefab.as_str()) {
+            std::collections::btree_map::Entry::Occupied(e) => e.into_mut(),
+            std::collections::btree_map::Entry::Vacant(e) => {
+                let loaded = load_prefab(&inst.prefab, prefabs)
+                    .map_err(|err| SpecError(format!("{at}.prefab: {}", err.0)))?;
+                e.insert(loaded)
+            }
         };
-        compile_prefab(&prefab_spec, &inst.palette, materials, &at)?;
+        compile_prefab(prefab_spec, &inst.palette, materials, &at)?;
     }
     Ok(())
 }
@@ -832,18 +832,33 @@ pub fn build_world_prefab_index(
     if instances.is_empty() {
         return None;
     }
+    let mut spec_cache: BTreeMap<&str, Option<PrefabSpec>> = BTreeMap::new();
+    let mut compiled_cache: BTreeMap<(&str, &BTreeMap<String, String>), Arc<CompiledPrefab>> =
+        BTreeMap::new();
     let mut compiled = Vec::with_capacity(instances.len());
     for (n, inst) in instances.iter().enumerate() {
-        let Ok(spec) = load_prefab(&inst.prefab, prefabs) else { continue };
-        let Ok(cp) = compile_prefab(&spec, &inst.palette, materials, &format!("world.instances[{n}]")) else {
-            continue;
+        let key = (inst.prefab.as_str(), &inst.palette);
+        let cp = if let Some(cached) = compiled_cache.get(&key) {
+            Arc::clone(cached)
+        } else {
+            let spec = spec_cache
+                .entry(inst.prefab.as_str())
+                .or_insert_with(|| load_prefab(&inst.prefab, prefabs).ok());
+            let Some(spec) = spec.as_ref() else { continue };
+            let Ok(built) = compile_prefab(spec, &inst.palette, materials, &format!("world.instances[{n}]"))
+            else {
+                continue;
+            };
+            let arc = Arc::new(built);
+            compiled_cache.insert(key, Arc::clone(&arc));
+            arc
         };
         let z = match inst.ground_offset_m {
             Some(off) => sample_ground(inst.position[0], inst.position[1]).unwrap_or(inst.position[2]) + off,
             None => inst.position[2],
         };
         let pos = [inst.position[0], inst.position[1], z];
-        compiled.push(Arc::new(PrefabInstanceSolid::new(Arc::new(cp), pos, inst.yaw_deg, inst.scale)));
+        compiled.push(Arc::new(PrefabInstanceSolid::new(cp, pos, inst.yaw_deg, inst.scale)));
     }
     if compiled.is_empty() { None } else { Some(Arc::new(PrefabSpatialIndex::new(compiled))) }
 }

@@ -177,7 +177,8 @@ pub fn start() {
             let remote = std::rc::Rc::new(remote);
             cav_engine::forward::wire::install(std::rc::Rc::clone(&remote) as _);
             cav_engine::world::wire::install(std::rc::Rc::clone(&remote) as _);
-            cav_render::world::auto_light_wire::install(remote);
+            cav_render::world::auto_light_wire::install(std::rc::Rc::clone(&remote) as _);
+            cav_render::world::mesh_wire::install(remote);
         }
         // Without workers the jobs run on the page's thread, a source a frame: slow, not wrong.
         Err(why) => log::warn!("the forward stage's workers did not start ({why}); its jobs run on the page"),
@@ -636,11 +637,13 @@ impl Remote {
                                 request.clone()
                             }
                         }
+                        JobKind::Mesh => request.clone(),
                     };
                     let bytes = js_sys::Uint8Array::from(sent.as_slice());
                     let kind_tag = match kind {
                         JobKind::Forward => "forward",
                         JobKind::World => "world",
+                        JobKind::Mesh => "mesh",
                     };
                     let _ = js_sys::Reflect::set(&message, &"ticket".into(), &(ticket as f64).into());
                     let _ = js_sys::Reflect::set(&message, &"kind".into(), &kind_tag.into());
@@ -660,6 +663,7 @@ impl Remote {
                     let answer = match kind {
                         JobKind::Forward => cav_engine::forward::wire::serve(&request),
                         JobKind::World => cav_engine::world::wire::serve(&request),
+                        JobKind::Mesh => cav_render::world::mesh_wire::serve(&request),
                     };
                     self.0.borrow_mut().lane.ran_here(ticket, answer, now_ms());
                 }
@@ -809,6 +813,35 @@ impl cav_render::world::auto_light_wire::Remote for Remote {
     }
 }
 
+impl cav_render::world::mesh_wire::Remote for Remote {
+    fn send(&self, request: Vec<u8>) -> u64 {
+        let ticket = self.0.borrow_mut().lane.send_kind(crate::lane::JobKind::Mesh, request, now_ms());
+        self.pump();
+        ticket
+    }
+
+    fn flush(&self) {
+        self.pump();
+    }
+
+    fn take(&self, ticket: u64) -> Option<Vec<u8>> {
+        self.pump();
+        self.0.borrow_mut().lane.take(ticket)
+    }
+
+    fn take_ready(&self, ticket: u64) -> Option<Vec<u8>> {
+        self.0.borrow_mut().lane.take(ticket)
+    }
+
+    fn cancel(&self, ticket: u64) {
+        self.0.borrow_mut().lane.cancel(ticket);
+    }
+
+    fn workers(&self) -> usize {
+        self.0.borrow().lane.workers()
+    }
+}
+
 /// In a stage's Web Worker (`web/worker.js` started the module): answers each job with
 /// [`cav_engine::forward::wire::serve`] or [`cav_engine::world::wire::serve`], after saying it
 /// is ready. True when this is such a worker, which then starts nothing else.
@@ -821,6 +854,7 @@ fn serve_if_worker() -> bool {
         let request = js_sys::Uint8Array::new(&field("request")).to_vec();
         let served = match field("kind").as_string().as_deref() {
             Some("world") => cav_engine::world::wire::serve(&request),
+            Some("mesh") => cav_render::world::mesh_wire::serve(&request),
             _ => cav_engine::forward::wire::serve(&request),
         };
         let answer = js_sys::Uint8Array::from(served.as_slice());

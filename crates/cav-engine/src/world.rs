@@ -51,6 +51,10 @@ mod maker;
 #[cfg(target_arch = "wasm32")]
 #[path = "world/maker_web.rs"]
 mod maker;
+#[cfg(test)]
+#[allow(dead_code)]
+#[path = "world/maker_web.rs"]
+mod maker_web_test;
 
 #[path = "world/save.rs"]
 mod save;
@@ -213,6 +217,8 @@ pub struct Streaming {
     cached_wire_key: Option<(u64, u64)>,
     /// Nodes refused by a maker in the current world so steady frames never re-queue poisoned jobs.
     refused: HashSet<Want>,
+    /// Cut-error nodes refused by a worker in the current world so steady frames never retry them.
+    cut_refused: HashSet<Want>,
     /// Bounded shared memo of `level >= 1` `CoarseBrick`s and unlinked parent `SurfaceMesh`es for
     /// this world, with in-flight deduplication across worker threads (`TASK-S25-59`).
     coarse_memo: Arc<SharedCoarseMemo>,
@@ -1402,6 +1408,7 @@ impl Streaming {
             // discarding disk-cached resident chunks.
             self.wire_key = wire_key;
             self.refused.clear();
+            self.cut_refused.clear();
             let built = Arc::new(World::new(world_spec));
             self.world_cells = Some(built.cells(world_spec));
             if wire::remote().is_some() {
@@ -1881,6 +1888,80 @@ impl Streaming {
         self.step_inner(most, f64::INFINITY, Some(deadline))
     }
 
+    fn ensure_maker(&mut self, hash: u64, world: &Arc<World>) {
+        if self.maker.as_ref().is_none_or(|m| {
+            m.hash != hash
+                || m.wire_key != self.wire_key
+                || m.use_cut != self.use_cut
+                || m.surface_min_level != self.surface_min_level.0
+        }) {
+            let cache = self.cache.clone();
+            let memo = Arc::clone(&self.coarse_memo);
+            self.maker = Some(maker::Maker::new(
+                hash,
+                self.wire_key,
+                self.use_cut,
+                self.surface_min_level.0,
+                Arc::clone(world),
+                cache,
+                memo,
+                cav_sim::read::threads(),
+            ));
+        }
+    }
+
+    fn step_cut_errors_bg(&mut self, hash: u64, world: &Arc<World>) -> bool {
+        self.ensure_maker(hash, world);
+        let answers = self.maker.as_mut().map(maker::Maker::take_cut_errors).unwrap_or_default();
+        if !answers.is_empty() {
+            let mut delta = CutMemory::default();
+            let mut built_count = 0u64;
+            for (want, res) in answers {
+                match res {
+                    Ok((info, geom, app)) => {
+                        delta.insert(want, info, geom, app);
+                        built_count += 1;
+                    }
+                    Err(why) => {
+                        if self.cut_refused.insert(want) {
+                            self.notes.push(why);
+                        }
+                        delta.insert(
+                            want,
+                            cav_sim::world::cut::NodeInfo { empty: false, error: 0, cost: 1 },
+                            0,
+                            0,
+                        );
+                    }
+                }
+            }
+            self.cuts.recall(&delta);
+            self.cuts.record_external_builds(built_count);
+        }
+        let changed = self.cuts.refresh_known();
+        if let Some(maker) = self.maker.as_mut()
+            && self.cuts.provisional() > 0
+        {
+            let max_in_flight = (2 * maker.threads).max(2);
+            let room = max_in_flight.saturating_sub(maker.cut_in_flight.len());
+            if room > 0 {
+                let candidates =
+                    self.cuts.provisional_nodes(room + maker.cut_in_flight.len() + self.cut_refused.len());
+                let mut sent = 0usize;
+                for want in candidates {
+                    if sent >= room {
+                        break;
+                    }
+                    if !maker.cut_in_flight.contains(&want) && !self.cut_refused.contains(&want) {
+                        maker.send_cut_error(want);
+                        sent += 1;
+                    }
+                }
+            }
+        }
+        changed
+    }
+
     fn step_inner(&mut self, most: usize, milliseconds: f64, deadline: Option<web_time::Instant>) -> bool {
         let started = web_time::Instant::now();
         let infinite = milliseconds.is_infinite();
@@ -1889,16 +1970,21 @@ impl Streaming {
         if self.use_cut {
             self.attach_cut_sink();
         }
+        // Taken out while it is used, so that the rest of `self` can change; put back below.
+        let Some((hash, world)) = self.world.take() else { return false };
         // The cut's unknown nodes first (`TASK-S25-63`): what the cameras want follows from them.
         self.cuts.set_resident_bytes(self.resident_world_bytes_estimate());
-        let timed_ms = milliseconds.min(STEP_MILLISECONDS);
-        let cut_step_changed =
-            if infinite { self.cuts.complete_until(deadline) } else { self.cuts.step(timed_ms) };
+        let use_bg = self.background && maker::available() && (!infinite || maker::can_wait());
+        let use_bg_cuts = self.use_cut && use_bg && !maker::can_wait() && !infinite;
+        let cut_step_changed = if use_bg_cuts {
+            self.step_cut_errors_bg(hash, &world)
+        } else {
+            let timed_ms = milliseconds.min(STEP_MILLISECONDS);
+            if infinite { self.cuts.complete_until(deadline) } else { self.cuts.step(timed_ms) }
+        };
         self.cut_dirty |= cut_step_changed;
         self.cut_wants_dirty |= cut_step_changed;
         self.cuts.set_unattached_fast_forward(settle);
-        // Taken out while it is used, so that the rest of `self` can change; put back below.
-        let Some((hash, world)) = self.world.take() else { return false };
         let check_gpu = !settle;
         let keep_ancestors = settle && self.cuts.any_gpu_attached();
         if self.use_cut
@@ -1906,7 +1992,6 @@ impl Streaming {
         {
             self.sync_cut_wants(&world, check_gpu, keep_ancestors, false);
         }
-        let use_bg = self.background && maker::available() && (!infinite || maker::can_wait());
         let changed = if use_bg {
             self.hand_out(hash, &world, most, milliseconds, check_gpu, keep_ancestors)
         } else {
@@ -1945,25 +2030,7 @@ impl Streaming {
         keep_ancestors: bool,
     ) -> bool {
         let started = web_time::Instant::now();
-        if self.maker.as_ref().is_none_or(|m| {
-            m.hash != hash
-                || m.wire_key != self.wire_key
-                || m.use_cut != self.use_cut
-                || m.surface_min_level != self.surface_min_level.0
-        }) {
-            let cache = self.cache.clone();
-            let memo = Arc::clone(&self.coarse_memo);
-            self.maker = Some(maker::Maker::new(
-                hash,
-                self.wire_key,
-                self.use_cut,
-                self.surface_min_level.0,
-                Arc::clone(world),
-                cache,
-                memo,
-                cav_sim::read::threads(),
-            ));
-        }
+        self.ensure_maker(hash, world);
         let mut changed = false;
         let mut took_any = false;
         // Taken in: everything done (a hash map insert each, and the region cache's write).
@@ -3164,6 +3231,274 @@ pub(crate) mod tests {
         assert!(
             !s.queue.contains(&bad_want),
             "refused want {bad_want:?} must never be re-queued on steady frames"
+        );
+    }
+
+    #[test]
+    fn maker_web_cut_errors_recall_nonblockingly_and_handle_refusals() {
+        use std::cell::RefCell;
+        use std::rc::Rc;
+
+        use super::maker_web_test as web_maker;
+
+        struct MockCutRemote {
+            queue: RefCell<VecDeque<(u64, Vec<u8>)>>,
+            ready: RefCell<HashMap<u64, Vec<u8>>>,
+            cancelled: RefCell<Vec<u64>>,
+            next_ticket: std::cell::Cell<u64>,
+            fail_next: std::cell::Cell<bool>,
+        }
+
+        impl MockCutRemote {
+            fn new() -> Self {
+                Self {
+                    queue: RefCell::new(VecDeque::new()),
+                    ready: RefCell::new(HashMap::new()),
+                    cancelled: RefCell::new(Vec::new()),
+                    next_ticket: std::cell::Cell::new(1),
+                    fail_next: std::cell::Cell::new(false),
+                }
+            }
+            fn complete_one(&self) -> bool {
+                let Some((ticket, req)) = self.queue.borrow_mut().pop_front() else {
+                    return false;
+                };
+                let ans = if self.fail_next.replace(false) {
+                    Vec::new()
+                } else {
+                    let wire_req = if let Some(hash) = wire::needs_world(&req) {
+                        if let Some(spec) = wire::world_bytes(hash) {
+                            wire::with_world(&req, hash, &spec)
+                        } else {
+                            req
+                        }
+                    } else {
+                        req
+                    };
+                    wire::serve(&wire_req)
+                };
+                self.ready.borrow_mut().insert(ticket, ans);
+                true
+            }
+        }
+
+        impl wire::Remote for MockCutRemote {
+            fn send(&self, request: Vec<u8>) -> u64 {
+                let t = self.next_ticket.get();
+                self.next_ticket.set(t + 1);
+                self.queue.borrow_mut().push_back((t, request));
+                t
+            }
+            fn take(&self, ticket: u64) -> Option<Vec<u8>> {
+                self.ready.borrow_mut().remove(&ticket)
+            }
+            fn cancel(&self, ticket: u64) {
+                self.cancelled.borrow_mut().push(ticket);
+                self.queue.borrow_mut().retain(|(t, _)| *t != ticket);
+                self.ready.borrow_mut().remove(&ticket);
+            }
+            fn workers(&self) -> usize {
+                2
+            }
+        }
+
+        let spec = cut_spec();
+        let world_spec = spec.world.as_ref().unwrap();
+        let world_arc = Arc::new(World::new(world_spec));
+        let wire_key = wire::spec_cache_key(world_spec);
+        wire::hold_world(wire_key, world_spec);
+        let mock = Rc::new(MockCutRemote::new());
+        wire::install(mock.clone() as Rc<dyn wire::Remote>);
+
+        let view = view_above([7.0, 6.0, 0.0], 60.0);
+        let views = [view];
+        let contents = [PaneContent::Scene];
+
+        // Reference settled cut via synchronous `complete()`.
+        let mut ref_cuts = cuts::PaneCuts::default();
+        ref_cuts.refresh(&world_arc, world_spec.lod.cut_tau_px(), &views, &contents, |_| true);
+        ref_cuts.complete();
+        ref_cuts.refresh(&world_arc, world_spec.lod.cut_tau_px(), &views, &contents, |_| true);
+        let expected_list = ref_cuts.list(0).unwrap().to_vec();
+
+        // Off-thread cut evaluation using `web_maker::Maker` + `CutMemory::recall` + `refresh_known`.
+        let mut bg_cuts = cuts::PaneCuts::default();
+        bg_cuts.refresh(&world_arc, world_spec.lod.cut_tau_px(), &views, &contents, |_| true);
+        assert!(bg_cuts.provisional() > 0, "must start with unknown provisional nodes");
+        let memo = Arc::new(SharedCoarseMemo::default());
+        let mut maker = web_maker::Maker::new(
+            world_spec.hash(),
+            wire_key,
+            true,
+            4,
+            Arc::clone(&world_arc),
+            None,
+            memo,
+            2,
+        );
+
+        let mut refused = HashSet::new();
+        for _ in 0..500 {
+            if bg_cuts.provisional() == 0 {
+                break;
+            }
+            let answers = maker.take_cut_errors();
+            if !answers.is_empty() {
+                let mut delta = CutMemory::default();
+                let mut count = 0u64;
+                for (w, res) in answers {
+                    match res {
+                        Ok((info, geom, app)) => {
+                            delta.insert(w, info, geom, app);
+                            count += 1;
+                        }
+                        Err(_) => {
+                            refused.insert(w);
+                            delta.insert(
+                                w,
+                                cav_sim::world::cut::NodeInfo { empty: false, error: 0, cost: 1 },
+                                0,
+                                0,
+                            );
+                        }
+                    }
+                }
+                bg_cuts.recall(&delta);
+                bg_cuts.record_external_builds(count);
+            }
+            let _ = bg_cuts.refresh_known();
+            for w in bg_cuts.provisional_nodes(4) {
+                if !maker.cut_in_flight.contains(&w) && !refused.contains(&w) {
+                    maker.send_cut_error(w);
+                }
+            }
+            assert!(
+                mock.complete_one() || bg_cuts.provisional() == 0,
+                "workers must make forward progress until provisional == 0"
+            );
+        }
+        assert_eq!(bg_cuts.provisional(), 0);
+        bg_cuts.refresh(&world_arc, world_spec.lod.cut_tau_px(), &views, &contents, |_| true);
+        assert_eq!(
+            bg_cuts.list(0).unwrap(),
+            expected_list.as_slice(),
+            "worker cut-error recall must converge to bit-identical cut list"
+        );
+
+        // Refusal + Drop cancellation control: an empty worker answer inserts fallback so the node
+        // is never retried infinitely, and dropping `Maker` cancels pending cut tickets.
+        let bad_node = (2u8, ChunkKey::new(0, 0, 0));
+        mock.fail_next.set(true);
+        maker.send_cut_error(bad_node);
+        assert!(maker.cut_in_flight.contains(&bad_node));
+        assert!(mock.complete_one());
+        let refused_ans = maker.take_cut_errors();
+        assert_eq!(refused_ans.len(), 1);
+        assert!(refused_ans[0].1.is_err());
+        assert!(!maker.cut_in_flight.contains(&bad_node));
+
+        maker.send_cut_error((3u8, ChunkKey::new(0, 0, 0)));
+        drop(maker);
+        assert_eq!(mock.cancelled.borrow().len(), 1, "Drop must cancel pending cut tickets");
+    }
+
+    #[test]
+    #[ignore = "paired Wave 7 release CPU microbenchmark (cut evaluation & alpine-valley load)"]
+    fn opt_wave7_bench_cut_and_load() {
+        let t_load = web_time::Instant::now();
+        let spec = cav_sim::load("alpine-valley").expect("alpine-valley");
+        let load_ron_ms = t_load.elapsed().as_secs_f64() * 1e3;
+
+        let world_spec = spec.world.as_ref().expect("alpine-valley world");
+        let t_world = web_time::Instant::now();
+        let world_arc = Arc::new(World::new(world_spec));
+        let world_new_ms = t_world.elapsed().as_secs_f64() * 1e3;
+
+        let t_validate = web_time::Instant::now();
+        spec.validate().expect("alpine-valley valid");
+        let spec_validate_ms = t_validate.elapsed().as_secs_f64() * 1e3;
+
+        let t_wval = web_time::Instant::now();
+        world_spec.validate().expect("world valid");
+        let world_val_ms = t_wval.elapsed().as_secs_f64() * 1e3;
+
+        let t_rigval = web_time::Instant::now();
+        for (i, body) in spec.bodies.iter().enumerate() {
+            if let Some(rig) = &body.rig {
+                rig.validate(&format!("bodies[{i}].rig"), &spec.materials).expect("rig valid");
+            }
+        }
+        let rig_val_ms = t_rigval.elapsed().as_secs_f64() * 1e3;
+
+        let t_compiled = web_time::Instant::now();
+        for body in &spec.bodies {
+            if let Some(rig) = &body.rig {
+                let _ = rig.compiled().expect("rig compiled");
+            }
+        }
+        let rig_compiled_ms = t_compiled.elapsed().as_secs_f64() * 1e3;
+
+        let t_key = web_time::Instant::now();
+        let wire_key = wire::spec_cache_key(world_spec);
+        let spec_key_ms = t_key.elapsed().as_secs_f64() * 1e3;
+
+        let t_ron_only = web_time::Instant::now();
+        let raw_ron = cav_sim::LIBRARY.iter().find(|s| s.name == "alpine-valley").unwrap().ron;
+        let parsed_only: SceneSpec = ron::from_str(raw_ron).unwrap();
+        let ron_parse_ms = t_ron_only.elapsed().as_secs_f64() * 1e3;
+
+        let mut expanded = parsed_only;
+        let t_exp = web_time::Instant::now();
+        expanded.expand_trees().unwrap();
+        let expand_trees_ms = t_exp.elapsed().as_secs_f64() * 1e3;
+
+        let view = view_above([10.0, -92.0, 18.0], 60.0);
+        let views = [view];
+        let contents = [PaneContent::Scene];
+
+        // Synchronous step(6.0) on first unknown cut nodes (the old browser main-thread path).
+        let mut sync_cuts = cuts::PaneCuts::default();
+        sync_cuts.refresh(&world_arc, world_spec.lod.cut_tau_px(), &views, &contents, |_| true);
+        let initial_prov = sync_cuts.provisional();
+        let t_sync = web_time::Instant::now();
+        let _ = sync_cuts.step(6.0);
+        let sync_cut_step_ms = t_sync.elapsed().as_secs_f64() * 1e3;
+
+        // Async worker step: enqueue provisional_nodes via wire + recall + refresh_known(allowance=0).
+        let mut bg_cuts = cuts::PaneCuts::default();
+        bg_cuts.refresh(&world_arc, world_spec.lod.cut_tau_px(), &views, &contents, |_| true);
+        let t_ui = web_time::Instant::now();
+        let nodes = bg_cuts.provisional_nodes(8);
+        let mut reqs = Vec::with_capacity(nodes.len());
+        for &n in &nodes {
+            reqs.push(wire::cut_error_request(wire_key, n));
+        }
+        let ui_dispatch_us = t_ui.elapsed().as_secs_f64() * 1e6;
+
+        // Simulate worker evaluation + recall + allowance=0 refresh.
+        let spec_json = serde_json::to_vec(world_spec).unwrap();
+        let _ = wire::serve(&wire::with_world(&reqs[0], wire_key, &spec_json));
+        let mut answers = Vec::with_capacity(nodes.len());
+        for &n in &nodes {
+            let req = wire::cut_error_request(wire_key, n);
+            answers.push((n, wire::decode_cut_error_answer(&wire::serve(&req)).unwrap().unwrap()));
+        }
+        let t_recall = web_time::Instant::now();
+        let mut delta = CutMemory::default();
+        for (n, (info, geom, app)) in answers {
+            delta.insert(n, info, geom, app);
+        }
+        bg_cuts.recall(&delta);
+        bg_cuts.record_external_builds(nodes.len() as u64);
+        let _ = bg_cuts.refresh_known();
+        let ui_recall_refresh_us = t_recall.elapsed().as_secs_f64() * 1e6;
+
+        eprintln!(
+            "OPT_WAVE7_CUT_LOAD alpine-valley: from_ron={load_ron_ms:.2} ms (ron_parse={ron_parse_ms:.2} ms, expand_trees={expand_trees_ms:.2} ms) | \
+             spec_validate={spec_validate_ms:.2} ms (world={world_val_ms:.2} ms, rig_val={rig_val_ms:.2} ms, compiled_rigs={rig_compiled_ms:.2} ms) | \
+             World::new={world_new_ms:.2} ms | spec_cache_key={spec_key_ms:.2} ms | \
+             initial_provisional={initial_prov} | sync_cuts_step={sync_cut_step_ms:.2} ms | \
+             bg_dispatch={ui_dispatch_us:.1} us | bg_recall_refresh={ui_recall_refresh_us:.1} us"
         );
     }
 }

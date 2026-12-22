@@ -9,7 +9,9 @@
 //! mutable state, and **no platform transcendentals or `mul_add`** (native and `wasm32` builds
 //! produce identical `f64` bits).
 
+use std::collections::VecDeque;
 use std::f64::consts::{PI, SQRT_2, TAU};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use cav_core::forward::Reader;
 use cav_core::portable::{exp as portable_exp, ln as portable_ln};
@@ -909,7 +911,7 @@ fn solve_diagonal_k_modes(m_rel: &[f64], k_diag: &[f64], n: usize) -> Result<Vec
             f_mat[l * n + j] = val;
         }
     }
-    let (mu, psi) = jacobi_symmetric(&f_mat, n);
+    let (mu, psi_col) = jacobi_symmetric_transposed(&f_mat, n);
     let mut order: Vec<usize> = (0..n).filter(|&r| mu[r].is_finite() && mu[r] > 0.0).collect();
     // Largest μ = 1/ω² corresponds to lowest natural frequency ω.
     order.sort_by(|&a, &b| mu[b].total_cmp(&mu[a]));
@@ -923,9 +925,10 @@ fn solve_diagonal_k_modes(m_rel: &[f64], k_diag: &[f64], n: usize) -> Result<Vec
         if !(omega.is_finite() && omega > 0.0 && freq.is_finite() && freq > 0.0) {
             return Err("modal natural frequency overflowed or underflowed finite f64 range".into());
         }
+        let col = &psi_col[r * n..(r + 1) * n];
         let mut phi = vec![0.0; n];
         for j in 0..n {
-            phi[j] = omega * inv_sqrt_k[j] * psi[j * n + r];
+            phi[j] = omega * inv_sqrt_k[j] * col[j];
         }
         if !phi.iter().all(|v| v.is_finite()) {
             return Err("modal eigenvector overflowed finite f64 range".into());
@@ -987,7 +990,7 @@ fn solve_general_spd_k_modes(m_rel: &[f64], k_rel: &[f64], n: usize) -> Result<V
             f_mat[j * n + i] = sym;
         }
     }
-    let (mu, psi) = jacobi_symmetric(&f_mat, n);
+    let (mu, psi_col) = jacobi_symmetric_transposed(&f_mat, n);
     let mut order: Vec<usize> = (0..n).filter(|&r| mu[r].is_finite() && mu[r] > 0.0).collect();
     order.sort_by(|&a, &b| mu[b].total_cmp(&mu[a]));
     if order.len() != n {
@@ -1001,9 +1004,10 @@ fn solve_general_spd_k_modes(m_rel: &[f64], k_rel: &[f64], n: usize) -> Result<V
             return Err("modal natural frequency overflowed or underflowed finite f64 range".into());
         }
         // φ = ω L⁻ᵀ ψ_r (back substitution: Lᵀ x = ω ψ_r).
+        let col = &psi_col[r * n..(r + 1) * n];
         let mut phi = vec![0.0; n];
         for i in (0..n).rev() {
-            let mut sum = omega * psi[i * n + r];
+            let mut sum = omega * col[i];
             for p in (i + 1)..n {
                 sum -= chol[p * n + i] * phi[p];
             }
@@ -1042,18 +1046,19 @@ fn canonicalise_sign(phi: &mut [f64]) {
 
 /// Cyclic threshold symmetric Jacobi eigensolver with Rutishauser's cancellation-free updates
 /// (Golub & Van Loan, *Matrix Computations* 4th ed. §8.5.2), using only `+ − × ÷ √` so native and
-/// `wasm32` targets produce identical bits. Returns `(eigenvalues, eigenvectors_row_major)` where
-/// column `r` (`v[i * n + r]`) is the `r`-th unit eigenvector.
-fn jacobi_symmetric(matrix: &[f64], n: usize) -> (Vec<f64>, Vec<f64>) {
+/// `wasm32` targets produce identical bits. Returns `(eigenvalues, eigenvectors_col_major)` where
+/// slice `&v_col[r * n..(r + 1) * n]` is the `r`-th unit eigenvector (100% bit-identical to
+/// row-major storage with cache-friendly contiguous column updates).
+fn jacobi_symmetric_transposed(matrix: &[f64], n: usize) -> (Vec<f64>, Vec<f64>) {
     if n == 0 {
         return (Vec::new(), Vec::new());
     }
-    let mut v = vec![0.0; n * n];
+    let mut v_col = vec![0.0; n * n];
     for i in 0..n {
-        v[i * n + i] = 1.0;
+        v_col[i * n + i] = 1.0;
     }
     if n == 1 {
-        return (vec![matrix[0]], v);
+        return (vec![matrix[0]], v_col);
     }
 
     // Scale `matrix` by `max_abs` before accumulating the Frobenius norm so `frob2` lies strictly
@@ -1062,7 +1067,7 @@ fn jacobi_symmetric(matrix: &[f64], n: usize) -> (Vec<f64>, Vec<f64>) {
     let mut max_abs = 0.0_f64;
     for &x in matrix {
         if !x.is_finite() {
-            return (vec![f64::NAN; n], v);
+            return (vec![f64::NAN; n], v_col);
         }
         let ax = x.abs();
         if ax > max_abs {
@@ -1070,7 +1075,7 @@ fn jacobi_symmetric(matrix: &[f64], n: usize) -> (Vec<f64>, Vec<f64>) {
         }
     }
     if max_abs == 0.0 {
-        return (vec![0.0; n], v);
+        return (vec![0.0; n], v_col);
     }
     let mut a: Vec<f64> = matrix.iter().map(|&x| x / max_abs).collect();
 
@@ -1083,8 +1088,8 @@ fn jacobi_symmetric(matrix: &[f64], n: usize) -> (Vec<f64>, Vec<f64>) {
     for sweep in 0..MAX_JACOBI_SWEEPS {
         let mut off2 = 0.0;
         for p in 0..n {
-            for q in (p + 1)..n {
-                let apq = a[p * n + q];
+            let row_p = &a[p * n..(p + 1) * n];
+            for &apq in &row_p[(p + 1)..n] {
                 off2 += apq * apq;
             }
         }
@@ -1132,28 +1137,56 @@ fn jacobi_symmetric(matrix: &[f64], n: usize) -> (Vec<f64>, Vec<f64>) {
                 a[p * n + q] = 0.0;
                 a[q * n + p] = 0.0;
 
+                // Split `0..n` around `p` and `q` (no `r != p && r != q` branch) and read
+                // symmetric rows `p` and `q` sequentially while updating both triangles.
+                let row_p_off = p * n;
+                let row_q_off = q * n;
+                for r in 0..p {
+                    let arp = a[row_p_off + r];
+                    let arq = a[row_q_off + r];
+                    let new_rp = arp - s * (arq + rho * arp);
+                    let new_rq = arq + s * (arp - rho * arq);
+                    a[row_p_off + r] = new_rp;
+                    a[r * n + p] = new_rp;
+                    a[row_q_off + r] = new_rq;
+                    a[r * n + q] = new_rq;
+                }
+                for r in (p + 1)..q {
+                    let arp = a[row_p_off + r];
+                    let arq = a[row_q_off + r];
+                    let new_rp = arp - s * (arq + rho * arp);
+                    let new_rq = arq + s * (arp - rho * arq);
+                    a[row_p_off + r] = new_rp;
+                    a[r * n + p] = new_rp;
+                    a[row_q_off + r] = new_rq;
+                    a[r * n + q] = new_rq;
+                }
+                for r in (q + 1)..n {
+                    let arp = a[row_p_off + r];
+                    let arq = a[row_q_off + r];
+                    let new_rp = arp - s * (arq + rho * arp);
+                    let new_rq = arq + s * (arp - rho * arq);
+                    a[row_p_off + r] = new_rp;
+                    a[r * n + p] = new_rp;
+                    a[row_q_off + r] = new_rq;
+                    a[r * n + q] = new_rq;
+                }
+
+                let (v_lo, v_hi) = v_col.split_at_mut(q * n);
+                let vp = &mut v_lo[p * n..(p + 1) * n];
+                let vq = &mut v_hi[..n];
                 for r in 0..n {
-                    if r != p && r != q {
-                        let arp = a[r * n + p];
-                        let arq = a[r * n + q];
-                        let new_rp = arp - s * (arq + rho * arp);
-                        let new_rq = arq + s * (arp - rho * arq);
-                        a[r * n + p] = new_rp;
-                        a[p * n + r] = new_rp;
-                        a[r * n + q] = new_rq;
-                        a[q * n + r] = new_rq;
-                    }
-                    let vrp = v[r * n + p];
-                    let vrq = v[r * n + q];
-                    v[r * n + p] = vrp - s * (vrq + rho * vrp);
-                    v[r * n + q] = vrq + s * (vrp - rho * vrq);
+                    let vrp = vp[r];
+                    let vrq = vq[r];
+                    vp[r] = vrp - s * (vrq + rho * vrp);
+                    vq[r] = vrq + s * (vrp - rho * vrq);
                 }
             }
         }
     }
 
     let diag = (0..n).map(|i| a[i * n + i] * max_abs).collect();
-    (diag, v)
+    (diag, v_col)
 }
 
 /// `base^exponent` for `base > 0` via cross-platform [`portable_ln`] and [`portable_exp`].
@@ -1223,17 +1256,161 @@ struct ResolvedBone {
     drag_area: f64,
 }
 
+const MAX_CACHED_SWAYS: usize = 128;
+
+#[derive(Clone, PartialEq, Eq)]
+struct CachedBoneKey {
+    name: String,
+    head: [u64; 3],
+    centre: [u64; 3],
+    mass: u64,
+}
+
+#[derive(Clone)]
+struct CachedSwayKey {
+    hash: u64,
+    parents: Vec<Option<usize>>,
+    bones: Vec<CachedBoneKey>,
+    sway: SwaySpec,
+}
+
+impl CachedSwayKey {
+    fn from_inputs(bones: &[BoneSpec], parents: &[Option<usize>], sway: &SwaySpec) -> Self {
+        let mut h = 0xcbf2_9ce4_8422_2325_u64;
+        let mix = |h: &mut u64, w: u64| {
+            for b in w.to_le_bytes() {
+                *h = (*h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3);
+            }
+        };
+        let mix_bytes = |h: &mut u64, bytes: &[u8]| {
+            mix(h, bytes.len() as u64);
+            for &b in bytes {
+                *h = (*h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3);
+            }
+        };
+        for &p in parents {
+            mix(&mut h, p.map_or(u64::MAX, |idx| idx as u64));
+        }
+        let mut bone_keys = Vec::with_capacity(bones.len());
+        for b in bones {
+            let head = b.head.map(f64::to_bits);
+            let centre = b.centre.map(f64::to_bits);
+            let mass = b.mass.to_bits();
+            mix_bytes(&mut h, b.name.as_bytes());
+            for w in head.into_iter().chain(centre).chain([mass]) {
+                mix(&mut h, w);
+            }
+            bone_keys.push(CachedBoneKey { name: b.name.clone(), head, centre, mass });
+        }
+        mix(&mut h, sway.wind.seed);
+        mix(&mut h, sway.wind.direction[0].to_bits());
+        mix(&mut h, sway.wind.direction[1].to_bits());
+        mix(&mut h, sway.wind.ground_z.to_bits());
+        mix(&mut h, sway.wind.reference_height.to_bits());
+        mix(&mut h, sway.wind.u_star.to_bits());
+        match sway.wind.profile {
+            SwayWindProfile::LogLaw { roughness_length, displacement } => {
+                mix(&mut h, 1);
+                mix(&mut h, roughness_length.to_bits());
+                mix(&mut h, displacement.to_bits());
+            }
+            SwayWindProfile::PowerLaw { reference_speed, exponent, displacement } => {
+                mix(&mut h, 2);
+                mix(&mut h, reference_speed.to_bits());
+                mix(&mut h, exponent.to_bits());
+                mix(&mut h, displacement.to_bits());
+            }
+        }
+        mix(&mut h, sway.wind.gust_harmonics as u64);
+        mix(&mut h, sway.wind.min_frequency.to_bits());
+        mix(&mut h, sway.wind.max_frequency.to_bits());
+        mix(&mut h, sway.wind.lateral_scale.to_bits());
+        mix(&mut h, sway.wind.lateral_spread.to_bits());
+        mix(&mut h, sway.youngs_modulus.to_bits());
+        mix(&mut h, sway.section_radius.to_bits());
+        mix(&mut h, sway.damping_ratio.to_bits());
+        mix(&mut h, sway.drag_coefficient.to_bits());
+        mix(&mut h, sway.air_density.to_bits());
+        mix(&mut h, sway.base_stiffness_factor.to_bits());
+        mix(&mut h, sway.max_modes as u64);
+        mix(&mut h, sway.scale.to_bits());
+        mix(&mut h, sway.vogel_exponent.to_bits());
+        mix(&mut h, u64::from(sway.include_mean_lean));
+        for v in sway.anchor {
+            mix(&mut h, v.to_bits());
+        }
+        mix(&mut h, sway.joints.len() as u64);
+        for j in &sway.joints {
+            mix_bytes(&mut h, j.bone.as_bytes());
+            for opt in [j.length, j.radius, j.youngs_modulus, j.drag_area, j.inertia, j.damping_ratio] {
+                mix(&mut h, opt.map_or(u64::MAX, f64::to_bits));
+            }
+            if let Some(dc) = j.drag_centre {
+                mix(&mut h, 1);
+                for v in dc {
+                    mix(&mut h, v.to_bits());
+                }
+            } else {
+                mix(&mut h, 0);
+            }
+        }
+        mix(&mut h, sway.tolerance.map_or(u64::MAX, f64::to_bits));
+        Self { hash: h, parents: parents.to_vec(), bones: bone_keys, sway: sway.clone() }
+    }
+
+    fn matches(&self, other: &Self) -> bool {
+        self.hash == other.hash
+            && self.parents == other.parents
+            && self.bones == other.bones
+            && self.sway == other.sway
+    }
+}
+
+type SwayCacheEntry = (CachedSwayKey, Arc<CompiledSway>);
+
+fn compiled_sway_cache() -> &'static Mutex<VecDeque<SwayCacheEntry>> {
+    static CACHE: OnceLock<Mutex<VecDeque<SwayCacheEntry>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(VecDeque::with_capacity(MAX_CACHED_SWAYS)))
+}
+
 impl CompiledSway {
     pub(crate) fn build(
         bones: &[BoneSpec],
         parents: &[Option<usize>],
         sway: &SwaySpec,
-    ) -> Result<Self, String> {
+    ) -> Result<Arc<Self>, String> {
         sway.validate("rig.gait.Sway", bones)?;
         Self::build_validated(bones, parents, sway, "rig.gait.Sway")
     }
 
     pub(crate) fn build_validated(
+        bones: &[BoneSpec],
+        parents: &[Option<usize>],
+        sway: &SwaySpec,
+        at: &str,
+    ) -> Result<Arc<Self>, String> {
+        let key = CachedSwayKey::from_inputs(bones, parents, sway);
+        {
+            let mut guard = compiled_sway_cache().lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(pos) = guard.iter().position(|(k, _)| k.matches(&key)) {
+                let (k, val) = guard.remove(pos).expect("valid index");
+                let out = Arc::clone(&val);
+                guard.push_back((k, val));
+                return Ok(out);
+            }
+        }
+        let built = Arc::new(Self::build_uncached(bones, parents, sway, at)?);
+        let mut guard = compiled_sway_cache().lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !guard.iter().any(|(k, _)| k.matches(&key)) {
+            if guard.len() >= MAX_CACHED_SWAYS {
+                guard.pop_front();
+            }
+            guard.push_back((key, Arc::clone(&built)));
+        }
+        Ok(built)
+    }
+
+    fn build_uncached(
         bones: &[BoneSpec],
         parents: &[Option<usize>],
         sway: &SwaySpec,
@@ -1247,14 +1424,19 @@ impl CompiledSway {
         let axis_v = dir;
         let anchor = Vec3::from_array(sway.anchor);
 
-        // Ancestry table: `ancestors[i]` lists every ancestor `j` of bone `i` (`j <= i`, including `i`).
-        let mut is_ancestor = vec![false; n * n];
-        for i in 0..n {
-            let mut cur = Some(i);
-            while let Some(j) = cur {
-                is_ancestor[i * n + j] = true;
-                cur = parents[j];
-            }
+        // Compact per-bone ancestor lists in ascending bone order (`j <= i`, bit-identical sum order).
+        let mut ancestors: Vec<Vec<usize>> = Vec::with_capacity(n);
+        for (i, &parent) in parents.iter().enumerate().take(n) {
+            let mut list = match parent {
+                Some(p) => {
+                    let mut v = ancestors[p].clone();
+                    v.push(i);
+                    v
+                }
+                None => vec![i],
+            };
+            list.sort_unstable();
+            ancestors.push(list);
         }
 
         let mut resolved = Vec::with_capacity(n);
@@ -1288,9 +1470,9 @@ impl CompiledSway {
         let per_joint_damping = any_joint_damping.then_some((k_diag.as_slice(), joint_zetas.as_slice()));
 
         let along_all =
-            solve_plane_modes(&resolved, &is_ancestor, &k_diag, axis_u).map_err(|e| format!("{at}: {e}"))?;
+            solve_plane_modes(&resolved, &ancestors, &k_diag, axis_u).map_err(|e| format!("{at}: {e}"))?;
         let cross_all =
-            solve_plane_modes(&resolved, &is_ancestor, &k_diag, axis_v).map_err(|e| format!("{at}: {e}"))?;
+            solve_plane_modes(&resolved, &ancestors, &k_diag, axis_v).map_err(|e| format!("{at}: {e}"))?;
         for mode in along_all.iter().chain(cross_all.iter()) {
             let w2 = mode.omega_rad_per_s * mode.omega_rad_per_s;
             if !(w2.is_finite() && w2 > 0.0) {
@@ -1373,11 +1555,9 @@ impl CompiledSway {
                 if f_mean == 0.0 {
                     continue;
                 }
-                for (j, slot) in tau_mean.iter_mut().enumerate() {
-                    if is_ancestor[i * n + j] {
-                        let lever = axis_u.cross(resolved[i].drag_centre - resolved[j].head);
-                        *slot += f_mean * dir.dot(lever);
-                    }
+                for &j in &ancestors[i] {
+                    let lever = axis_u.cross(resolved[i].drag_centre - resolved[j].head);
+                    tau_mean[j] += f_mean * dir.dot(lever);
                 }
             }
             for mode in &along_wind_modes {
@@ -1397,7 +1577,7 @@ impl CompiledSway {
 
         let (u_cos_turns, u_sin_turns, max_fu) = project_harmonics(
             &resolved,
-            &is_ancestor,
+            &ancestors,
             &along_wind_modes,
             wind.u_harmonics(),
             axis_u,
@@ -1413,7 +1593,7 @@ impl CompiledSway {
         );
         let (v_cos_turns, v_sin_turns, max_fv) = project_harmonics(
             &resolved,
-            &is_ancestor,
+            &ancestors,
             &cross_wind_modes,
             wind.v_harmonics(),
             axis_v,
@@ -1869,28 +2049,27 @@ fn turn_from_planes(axis_u: Vec3, angle_u_turns: f64, axis_v: Vec3, angle_v_turn
 
 fn solve_plane_modes(
     bones: &[ResolvedBone],
-    is_ancestor: &[bool],
+    ancestors: &[Vec<usize>],
     k_diag: &[f64],
     axis: Vec3,
 ) -> Result<Vec<BendingMode>, String> {
     let n = bones.len();
     let mut m_rel = vec![0.0; n * n];
-    for i in 0..n {
-        let mut levers = vec![Vec3::ZERO; n];
-        for (j, slot) in levers.iter_mut().enumerate() {
-            if is_ancestor[i * n + j] {
-                *slot = axis.cross(bones[i].centre - bones[j].head);
-            }
+    let mut levers = [Vec3::ZERO; MAX_BONES];
+    for (i, anc) in ancestors.iter().enumerate() {
+        let len = anc.len();
+        for (a_idx, &j) in anc.iter().enumerate() {
+            levers[a_idx] = axis.cross(bones[i].centre - bones[j].head);
         }
-        for j in 0..n {
-            if !is_ancestor[i * n + j] {
-                continue;
-            }
-            for l in 0..n {
-                if !is_ancestor[i * n + l] {
-                    continue;
-                }
-                m_rel[j * n + l] += bones[i].mass * levers[j].dot(levers[l]) + bones[i].inertia;
+        let mass_i = bones[i].mass;
+        let inertia_i = bones[i].inertia;
+        for a_idx in 0..len {
+            let j = anc[a_idx];
+            let lev_j = levers[a_idx];
+            let row = j * n;
+            for b_idx in 0..len {
+                let l = anc[b_idx];
+                m_rel[row + l] += mass_i * lev_j.dot(levers[b_idx]) + inertia_i;
             }
         }
     }
@@ -1900,7 +2079,7 @@ fn solve_plane_modes(
 #[allow(clippy::too_many_arguments)]
 fn project_harmonics(
     bones: &[ResolvedBone],
-    is_ancestor: &[bool],
+    ancestors: &[Vec<usize>],
     modes: &[BendingMode],
     harmonics: &[GustHarmonic],
     bend_axis: Vec3,
@@ -1943,42 +2122,48 @@ fn project_harmonics(
     let mut max_freq = 0.0_f64;
     let mut any_non_zero = false;
 
-    // Precompute virtual-work lever projections `force_dir · (bend_axis × (c_aero,i − h_j))`.
+    // Precompute virtual-work lever projections `force_dir · (bend_axis × (c_aero,i − h_j))`
+    // only along each bone's active ancestor chain (`ancestors[i]`).
     let mut lever_proj = vec![0.0; n * n];
+    let mut dx_u = vec![0.0; n];
+    let mut dx_v = vec![0.0; n];
+    let mut f_base = vec![0.0; n];
     for i in 0..n {
-        for j in 0..n {
-            if is_ancestor[i * n + j] {
-                lever_proj[i * n + j] = force_dir.dot(bend_axis.cross(bones[i].drag_centre - bones[j].head));
-            }
+        dx_u[i] = wind_dir.dot(bones[i].drag_centre);
+        dx_v[i] = cross_dir.dot(bones[i].drag_centre);
+        f_base[i] = force_scale * drag_const[i] * u_speed[i] * env[i];
+        let row = i * n;
+        for &j in &ancestors[i] {
+            lever_proj[row + j] = force_dir.dot(bend_axis.cross(bones[i].drag_centre - bones[j].head));
         }
     }
 
+    let mut tau_cos = vec![0.0; n];
+    let mut tau_sin = vec![0.0; n];
     for (m, harm) in harmonics.iter().enumerate() {
         if harm.amplitude_m_per_s == 0.0 {
             continue;
         }
-        let mut tau_cos = vec![0.0; n];
-        let mut tau_sin = vec![0.0; n];
+        tau_cos.fill(0.0);
+        tau_sin.fill(0.0);
         let mut m_active = false;
         for i in 0..n {
-            let fi = force_scale * drag_const[i] * u_speed[i] * env[i] * harm.amplitude_m_per_s;
+            let fi = f_base[i] * harm.amplitude_m_per_s;
             if fi == 0.0 {
                 continue;
             }
-            let dx_u = wind_dir.dot(bones[i].drag_centre);
-            let dx_v = cross_dir.dot(bones[i].drag_centre);
-            let delta_turns = harm.streamwise_wavenumber_per_m * dx_u + harm.lateral_wavenumber_per_m * dx_v;
+            let delta_turns =
+                harm.streamwise_wavenumber_per_m * dx_u[i] + harm.lateral_wavenumber_per_m * dx_v[i];
             let (sin_d, cos_d) = if delta_turns == 0.0 { (0.0, 1.0) } else { sin_cos_turns(delta_turns) };
             let f_cos = fi * cos_d;
             let f_sin = fi * sin_d;
-            for j in 0..n {
-                if is_ancestor[i * n + j] {
-                    let lp = lever_proj[i * n + j];
-                    if lp != 0.0 {
-                        tau_cos[j] += f_cos * lp;
-                        tau_sin[j] += f_sin * lp;
-                        m_active = true;
-                    }
+            let row = i * n;
+            for &j in &ancestors[i] {
+                let lp = lever_proj[row + j];
+                if lp != 0.0 {
+                    tau_cos[j] += f_cos * lp;
+                    tau_sin[j] += f_sin * lp;
+                    m_active = true;
                 }
             }
         }
