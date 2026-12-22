@@ -24,7 +24,7 @@ Every optimisation in Wave 8A is **100% lossless** (bit-identical `ChunkCells`, 
 
 Measured with `cargo test -p cav-sim --lib --release bench_opt_wave8a_world_voxelisation -- --ignored --nocapture` (median of 5 iterations for `validate()` / `World::new()`, mean per chunk/brick over 3 passes across 8 building `L0` + 4 `L1` + 2–4 `L2` and 8 forest `L0` + 4 `L1` + 3 `L2`).
 
-| Scene & Metric | Before (`ecdaaf59`) | After (`opt/wave8a`) | Speedup / Change | FNV-1a Bit-Digest Parity |
+| Scene & Metric | Before (`ecdaaf59`) | After (`opt/wave8a`) | Speedup / Change | Combined `L0+L1+L2` FNV-1a Bit-Digest Parity |
 | --- | ---: | ---: | ---: | --- |
 | `alpine-valley` `WorldSpec::validate()` | `9.975 ms` | `7.534 ms` | **1.32×** (`-24.5%`) | — |
 | `alpine-valley` `World::new()` | `32.169 ms` | `11.166 ms` | **2.88×** (`-65.3%`) | — |

@@ -418,6 +418,18 @@ impl CompiledPrefabPart {
         }
     }
 
+    fn only_material(&self, m: u8) -> bool {
+        match self.kind {
+            CompiledPartKind::Cuboid { material, .. }
+            | CompiledPartKind::RotatedBox { material, .. }
+            | CompiledPartKind::Cylinder { material, .. }
+            | CompiledPartKind::Ellipsoid { material, .. } => material == m,
+            CompiledPartKind::BoatHull { hull_material, trim_material, deck_material, .. } => {
+                hull_material == m && trim_material == m && deck_material == m
+            }
+        }
+    }
+
     fn accumulate_material_bounds(&self, boxes: &mut [Option<Aabb>; MAX_MATERIALS]) {
         if self.cutout {
             return;
@@ -619,7 +631,7 @@ impl CompiledPrefab {
                     continue;
                 }
                 let can_interfere = match single_mat {
-                    Some(m_i) => later.cutout || !later.uses_material(m_i),
+                    Some(m_i) => later.cutout || !later.only_material(m_i),
                     None => true,
                 };
                 if can_interfere {
@@ -1066,13 +1078,19 @@ impl PrefabInstanceSolid {
             (-self.sin_yaw * c.x + self.cos_yaw * c.y) * self.inv_scale,
             c.z * self.inv_scale,
         );
-        let pad = 1.0e-11 * (lc.length() + h.length() * self.inv_scale + 1.0);
+        let world_mag = b.lo.length().max(b.hi.length()).max(self.position.length());
+        let pad = 1.0e-11 * (lc.length() + h.length() * self.inv_scale + 1.0)
+            + 16.0 * f64::EPSILON * world_mag * self.inv_scale;
         let hs = [h.x * self.inv_scale + pad, h.y * self.inv_scale + pad, h.z * self.inv_scale + pad];
         let u0 = [self.cos_yaw, -self.sin_yaw, 0.0];
         let u1 = [self.sin_yaw, self.cos_yaw, 0.0];
         let lh = Vec3::new(
-            self.cos_yaw.abs() * h.x * self.inv_scale + self.sin_yaw.abs() * h.y * self.inv_scale + pad,
-            self.sin_yaw.abs() * h.x * self.inv_scale + self.cos_yaw.abs() * h.y * self.inv_scale + pad,
+            self.cos_yaw.abs() * h.x * self.inv_scale
+                + self.sin_yaw.abs() * h.y * self.inv_scale
+                + (self.cos_yaw.abs() + self.sin_yaw.abs()) * pad,
+            self.sin_yaw.abs() * h.x * self.inv_scale
+                + self.cos_yaw.abs() * h.y * self.inv_scale
+                + (self.cos_yaw.abs() + self.sin_yaw.abs()) * pad,
             h.z * self.inv_scale + pad,
         );
         let local_box = Aabb::new(lc - lh, lc + lh);
@@ -1106,10 +1124,11 @@ impl PrefabInstanceSolid {
             let mut any_later_interference = false;
             for &j in &self.prefab.occluders_after[idx] {
                 let later = &parts[j];
-                if !(later.cutout || !later.uses_material(material)) {
+                if !(later.cutout || !later.only_material(material)) {
                     continue;
                 }
-                if !matches!(later.kind, CompiledPartKind::BoatHull { .. })
+                if (later.cutout || !later.uses_material(material))
+                    && !matches!(later.kind, CompiledPartKind::BoatHull { .. })
                     && aabb_contains_aabb(later.bounds(), &local_box)
                     && corners.iter().all(|&pt| later.contains(pt).is_some())
                 {
