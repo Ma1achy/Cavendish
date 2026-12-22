@@ -57,7 +57,7 @@ fn single_emitter_world(radiance: f32) -> WorldFrame {
         ..WorldFrame::default()
     };
     let leaves = vec![Leaf { key: morton::encode([0, 0, 0]), level: 0, count: 1, material: 0 }];
-    frame.chunks.insert(key, Arc::new(ChunkCells { key, leaves, palette: vec![0] }));
+    frame.chunks_mut().insert(key, Arc::new(ChunkCells { key, leaves, palette: vec![0] }));
     frame
 }
 
@@ -83,7 +83,7 @@ fn emitter_plus_wall_world(radiance: f32) -> WorldFrame {
         }
     }
     leaves.sort_by_key(|l| l.key);
-    frame.chunks.insert(key, Arc::new(ChunkCells { key, leaves, palette: vec![0, 1] }));
+    frame.chunks_mut().insert(key, Arc::new(ChunkCells { key, leaves, palette: vec![0, 1] }));
     frame
 }
 

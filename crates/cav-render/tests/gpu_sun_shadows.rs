@@ -80,8 +80,8 @@ fn build_dev_world_frame(spec: &SceneSpec) -> WorldFrame {
         ring: ring(world_spec.lod.error_px),
         levels: 2,
         extent: world.extent(),
-        chunks,
-        bricks,
+        chunks: Arc::new(chunks),
+        bricks: Arc::new(bricks),
         world: world_spec.hash(),
         pending: 0,
         waiting: HashSet::new(),
@@ -165,8 +165,8 @@ fn build_wall_and_overhang_frame(include_coarse_brick: bool) -> WorldFrame {
         ring: 20,
         levels: 4,
         world: if include_coarse_brick { 401 } else { 402 },
-        chunks,
-        bricks,
+        chunks: Arc::new(chunks),
+        bricks: Arc::new(bricks),
         ..WorldFrame::default()
     }
 }
@@ -745,7 +745,7 @@ fn gpu_ss5_ss6_edge_fade_and_per_frame_budget_cap_with_badge() {
         ring: 16,
         levels: 6,
         world: 902,
-        bricks: edge_bricks,
+        bricks: Arc::new(edge_bricks),
         ..WorldFrame::default()
     };
     let renderer_edge = Renderer::with_samples(&gpu, 1);

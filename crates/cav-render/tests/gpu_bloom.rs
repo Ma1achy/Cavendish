@@ -87,7 +87,7 @@ fn emitter_step_world() -> WorldFrame {
         world: 2119,
         ..WorldFrame::default()
     };
-    frame.chunks.insert(key, Arc::new(ChunkCells { key, leaves, palette: vec![0] }));
+    frame.chunks_mut().insert(key, Arc::new(ChunkCells { key, leaves, palette: vec![0] }));
     frame
 }
 
@@ -120,8 +120,8 @@ fn small_world_frame(spec: &SceneSpec) -> WorldFrame {
         ring: ring(world_spec.lod.error_px),
         levels: 2,
         extent: world.extent(),
-        chunks,
-        bricks,
+        chunks: Arc::new(chunks),
+        bricks: Arc::new(bricks),
         world: world_spec.hash(),
         pending: 0,
         waiting: HashSet::new(),

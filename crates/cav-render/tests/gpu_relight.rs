@@ -604,7 +604,7 @@ fn gpu_t10_dirty_bounded_by_r_cut_fade_converges_and_streaming_partial() {
         emitter_light: true,
         ..LookSpec::data()
     });
-    let mut wf = cav_sim::world::clipmap::WorldFrame {
+    let wf = cav_sim::world::clipmap::WorldFrame {
         grid: Some(sim_world.grid),
         colours: sim_world.colours.clone(),
         glow: sim_world.glow.clone(),
@@ -613,6 +613,7 @@ fn gpu_t10_dirty_bounded_by_r_cut_fade_converges_and_streaming_partial() {
         world: 13,
         ..Default::default()
     };
+    let mut wf = wf;
     let renderer = Renderer::with_samples(&gpu, 1);
     let target = PaneTarget::with_samples(&gpu, [128, 96], 1);
 
@@ -622,7 +623,7 @@ fn gpu_t10_dirty_bounded_by_r_cut_fade_converges_and_streaming_partial() {
 
     let key = ChunkKey::new(0, 0, 0);
     if let Some(chunk) = sim_world.chunk(key).expect("chunk") {
-        wf.chunks.insert(key, Arc::new(ChunkCells::of(&chunk)));
+        wf.chunks_mut().insert(key, Arc::new(ChunkCells::of(&chunk)));
     }
     renderer.draw(&gpu, &target, mk_frame(&scene, &view, &wf)).expect("interactive stream draw");
     let pending_after_stream = renderer.pending_light_volume_cells();

@@ -104,7 +104,7 @@ fn road_world_with_emitter(lamp_width: u32, road_srgb: u8, lamp_radiance: f32) -
         ring: 16,
         levels: 1,
         world: 40_001 + u64::from(lamp_width),
-        chunks,
+        chunks: Arc::new(chunks),
         ..WorldFrame::default()
     }
 }
@@ -144,7 +144,7 @@ fn beauty_road_world() -> WorldFrame {
         ring: 16,
         levels: 1,
         world: 40_005,
-        chunks,
+        chunks: Arc::new(chunks),
         ..WorldFrame::default()
     }
 }
@@ -649,7 +649,7 @@ fn gpu_day4_white_balance_sun_zenith_neutral_and_sunset_warm() {
         ring: 16,
         levels: 1,
         world: 40_004,
-        chunks,
+        chunks: Arc::new(chunks),
         ..WorldFrame::default()
     };
 

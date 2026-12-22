@@ -94,7 +94,7 @@ fn make_lamp_room_world(with_lamp: bool, with_screen: bool) -> (SceneSpec, World
             for cz in -1..=1 {
                 let key = ChunkKey::new(cx, cy, cz);
                 if let Some(chunk) = sim_world.chunk(key).expect("chunk") {
-                    frame.chunks.insert(key, Arc::new(ChunkCells::of(&chunk)));
+                    frame.chunks_mut().insert(key, Arc::new(ChunkCells::of(&chunk)));
                 }
             }
         }

@@ -72,10 +72,10 @@ fn frame_of(spec: &WorldSpec, v: &ViewSpec) -> WorldFrame {
         for key in level.keys(grid.bricks_of(level.level, &extent)) {
             if level.level == 0 {
                 if let Some(chunk) = world.chunk(key).unwrap() {
-                    frame.chunks.insert(key, Arc::new(ChunkCells::of(&chunk)));
+                    frame.chunks_mut().insert(key, Arc::new(ChunkCells::of(&chunk)));
                 }
             } else if let Some(brick) = world.brick(level.level, key) {
-                frame.bricks.insert((level.level, key), Arc::new(brick));
+                frame.bricks_mut().insert((level.level, key), Arc::new(brick));
             }
         }
     }
