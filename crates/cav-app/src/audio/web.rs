@@ -379,6 +379,14 @@ impl AudioHost {
         Ok(())
     }
 
+    /// Triggers one physical interactive footstep or landing transient on the `AudioWorklet` stream
+    /// (zero-cost no-op when audio is off or unavailable).
+    pub fn trigger_footstep(&mut self, spec: cav_audio::FootstepTransientSpec) {
+        if let Some(session) = self.session.as_mut() {
+            session.link.borrow_mut().feed.trigger_footstep(spec);
+        }
+    }
+
     /// Switches playback output mode (`Headphones` or `Speakers`).
     pub fn set_output_mode(&mut self, mode: AudioOutputMode) {
         self.output_mode = mode;
