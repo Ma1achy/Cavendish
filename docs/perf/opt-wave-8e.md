@@ -14,7 +14,7 @@ All changes in Wave 8E are **100% lossless** (zero `T10` incremental relighting 
 
 2. **Coalesced Direct `BlockGrid` Shadow Window Occupancy Updates (`cav-render`)**:
    - Added `coalesce_overlapping_boxes` and `update_shadow_windows_boxes_direct` in [`light_volume.rs`](../../crates/cav-render/src/light_volume.rs) plus `fill_shadow_block_grid_from_maps` in [`world.rs`](../../crates/cav-render/src/world.rs), wired via `LightVolume::invalidate_occupancy_with_block_filler`.
-   - Coalesces overlapping multi-LOD `occ_voxel_boxes` per shadow level and writes `L0` leaves and coarse `L1..L6` brick cells directly via `BlockGrid::set` / `BlockGrid::set_box`, matching `collect_solid_voxels_from_maps` + `mark_voxel` bit-for-bit without materialising multi-million-element `Vec<[i64; 3]>` lists or hitting `MAX_SHADOW_VOXELS` truncation on coarse bricks.
+   - Coalesces overlapping multi-LOD `occ_voxel_boxes` per shadow level in `update_shadow_windows_boxes_direct` (leaving legacy `update_shadow_windows_boxes` uncoalesced) and writes `L0` leaves and coarse `L1..L6` brick cells directly via `BlockGrid::set` / `BlockGrid::set_box`. `fill_shadow_block_grid_from_maps` matches `collect_solid_voxels_from_maps` + `mark_voxel` bit-for-bit under `span <= 256` / `MAX_SHADOW_VOXELS` and is strictly more exact when `span > 256` or when large coarse bricks would otherwise truncate at `MAX_SHADOW_VOXELS` (`2,000,000`).
 
 ## Paired `--release` CPU Benchmarks (`opt_wave8e_bench_autolight_stream_arrival`)
 

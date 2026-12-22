@@ -4277,12 +4277,17 @@ struct ShadowOccupancy {
 
 type ShadowOccupancyLock = Arc<std::sync::RwLock<Arc<ShadowOccupancy>>>;
 
+fn empty_l0_keys(empty: &std::collections::HashSet<(u8, ChunkKey)>) -> std::collections::HashSet<ChunkKey> {
+    empty.iter().filter_map(|&(lvl, key)| (lvl == 0).then_some(key)).collect()
+}
+
 struct AutoLightCpu {
     occ: ShadowOccupancyLock,
     occ_print: u64,
     glow_print: u64,
     spec_key: u64,
     last_spec: Option<Box<cav_sim::world::WorldSpec>>,
+    known_empty_l0: std::collections::HashSet<ChunkKey>,
     full_world_tree: bool,
     last_frame_rev: Option<(u64, u64)>,
     sim_world: Option<Arc<cav_sim::world::World>>,
@@ -4339,6 +4344,7 @@ impl AutoLightCpu {
         self.glow_print = glow_print;
         self.spec_key = world_spec.full_spec_hash();
         self.last_spec = Some(Box::new(world_spec.clone()));
+        self.known_empty_l0 = empty_l0_keys(&frame.empty);
         // Always rebuild `World` on glow/material changes (`WorldSpec::hash` omits appearance).
         let sim_world = Arc::new(cav_sim::world::World::new(world_spec));
         self.sim_world = Some(Arc::clone(&sim_world));
@@ -4368,17 +4374,22 @@ impl AutoLightCpu {
         let changed_boxes = diff_occupancy_voxel_boxes(&prev_snapshot, &frame.chunks, &frame.bricks, 64);
         let next_spec_key = self.spec_hash_if_changed(world_spec);
         let spec_changed = next_spec_key.is_some();
+        if let Some(cur_spec_key) = next_spec_key {
+            self.spec_key = cur_spec_key;
+            self.last_spec = Some(Box::new(world_spec.clone()));
+            self.sim_world = None;
+        }
         let is_chunk_edit = |k: &ChunkKey| -> bool {
-            prev_snapshot.chunks.contains_key(k)
-                && (frame.chunks.contains_key(k) || frame.empty.contains(&(0, *k)))
+            (prev_snapshot.chunks.contains_key(k)
+                && (frame.chunks.contains_key(k) || frame.empty.contains(&(0, *k))))
+                || (self.known_empty_l0.contains(k) && frame.chunks.contains_key(k))
         };
-        let (changed_keys, has_interactive_chunk_edit) = if matches!(&changed_boxes, Some(b) if !b.is_empty())
-        {
+        let (changed_keys, has_chunk_edit) = if matches!(&changed_boxes, Some(b) if !b.is_empty()) {
             let keys = diff_chunk_keys(&prev_snapshot.chunks, &frame.chunks);
-            let has_edit = spec_changed || keys.iter().any(is_chunk_edit);
+            let has_edit = keys.iter().any(is_chunk_edit);
             (keys, has_edit)
         } else {
-            (Vec::new(), spec_changed)
+            (Vec::new(), false)
         };
         let next_snapshot = Arc::new(ShadowOccupancy {
             chunks: Arc::clone(&frame.chunks),
@@ -4388,7 +4399,7 @@ impl AutoLightCpu {
             *guard = Arc::clone(&next_snapshot);
         }
         self.occ_print = now_print;
-        match changed_boxes {
+        let step = match changed_boxes {
             Some(boxes) if boxes.is_empty() => AutoLightOccStep::NoBoxes,
             None => AutoLightOccStep::Overflow,
             Some(boxes) => {
@@ -4400,11 +4411,10 @@ impl AutoLightCpu {
                     pad,
                     max_block_shift,
                 );
-                let need_emitter_update = !self.full_world_tree
-                    || has_interactive_chunk_edit
-                    || spec_changed
-                    || self.emitter_tree.is_empty();
+                let need_emitter_update =
+                    !self.full_world_tree || has_chunk_edit || spec_changed || self.emitter_tree.is_empty();
                 let mut updated_flat = None;
+                let mut emitter_updated = false;
                 if !glow_changed && need_emitter_update {
                     // Collect 7-chunk neighbourhoods around changed chunks that hold or border
                     // emitters so cover/uncover edits across chunk borders stay exact (`T10`).
@@ -4438,11 +4448,6 @@ impl AutoLightCpu {
                     emitter_dirty_chunks.sort_unstable();
                     emitter_dirty_chunks.dedup();
                     if !emitter_dirty_chunks.is_empty() {
-                        if let Some(cur_spec_key) = next_spec_key {
-                            self.spec_key = cur_spec_key;
-                            self.last_spec = Some(Box::new(world_spec.clone()));
-                            self.sim_world = Some(Arc::new(cav_sim::world::World::new(world_spec)));
-                        }
                         let sim_world = self
                             .sim_world
                             .get_or_insert_with(|| Arc::new(cav_sim::world::World::new(world_spec)));
@@ -4451,6 +4456,7 @@ impl AutoLightCpu {
                                 sim_world.build_flat_light_and_tree(self.light_params, Some(&frame.chunks))
                             {
                                 self.emitter_tree = tree;
+                                emitter_updated = true;
                                 let post_boxes =
                                     cav_sim::world::light::relight::dirty_boxes_from_tree_and_occ_boxes(
                                         &self.emitter_tree,
@@ -4475,6 +4481,7 @@ impl AutoLightCpu {
                                 cav_sim::read::threads(),
                             ) {
                                 self.emitter_tree = next_tree;
+                                emitter_updated = true;
                                 let post_boxes =
                                     cav_sim::world::light::relight::dirty_boxes_from_tree_and_occ_boxes(
                                         &self.emitter_tree,
@@ -4498,6 +4505,7 @@ impl AutoLightCpu {
                         }
                     }
                 }
+                let has_interactive_chunk_edit = has_chunk_edit || (spec_changed && emitter_updated);
                 AutoLightOccStep::Boxes {
                     boxes,
                     light_boxes,
@@ -4507,7 +4515,9 @@ impl AutoLightCpu {
                     updated_flat,
                 }
             }
-        }
+        };
+        self.known_empty_l0 = empty_l0_keys(&frame.empty);
+        step
     }
 }
 
@@ -4729,6 +4739,7 @@ struct AutoLightLaunch {
     occ: ShadowOccupancyLock,
     occ_print: u64,
     glow_print: u64,
+    known_empty_l0: std::collections::HashSet<ChunkKey>,
     last_frame_rev: Option<(u64, u64)>,
 }
 
@@ -4742,6 +4753,7 @@ impl AutoLightLaunch {
             occ,
             occ_print: occupancy_fingerprint(&frame.chunks, &frame.bricks),
             glow_print: glow_fingerprint(&frame.glow),
+            known_empty_l0: empty_l0_keys(&frame.empty),
             last_frame_rev: (frame.revision != 0).then_some((frame.world, frame.revision)),
         }
     }
@@ -7088,6 +7100,7 @@ impl WorldGpu {
                         glow_print: launch.glow_print,
                         spec_key: world_spec.full_spec_hash(),
                         last_spec: Some(Box::new(world_spec.clone())),
+                        known_empty_l0: launch.known_empty_l0,
                         full_world_tree: !resident_only,
                         last_frame_rev: launch.last_frame_rev,
                         sim_world,
@@ -16551,6 +16564,7 @@ mod tests {
             glow_print: glow_fingerprint(&frame0.glow),
             spec_key: world_spec.full_spec_hash(),
             last_spec: Some(Box::new(world_spec.clone())),
+            known_empty_l0: empty_l0_keys(&frame0.empty),
             full_world_tree: true,
             last_frame_rev: Some((frame0.world, frame0.revision)),
             sim_world: None,
@@ -16669,17 +16683,90 @@ mod tests {
             cpu.emitter_tree.get(cav_sim::world::octree::NodeKey::chunk(k_wall)).is_none(),
             "carving k_wall to empty must remove its emitter summary from emitter_tree"
         );
+        assert!(cpu.known_empty_l0.contains(&k_wall));
 
-        // 1e. Spec edit (`world_spec.full_spec_hash() != cpu.spec_key`) on a previously unstreamed chunk:
+        // 1d-bis. Symmetric edit: placing a glowing block back into `k_wall` (previously `frame.empty`)
+        // with unchanged `world_spec` MUST count as an interactive edit (`need_emitter_update == true`).
+        let mut frame4_place = frame4.clone();
+        frame4_place.empty.remove(&(0, k_wall));
+        frame4_place.chunks_mut().insert(
+            k_wall,
+            Arc::new(ChunkCells {
+                key: k_wall,
+                leaves: vec![cav_core::voxel::Leaf { key: 0, level: 2, count: 1, material: 0 }],
+                palette: vec![1],
+            }),
+        );
+        frame4_place.revision = 6;
+        let (occ_changed, glow_changed, now_print, _) = cpu.check_frame_changes(&frame4_place);
+        assert!(occ_changed && !glow_changed);
+        match cpu.update_occupancy(&world_spec, &frame4_place, now_print, glow_changed, 4) {
+            AutoLightOccStep::Boxes {
+                has_interactive_chunk_edit, need_emitter_update, updated_flat, ..
+            } => {
+                assert!(
+                    has_interactive_chunk_edit,
+                    "placing a block into a previously empty chunk must count as an interactive edit"
+                );
+                assert!(need_emitter_update);
+                assert!(updated_flat.is_some());
+            }
+            _ => panic!("expected Boxes on empty -> resident edit"),
+        }
+        assert!(
+            cpu.emitter_tree.get(cav_sim::world::octree::NodeKey::chunk(k_wall)).is_some(),
+            "placing back into k_wall must restore its emitter summary in emitter_tree"
+        );
+        assert!(!cpu.known_empty_l0.contains(&k_wall));
+
+        // 1e. Distant non-emitter spec edit (`emitter_dirty_chunks.is_empty()`):
+        // must update `spec_key`/`last_spec` without constructing `World::new` or flashing `RelightFade`.
+        let mut non_emitter_spec = world_spec.clone();
+        non_emitter_spec.pieces.push(cav_sim::world::PieceSpec {
+            label: "far_stone".into(),
+            material: 0,
+            kind: cav_sim::world::PieceKind::Box { centre: [160.0, 2.0, 2.0], size: [1.0, 1.0, 1.0] },
+        });
+        let k_far_stone = ChunkKey::new(10, 0, 0);
+        let mut frame4_far = frame4_place.clone();
+        frame4_far.chunks_mut().insert(
+            k_far_stone,
+            Arc::new(ChunkCells {
+                key: k_far_stone,
+                leaves: vec![cav_core::voxel::Leaf { key: 0, level: 2, count: 1, material: 0 }],
+                palette: vec![0],
+            }),
+        );
+        frame4_far.revision = 7;
+        let (occ_changed, glow_changed, now_print, _) = cpu.check_frame_changes(&frame4_far);
+        assert!(occ_changed && !glow_changed);
+        match cpu.update_occupancy(&non_emitter_spec, &frame4_far, now_print, glow_changed, 4) {
+            AutoLightOccStep::Boxes {
+                has_interactive_chunk_edit, need_emitter_update, updated_flat, ..
+            } => {
+                assert!(
+                    !has_interactive_chunk_edit,
+                    "spec edit with no emitter update and no chunk edit must not trigger RelightFade"
+                );
+                assert!(need_emitter_update);
+                assert!(updated_flat.is_none());
+            }
+            _ => panic!("expected Boxes on distant spec edit"),
+        }
+        assert_eq!(cpu.spec_key, non_emitter_spec.full_spec_hash());
+        assert_eq!(cpu.last_spec.as_deref(), Some(&non_emitter_spec));
+        assert!(cpu.sim_world.is_none(), "distant non-emitter spec edit must not build World::new");
+
+        // 1f. Spec edit (`world_spec.full_spec_hash() != cpu.spec_key`) on a previously unstreamed chunk:
         // MUST set `has_interactive_chunk_edit == true` and `need_emitter_update == true`.
-        let mut edited_spec = world_spec.clone();
+        let mut edited_spec = non_emitter_spec.clone();
         edited_spec.pieces.push(cav_sim::world::PieceSpec {
             label: "new_lamp".into(),
             material: 1,
             kind: cav_sim::world::PieceKind::Box { centre: [34.0, 2.0, 2.0], size: [1.0, 1.0, 1.0] },
         });
         let k_new_lamp = ChunkKey::new(2, 0, 0);
-        let mut frame5 = frame4.clone();
+        let mut frame5 = frame4_far.clone();
         frame5.chunks_mut().insert(
             k_new_lamp,
             Arc::new(ChunkCells {
@@ -16688,14 +16775,17 @@ mod tests {
                 palette: vec![1],
             }),
         );
-        frame5.revision = 6;
+        frame5.revision = 8;
         let (occ_changed, glow_changed, now_print, _) = cpu.check_frame_changes(&frame5);
         assert!(occ_changed && !glow_changed);
         match cpu.update_occupancy(&edited_spec, &frame5, now_print, glow_changed, 4) {
             AutoLightOccStep::Boxes {
                 has_interactive_chunk_edit, need_emitter_update, updated_flat, ..
             } => {
-                assert!(has_interactive_chunk_edit, "world_spec change must count as an interactive edit");
+                assert!(
+                    has_interactive_chunk_edit,
+                    "world_spec change updating emitters must count as an edit"
+                );
                 assert!(need_emitter_update);
                 assert!(updated_flat.is_some());
             }
@@ -16713,6 +16803,7 @@ mod tests {
             glow_print: glow_fingerprint(&frame0.glow),
             spec_key: spec_stone_only.full_spec_hash(),
             last_spec: Some(Box::new(spec_stone_only.clone())),
+            known_empty_l0: empty_l0_keys(&frame0.empty),
             full_world_tree: false,
             last_frame_rev: Some((frame0.world, frame0.revision)),
             sim_world: None,
@@ -16816,6 +16907,7 @@ mod tests {
                     glow_print: glow_fingerprint(&base_frame.glow),
                     spec_key: world_spec.full_spec_hash(),
                     last_spec: Some(Box::new(world_spec.clone())),
+                    known_empty_l0: empty_l0_keys(&base_frame.empty),
                     full_world_tree: false, // simulates pre-fix unconditional emitter update
                     last_frame_rev: Some((base_frame.world, base_frame.revision)),
                     sim_world: None,
@@ -16844,6 +16936,7 @@ mod tests {
                     glow_print: glow_fingerprint(&base_frame.glow),
                     spec_key: world_spec.full_spec_hash(),
                     last_spec: Some(Box::new(world_spec.clone())),
+                    known_empty_l0: empty_l0_keys(&base_frame.empty),
                     full_world_tree: true,
                     last_frame_rev: Some((base_frame.world, base_frame.revision)),
                     sim_world: None,
@@ -16949,6 +17042,8 @@ mod tests {
                 }
             }
         }
+        // Leave chunk (0, 0, -1) absent from `chunks` so coarse bricks covering it are partially uncovered.
+        chunks.remove(&ChunkKey::new(0, 0, -1));
         let mut bricks = BrickMap::new();
         for lvl in 1u8..=3 {
             for kz in -1..=0 {
@@ -16962,9 +17057,14 @@ mod tests {
                 }
             }
         }
-        for block_shift in [0u32, 1, 4] {
-            let half = if block_shift >= 4 { 4 } else { 16 };
-            let block_box = crate::light_volume::Box3 { lo: [-half, -half, -half], hi: [half, half, half] };
+        // (a) Unaligned negative/positive bounds clipping mid-leaf and mid-brick-cell across all shifts
+        // (0, 1, 2, 3, and MAX_OUTER_SHIFT=5), including uncovered coarse bricks at shifts 0 & 1.
+        for block_shift in [0u32, 1, 2, 3, crate::light_volume::MAX_OUTER_SHIFT] {
+            let block_box = match block_shift {
+                0 | 1 => crate::light_volume::Box3 { lo: [-13, -7, -15], hi: [19, 11, 9] },
+                2 | 3 => crate::light_volume::Box3 { lo: [-7, -5, -9], hi: [9, 7, 5] },
+                _ => crate::light_volume::Box3 { lo: [-3, -1, -2], hi: [2, 2, 1] },
+            };
             let r_vlo = block_box.lo.map(|x| x << block_shift);
             let r_vhi = block_box.hi.map(|x| x << block_shift);
 
@@ -16987,6 +17087,65 @@ mod tests {
                 grid_direct.dirty_z(),
                 grid_ref.dirty_z(),
                 "direct fill dirty_z must match at block_shift={block_shift}"
+            );
+        }
+
+        // (b) Toroidal wrap + clear_box over pre-existing solid bits via `update_shadow_windows_boxes_direct`
+        // + `coalesce_overlapping_boxes` vs uncoalesced per-box `collect_solid_voxels_from_maps` + `mark_voxel`.
+        let shifts = [0u32, 1, crate::light_volume::MAX_OUTER_SHIFT];
+        let mut win_ref = crate::light_shadow::ShadowWindows::with_levels(shifts);
+        let mut win_direct = crate::light_shadow::ShadowWindows::with_levels(shifts);
+        // Place the 256-wide toroidal window across the 0 / 256 wrap boundary (`[-16..16)` wraps `240..256, 0..16`).
+        let wrap_window = crate::light_volume::Box3 { lo: [-16, -16, -16], hi: [16, 16, 16] };
+        for k in 0..crate::light_volume::LEVELS {
+            win_ref.sync_box_with(k, wrap_window, |grid, _| {
+                grid.set_box([-15, -13, -15], [13, 11, 9]);
+            });
+            win_direct.sync_box_with(k, wrap_window, |grid, _| {
+                grid.set_box([-15, -13, -15], [13, 11, 9]);
+            });
+            win_ref.clean(k);
+            win_direct.clean(k);
+        }
+        // Overlapping voxel boxes spanning negative and positive coords (crossing toroidal wrap seam at 0).
+        let overlapping_boxes: Vec<([i64; 3], [i64; 3])> =
+            vec![([-15, -13, -15], [13, 11, 9]), ([-7, -5, -11], [13, 11, 9]), ([-15, -13, -15], [0, 0, 0])];
+        for (k, &block_shift) in shifts.iter().enumerate() {
+            let win_box = win_ref.resident(k).expect("resident window");
+            for &(vlo, vhi) in &overlapping_boxes {
+                let blo = vlo.map(|c| c >> block_shift);
+                let bhi = vhi.map(|c| (c.saturating_sub(1) >> block_shift).saturating_add(1));
+                if let Some(b) = (crate::light_volume::Box3 { lo: blo, hi: bhi }).intersect(&win_box) {
+                    let grid = win_ref.grid_mut_dirty(k);
+                    grid.clear_box(b.lo, b.hi);
+                    let r_vlo = b.lo.map(|x| x << block_shift);
+                    let r_vhi = b.hi.map(|x| x << block_shift);
+                    let voxels = collect_solid_voxels_from_maps(&chunks, &bricks, r_vlo, r_vhi);
+                    assert!(voxels.len() < MAX_SHADOW_VOXELS);
+                    for v in voxels {
+                        grid.mark_voxel(v);
+                    }
+                }
+            }
+        }
+        crate::light_volume::update_shadow_windows_boxes_direct(
+            &mut win_direct,
+            shifts,
+            &overlapping_boxes,
+            |block_shift, b, grid| {
+                fill_shadow_block_grid_from_maps(&chunks, &bricks, block_shift, b, grid);
+            },
+        );
+        for k in 0..crate::light_volume::LEVELS {
+            assert_eq!(
+                win_direct.words(k),
+                win_ref.words(k),
+                "toroidal wrapped direct ShadowWindows update must match uncoalesced reference at level {k}"
+            );
+            assert_eq!(
+                win_direct.dirty_z(k),
+                win_ref.dirty_z(k),
+                "toroidal wrapped direct ShadowWindows dirty_z must match at level {k}"
             );
         }
     }
