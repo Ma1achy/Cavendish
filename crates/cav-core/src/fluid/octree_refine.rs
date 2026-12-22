@@ -27,6 +27,7 @@ use super::octree_projection::{OctreeFluidState, OctreeMgHierarchy, OctreePoisso
 use super::response::{FluidResponseMap, FluidResponseSpec, collect_flight_nodes, eval_cell_response};
 use super::{FluidError, FluidResponseControl};
 use crate::Vec3;
+use crate::voxel::morton::{block, child};
 
 /// Paired failing control-arm selector for goal-oriented octree refinement (`TASK-S9-03`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -119,9 +120,9 @@ impl OctreeResponseMap {
                 eval_cell_response(centre, h, spec.tower, &spec.instrument, spec.channel, &nodes, false);
 
             let grad_r = if compute_grad {
-                // Forward spatial finite difference of the cuboid response kernel for |grad R(c_l)|.
+                // Centred spatial finite difference of the cuboid response kernel for |grad R(c_l)|.
                 let delta = 1.0e-3 * h;
-                let inv_d = 1.0 / delta;
+                let inv_2d = 0.5 / delta;
                 let gx = (eval_cell_response(
                     centre + Vec3::new(delta, 0.0, 0.0),
                     h,
@@ -130,8 +131,15 @@ impl OctreeResponseMap {
                     spec.channel,
                     &nodes,
                     false,
-                ) - w_mass)
-                    * inv_d;
+                ) - eval_cell_response(
+                    centre - Vec3::new(delta, 0.0, 0.0),
+                    h,
+                    spec.tower,
+                    &spec.instrument,
+                    spec.channel,
+                    &nodes,
+                    false,
+                )) * inv_2d;
                 let gy = (eval_cell_response(
                     centre + Vec3::new(0.0, delta, 0.0),
                     h,
@@ -140,8 +148,15 @@ impl OctreeResponseMap {
                     spec.channel,
                     &nodes,
                     false,
-                ) - w_mass)
-                    * inv_d;
+                ) - eval_cell_response(
+                    centre - Vec3::new(0.0, delta, 0.0),
+                    h,
+                    spec.tower,
+                    &spec.instrument,
+                    spec.channel,
+                    &nodes,
+                    false,
+                )) * inv_2d;
                 let gz = (eval_cell_response(
                     centre + Vec3::new(0.0, 0.0, delta),
                     h,
@@ -150,8 +165,15 @@ impl OctreeResponseMap {
                     spec.channel,
                     &nodes,
                     false,
-                ) - w_mass)
-                    * inv_d;
+                ) - eval_cell_response(
+                    centre - Vec3::new(0.0, 0.0, delta),
+                    h,
+                    spec.tower,
+                    &spec.instrument,
+                    spec.channel,
+                    &nodes,
+                    false,
+                )) * inv_2d;
                 Vec3::new(gx, gy, gz)
             } else {
                 Vec3::ZERO
@@ -234,12 +256,17 @@ impl OctreeResponseMap {
     /// density anomaly `delta_rho_l = -rho_0 * beta * (theta_l - theta_ref(z_l))` on fluid leaves.
     ///
     /// # Errors
-    /// Returns [`FluidError::MaskMismatch`] if `state` leaf count mismatches this map, or
-    /// [`FluidError::InvalidParams`] if any `theta` entry is non-finite.
+    /// Returns [`FluidError::MaskMismatch`] if `state` domain dims or leaf count mismatches this map,
+    /// or [`FluidError::InvalidParams`] if any `theta` entry is non-finite.
     pub fn contribute_fluid_state(
         &self,
         state: &OctreeFluidState,
     ) -> Result<OctreeContributionMap, FluidError> {
+        if state.op.grid.dims != self.dims {
+            return Err(FluidError::MaskMismatch(
+                "OctreeFluidState dims do not match OctreeResponseMap".into(),
+            ));
+        }
         let delta_rho = state_density_anomaly(state)?;
         self.contribute_density_anomaly(&delta_rho)
     }
@@ -415,11 +442,27 @@ impl MultiTowerResponseMap {
     /// # Errors
     /// Returns [`FluidError::MaskMismatch`] or [`FluidError::InvalidParams`] on invalid `delta_rho`.
     pub fn evaluate_signal(&self, delta_rho: &[f64]) -> Result<f64, FluidError> {
-        let per_tower = self.tower_signals(delta_rho)?;
+        let n = self.effective_density_weights.len();
+        if delta_rho.len() != n {
+            return Err(FluidError::MaskMismatch(format!(
+                "delta_rho length {} does not match octree leaf count {n}",
+                delta_rho.len()
+            )));
+        }
+        for (i, &dr) in delta_rho.iter().enumerate() {
+            if !dr.is_finite() {
+                return Err(FluidError::InvalidParams(format!(
+                    "non-finite density anomaly at leaf {i}: {dr}"
+                )));
+            }
+        }
         match &self.mode {
-            ResponseCombineMode::MaxAbs => Ok(per_tower.into_iter().map(f64::abs).fold(0.0_f64, f64::max)),
-            ResponseCombineMode::WeightedDifference { weights } => {
-                Ok(per_tower.iter().zip(weights.iter()).map(|(&s, &a)| s * a).sum())
+            ResponseCombineMode::MaxAbs => {
+                let per_tower = self.tower_signals(delta_rho)?;
+                Ok(per_tower.into_iter().map(f64::abs).fold(0.0_f64, f64::max))
+            }
+            ResponseCombineMode::WeightedDifference { .. } => {
+                Ok(self.effective_density_weights.iter().zip(delta_rho.iter()).map(|(&w, &dr)| w * dr).sum())
             }
         }
     }
@@ -457,20 +500,57 @@ pub struct GoalIndicatorBreakdown {
 /// scale so refinement responds purely to local density gradients without knowing where towers sit.
 ///
 /// # Errors
-/// Returns [`FluidError::MaskMismatch`] if `delta_rho.len()` or `response` length differs from
-/// `grid.leaf_count()`, or [`FluidError::InvalidParams`] if `delta_rho` has non-finite values.
+/// Returns [`FluidError::MaskMismatch`] if `grid.dims` mismatches `response` or if `delta_rho` or
+/// `response` buffer lengths differ from `grid.leaf_count()`, or [`FluidError::InvalidParams`] if
+/// `delta_rho` has non-finite values.
 pub fn compute_goal_indicators(
     grid: &OctreeGrid,
     response: &MultiTowerResponseMap,
     delta_rho: &[f64],
     control: GoalRefinementControl,
 ) -> Result<Vec<GoalIndicatorBreakdown>, FluidError> {
+    compute_goal_indicators_with_solid(grid, response, delta_rho, None, control)
+}
+
+/// Computes the dual-weighted goal-oriented error indicator `eta_l` (in radians) on every leaf of
+/// `grid`, skipping solid cells and solid neighbours when `solid` is provided (`0` = fluid, `!= 0` = solid).
+///
+/// # Errors
+/// Returns [`FluidError::MaskMismatch`] if `grid.dims` mismatches `response` or if `delta_rho`,
+/// `response`, or `solid` buffer lengths differ from `grid.leaf_count()`, or
+/// [`FluidError::InvalidParams`] if `delta_rho` has non-finite values.
+pub fn compute_goal_indicators_with_solid(
+    grid: &OctreeGrid,
+    response: &MultiTowerResponseMap,
+    delta_rho: &[f64],
+    solid: Option<&[u8]>,
+    control: GoalRefinementControl,
+) -> Result<Vec<GoalIndicatorBreakdown>, FluidError> {
     let n = grid.leaf_count();
-    if delta_rho.len() != n || response.effective_density_weights.len() != n {
+    if !response.tower_maps.first().is_some_and(|m| m.dims == grid.dims) {
+        return Err(FluidError::MaskMismatch(
+            "MultiTowerResponseMap domain dims do not match OctreeGrid dims".into(),
+        ));
+    }
+    if delta_rho.len() != n
+        || response.effective_density_weights.len() != n
+        || response.effective_grad_r_norm.len() != n
+        || response.leaf_volumes_m3.len() != n
+    {
         return Err(FluidError::MaskMismatch(format!(
-            "delta_rho ({}) or response ({}) length != octree leaf count {n}",
+            "delta_rho ({}) or response buffers ({}, {}, {}) != octree leaf count {n}",
             delta_rho.len(),
-            response.effective_density_weights.len()
+            response.effective_density_weights.len(),
+            response.effective_grad_r_norm.len(),
+            response.leaf_volumes_m3.len(),
+        )));
+    }
+    if let Some(s) = solid
+        && s.len() != n
+    {
+        return Err(FluidError::MaskMismatch(format!(
+            "solid mask length {} != octree leaf count {n}",
+            s.len()
         )));
     }
     for (i, &dr) in delta_rho.iter().enumerate() {
@@ -478,6 +558,8 @@ pub fn compute_goal_indicators(
             return Err(FluidError::InvalidParams(format!("non-finite density anomaly at leaf {i}: {dr}")));
         }
     }
+
+    let is_solid = |idx: usize| solid.is_some_and(|s| s[idx] != 0);
 
     // Domain-uniform sensitivity per unit mass (rad/kg) for BlindGradientControl so it has the
     // exact same global phase scale (radians) while remaining blind to tower location.
@@ -494,6 +576,15 @@ pub fn compute_goal_indicators(
 
     let mut out = Vec::with_capacity(n);
     for (i, &leaf) in grid.leaves().iter().enumerate() {
+        if is_solid(i) {
+            out.push(GoalIndicatorBreakdown {
+                local_delta_rho: 0.0,
+                variation_term_rad: 0.0,
+                gradient_term_rad: 0.0,
+                eta_rad: 0.0,
+            });
+            continue;
+        }
         let p = leaf.centre(&grid.dims);
         let h = leaf.pitch(&grid.dims);
         let vol = response.leaf_volumes_m3[i];
@@ -506,20 +597,29 @@ pub fn compute_goal_indicators(
                 match grid.face_neighbour(i, axis, positive) {
                     FaceNeighbour::Boundary => {}
                     FaceNeighbour::Same(nb) | FaceNeighbour::Coarse(nb) => {
-                        let d = grid.leaves()[nb].centre(&grid.dims) - p;
-                        let df = delta_rho[nb] - dr_i;
-                        max_jump = max_jump.max(df.abs());
-                        samples.push((d, df));
+                        if !is_solid(nb) {
+                            let d = grid.leaves()[nb].centre(&grid.dims) - p;
+                            let df = delta_rho[nb] - dr_i;
+                            max_jump = max_jump.max(df.abs());
+                            samples.push((d, df));
+                        }
                     }
                     FaceNeighbour::Fine(sub) => {
                         let mut avg_c = Vec3::ZERO;
                         let mut avg_dr = 0.0_f64;
+                        let mut fluid_cnt = 0usize;
                         for &s_idx in &sub {
-                            avg_c = avg_c + grid.leaves()[s_idx].centre(&grid.dims) * 0.25;
-                            avg_dr += 0.25 * delta_rho[s_idx];
-                            max_jump = max_jump.max((delta_rho[s_idx] - dr_i).abs());
+                            if !is_solid(s_idx) {
+                                avg_c = avg_c + grid.leaves()[s_idx].centre(&grid.dims);
+                                avg_dr += delta_rho[s_idx];
+                                max_jump = max_jump.max((delta_rho[s_idx] - dr_i).abs());
+                                fluid_cnt += 1;
+                            }
                         }
-                        samples.push((avg_c - p, avg_dr - dr_i));
+                        if fluid_cnt > 0 {
+                            let inv = 1.0 / (fluid_cnt as f64);
+                            samples.push((avg_c * inv - p, avg_dr * inv - dr_i));
+                        }
                     }
                 }
             }
@@ -635,6 +735,17 @@ impl GoalRefinementConfig {
             return Err(FluidError::InvalidParams(format!(
                 "max_leaves must be in 1..={MAX_OCTREE_LEAVES}, got {}",
                 self.max_leaves
+            )));
+        }
+        let side_blocks = 1usize << (dims.max_level - self.max_level);
+        let min_possible = side_blocks
+            .checked_mul(side_blocks)
+            .and_then(|v| v.checked_mul(side_blocks))
+            .unwrap_or(usize::MAX);
+        if self.max_leaves < min_possible {
+            return Err(FluidError::InvalidParams(format!(
+                "max_leaves ({}) is below minimum leaf count ({min_possible}) allowed by max_level={}",
+                self.max_leaves, self.max_level
             )));
         }
         if self.max_passes == 0 {
@@ -757,38 +868,51 @@ where
     let mut total_coarsened = 0usize;
     let eff_coarsen = config.effective_coarsen_threshold();
 
+    // Enforce hard leaf budget upfront if initial_grid starts above max_leaves.
+    if grid.leaf_count() > config.max_leaves {
+        let dr_init: Vec<f64> =
+            grid.leaves().iter().map(|&l| leaf_average_field(l, &grid.dims, &delta_rho_fn)).collect();
+        let solid_zero = vec![0u8; grid.leaf_count()];
+        let resp_init = MultiTowerResponseMap::build(&grid, specs, mode.clone())?;
+        let ind_init = compute_goal_indicators(&grid, &resp_init, &dr_init, config.control)?;
+        let etas_init: Vec<f64> = ind_init.iter().map(|b| b.eta_rad).collect();
+        let (next_g, _, _, merged_init) = enforce_leaf_budget(
+            grid,
+            dr_init,
+            solid_zero,
+            etas_init,
+            config.max_level,
+            config.max_leaves,
+            false,
+        )?;
+        grid = next_g;
+        total_coarsened += merged_init;
+    }
+
     for _ in 0..config.max_passes {
         passes += 1;
         let dr: Vec<f64> =
             grid.leaves().iter().map(|&l| leaf_average_field(l, &grid.dims, &delta_rho_fn)).collect();
         let resp = MultiTowerResponseMap::build(&grid, specs, mode.clone())?;
         let indicators = compute_goal_indicators(&grid, &resp, &dr, config.control)?;
+        let etas: Vec<f64> = indicators.iter().map(|b| b.eta_rad).collect();
+        let solid_zero = vec![0u8; grid.leaf_count()];
 
         // Phase A: coarsen eligible 8-sibling groups under hysteresis threshold.
-        let mut coarsen_flags = vec![false; grid.leaf_count()];
-        for (i, &leaf) in grid.leaves().iter().enumerate() {
-            if leaf.level < config.max_level && indicators[i].eta_rad < eff_coarsen {
-                coarsen_flags[i] = true;
-            }
-        }
-        let coarsened = grid.coarsen_where(&dr, None, |leaf, _| {
-            grid.index_table().get(leaf.key, leaf.level).is_some_and(|idx| coarsen_flags[idx])
-        })?;
-        let merged_here = (grid.leaf_count().saturating_sub(coarsened.grid.leaf_count())) / 7;
-        grid = coarsened.grid;
+        let (next_g, _, _, merged_here) =
+            coarsen_homogeneous_pass(grid, dr, solid_zero, etas, eff_coarsen, config.max_level, false)?;
+        grid = next_g;
         total_coarsened += merged_here;
 
         // Re-evaluate indicators on coarsened topology if anything merged.
-        let (dr, indicators) = if merged_here > 0 {
+        let indicators = if merged_here > 0 {
             let dr2: Vec<f64> =
                 grid.leaves().iter().map(|&l| leaf_average_field(l, &grid.dims, &delta_rho_fn)).collect();
             let resp2 = MultiTowerResponseMap::build(&grid, specs, mode.clone())?;
-            let ind2 = compute_goal_indicators(&grid, &resp2, &dr2, config.control)?;
-            (dr2, ind2)
+            compute_goal_indicators(&grid, &resp2, &dr2, config.control)?
         } else {
-            (dr, indicators)
+            indicators
         };
-        let _ = dr;
 
         // Phase B: priority-ordered refinement under strict max_leaves cap and 2:1 balance.
         let mut candidates: Vec<(usize, f64)> = grid
@@ -856,12 +980,13 @@ pub fn regrid_fluid_state_by_response(
     if config.control == GoalRefinementControl::UniformGridControl {
         let mut cur_grid = state.op.grid.clone();
         let mut cur_theta = state.theta.clone();
-        let mut cur_solid: Vec<f64> = state.op.mask.solid.iter().map(|&s| f64::from(s)).collect();
+        let mut cur_solid: Vec<u8> = state.op.mask.solid.clone();
         while cur_grid.leaves().iter().any(|l| l.level > config.min_level) {
             let split_mask: Vec<bool> =
                 cur_grid.leaves().iter().map(|l| l.level > config.min_level).collect();
             let (next_g, next_th) = cur_grid.prolong_selected(&cur_theta, &split_mask)?;
-            let (_, next_sol) = cur_grid.prolong_selected(&cur_solid, &split_mask)?;
+            let next_sol =
+                inherit_solid_on_split(&cur_grid, &cur_solid, &step_from_mask(&cur_grid, &split_mask));
             cur_grid = next_g;
             cur_theta = next_th;
             cur_solid = next_sol;
@@ -887,48 +1012,62 @@ pub fn regrid_fluid_state_by_response(
 
     let mut cur_grid = state.op.grid.clone();
     let mut cur_theta = state.theta.clone();
-    let mut cur_solid: Vec<f64> = state.op.mask.solid.iter().map(|&s| f64::from(s)).collect();
+    let mut cur_solid: Vec<u8> = state.op.mask.solid.clone();
     let mut passes = 0usize;
     let mut total_refined = 0usize;
     let mut total_coarsened = 0usize;
     let eff_coarsen = config.effective_coarsen_threshold();
     let non_conservative = config.control == GoalRefinementControl::NonConservativeRegridControl;
 
+    if cur_grid.leaf_count() > config.max_leaves {
+        let dr = density_anomaly_from_theta(&cur_grid, &cur_theta, &cur_solid, state);
+        let resp = MultiTowerResponseMap::build(&cur_grid, specs, mode.clone())?;
+        let ind =
+            compute_goal_indicators_with_solid(&cur_grid, &resp, &dr, Some(&cur_solid), config.control)?;
+        let etas: Vec<f64> = ind.iter().map(|b| b.eta_rad).collect();
+        let (next_g, next_th, next_sol, merged_init) = enforce_leaf_budget(
+            cur_grid,
+            cur_theta,
+            cur_solid,
+            etas,
+            config.max_level,
+            config.max_leaves,
+            non_conservative,
+        )?;
+        cur_grid = next_g;
+        cur_theta = next_th;
+        cur_solid = next_sol;
+        total_coarsened += merged_init;
+    }
+
     for _ in 0..config.max_passes {
         passes += 1;
         let dr = density_anomaly_from_theta(&cur_grid, &cur_theta, &cur_solid, state);
         let resp = MultiTowerResponseMap::build(&cur_grid, specs, mode.clone())?;
-        let indicators = compute_goal_indicators(&cur_grid, &resp, &dr, config.control)?;
+        let indicators =
+            compute_goal_indicators_with_solid(&cur_grid, &resp, &dr, Some(&cur_solid), config.control)?;
+        let etas: Vec<f64> = indicators.iter().map(|b| b.eta_rad).collect();
 
-        // Phase A: conservative coarsening of eligible sibling groups (all-fluid or all-solid).
-        let mut coarsen_flags = vec![false; cur_grid.leaf_count()];
-        for (i, &leaf) in cur_grid.leaves().iter().enumerate() {
-            if leaf.level < config.max_level && indicators[i].eta_rad < eff_coarsen {
-                coarsen_flags[i] = true;
-            }
-        }
-        let prev_control = cur_grid.control;
-        if non_conservative {
-            cur_grid.control = OctreeControl::NonConservativeFluxControl;
-        }
-        let coarsened = cur_grid.coarsen_where(&cur_theta, None, |leaf, _| {
-            cur_grid.index_table().get(leaf.key, leaf.level).is_some_and(|idx| coarsen_flags[idx])
-        })?;
-        let coarsened_sol = cur_grid.coarsen_where(&cur_solid, None, |leaf, _| {
-            cur_grid.index_table().get(leaf.key, leaf.level).is_some_and(|idx| coarsen_flags[idx])
-        })?;
-        let merged_here = (cur_grid.leaf_count().saturating_sub(coarsened.grid.leaf_count())) / 7;
-        cur_grid = coarsened.grid;
-        cur_grid.control = prev_control;
-        cur_theta = coarsened.field;
-        cur_solid = coarsened_sol.field;
+        // Phase A: conservative coarsening of homogeneous sibling groups (all-fluid or all-solid).
+        let (next_g, next_th, next_sol, merged_here) = coarsen_homogeneous_pass(
+            cur_grid,
+            cur_theta,
+            cur_solid,
+            etas,
+            eff_coarsen,
+            config.max_level,
+            non_conservative,
+        )?;
+        cur_grid = next_g;
+        cur_theta = next_th;
+        cur_solid = next_sol;
         total_coarsened += merged_here;
 
         // Re-evaluate indicators after coarsening if any merge occurred.
         let indicators = if merged_here > 0 {
             let dr2 = density_anomaly_from_theta(&cur_grid, &cur_theta, &cur_solid, state);
             let resp2 = MultiTowerResponseMap::build(&cur_grid, specs, mode.clone())?;
-            compute_goal_indicators(&cur_grid, &resp2, &dr2, config.control)?
+            compute_goal_indicators_with_solid(&cur_grid, &resp2, &dr2, Some(&cur_solid), config.control)?
         } else {
             indicators
         };
@@ -938,7 +1077,11 @@ pub fn regrid_fluid_state_by_response(
             .leaves()
             .iter()
             .enumerate()
-            .filter(|&(i, l)| l.level > config.min_level && indicators[i].eta_rad > config.refine_threshold)
+            .filter(|&(i, l)| {
+                cur_solid[i] == 0
+                    && l.level > config.min_level
+                    && indicators[i].eta_rad > config.refine_threshold
+            })
             .map(|(i, _)| (i, indicators[i].eta_rad))
             .collect();
         candidates.sort_by(|a, b| {
@@ -981,10 +1124,219 @@ pub fn regrid_fluid_state_by_response(
     ))
 }
 
+fn step_from_mask(grid: &OctreeGrid, mask: &[bool]) -> OctreeGrid {
+    let mut target = grid.clone();
+    let set: BTreeSet<(u32, u8)> =
+        grid.leaves().iter().enumerate().filter(|&(i, _)| mask[i]).map(|(_, l)| (l.key, l.level)).collect();
+    let _ = target.refine_where(|leaf, _| set.contains(&(leaf.key, leaf.level)));
+    target
+}
+
+fn inherit_solid_on_split(old_grid: &OctreeGrid, old_solid: &[u8], new_grid: &OctreeGrid) -> Vec<u8> {
+    new_grid
+        .leaves()
+        .iter()
+        .map(|leaf| {
+            if let Some(old_idx) = old_grid.index_table().get(leaf.key, leaf.level) {
+                old_solid[old_idx]
+            } else {
+                let p_key = block(leaf.key, leaf.level + 1);
+                let p_idx = old_grid
+                    .index_table()
+                    .get(p_key, leaf.level + 1)
+                    .expect("split parent leaf must exist in old_grid");
+                old_solid[p_idx]
+            }
+        })
+        .collect()
+}
+
+fn inherit_solid_and_etas_on_coarsen(
+    old_grid: &OctreeGrid,
+    old_solid: &[u8],
+    old_etas: &[f64],
+    new_grid: &OctreeGrid,
+) -> (Vec<u8>, Vec<f64>) {
+    let mut next_solid = Vec::with_capacity(new_grid.leaf_count());
+    let mut next_etas = Vec::with_capacity(new_grid.leaf_count());
+    for &leaf in new_grid.leaves() {
+        if let Some(old_idx) = old_grid.index_table().get(leaf.key, leaf.level) {
+            next_solid.push(old_solid[old_idx]);
+            next_etas.push(old_etas[old_idx]);
+        } else {
+            let c0_idx = old_grid
+                .index_table()
+                .get(leaf.key, leaf.level - 1)
+                .expect("merged child 0 must exist in old_grid");
+            let mut max_eta = old_etas[c0_idx];
+            for o in 1..8u32 {
+                let c_idx = old_grid
+                    .index_table()
+                    .get(child(leaf.key, leaf.level, o), leaf.level - 1)
+                    .expect("merged sibling must exist in old_grid");
+                max_eta = max_eta.max(old_etas[c_idx]);
+            }
+            next_solid.push(old_solid[c0_idx]);
+            next_etas.push(max_eta);
+        }
+    }
+    (next_solid, next_etas)
+}
+
+fn coarsen_homogeneous_pass(
+    mut cur_grid: OctreeGrid,
+    mut cur_theta: Vec<f64>,
+    mut cur_solid: Vec<u8>,
+    mut cur_etas: Vec<f64>,
+    eff_coarsen: f64,
+    max_level: u8,
+    non_conservative: bool,
+) -> Result<(OctreeGrid, Vec<f64>, Vec<u8>, usize), FluidError> {
+    let mut total_merged = 0usize;
+    for l in 0..max_level {
+        let leaves = cur_grid.leaves();
+        let n = leaves.len();
+        let mut merge_keys: BTreeSet<(u32, u8)> = BTreeSet::new();
+        let mut i = 0usize;
+        while i < n {
+            let first = leaves[i];
+            if first.level == l && i + 7 < n && block(first.key, l + 1) == first.key {
+                let s0 = cur_solid[i];
+                let all_sibs = (0..8).all(|o| {
+                    let sib = leaves[i + o];
+                    sib.level == l
+                        && sib.key == child(first.key, l + 1, o as u32)
+                        && cur_solid[i + o] == s0
+                        && cur_etas[i + o] < eff_coarsen
+                });
+                if all_sibs {
+                    for o in 0..8 {
+                        merge_keys.insert((leaves[i + o].key, l));
+                    }
+                    i += 8;
+                    continue;
+                }
+            }
+            i += 1;
+        }
+        if merge_keys.is_empty() {
+            continue;
+        }
+        let prev_control = cur_grid.control;
+        if non_conservative {
+            cur_grid.control = OctreeControl::NonConservativeFluxControl;
+        }
+        let res = cur_grid
+            .coarsen_where(&cur_theta, None, |leaf, _| merge_keys.contains(&(leaf.key, leaf.level)))?;
+        let merged_here = (cur_grid.leaf_count().saturating_sub(res.grid.leaf_count())) / 7;
+        if merged_here > 0 {
+            let (next_sol, next_etas) =
+                inherit_solid_and_etas_on_coarsen(&cur_grid, &cur_solid, &cur_etas, &res.grid);
+            cur_grid = res.grid;
+            cur_grid.control = prev_control;
+            cur_theta = res.field;
+            cur_solid = next_sol;
+            cur_etas = next_etas;
+            total_merged += merged_here;
+        } else {
+            cur_grid.control = prev_control;
+        }
+    }
+    Ok((cur_grid, cur_theta, cur_solid, total_merged))
+}
+
+fn enforce_leaf_budget(
+    mut cur_grid: OctreeGrid,
+    mut cur_theta: Vec<f64>,
+    mut cur_solid: Vec<u8>,
+    mut cur_etas: Vec<f64>,
+    max_level: u8,
+    max_leaves: usize,
+    non_conservative: bool,
+) -> Result<(OctreeGrid, Vec<f64>, Vec<u8>, usize), FluidError> {
+    let mut total_merged = 0usize;
+    while cur_grid.leaf_count() > max_leaves {
+        let leaves = cur_grid.leaves();
+        let n = leaves.len();
+        let mut groups: Vec<(f64, u32, u8)> = Vec::new();
+        let mut i = 0usize;
+        while i < n {
+            let first = leaves[i];
+            if first.level < max_level && i + 7 < n && block(first.key, first.level + 1) == first.key {
+                let s0 = cur_solid[i];
+                let mut max_eta = cur_etas[i];
+                let all_sibs = (0..8).all(|o| {
+                    let sib = leaves[i + o];
+                    max_eta = max_eta.max(cur_etas[i + o]);
+                    sib.level == first.level
+                        && sib.key == child(first.key, first.level + 1, o as u32)
+                        && cur_solid[i + o] == s0
+                });
+                if all_sibs {
+                    groups.push((max_eta, first.key, first.level));
+                    i += 8;
+                    continue;
+                }
+            }
+            i += 1;
+        }
+        if groups.is_empty() {
+            return Err(FluidError::InvalidParams(format!(
+                "cannot satisfy max_leaves ({max_leaves}) without merging heterogeneous solid/fluid leaves or exceeding max_level ({max_level}); current leaf count = {}",
+                cur_grid.leaf_count()
+            )));
+        }
+        groups.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+
+        let needed = (cur_grid.leaf_count() - max_leaves).div_ceil(7).min(groups.len());
+        let mut merged_this_round = 0usize;
+        let mut batch_end = needed;
+        loop {
+            let mut merge_keys: BTreeSet<(u32, u8)> = BTreeSet::new();
+            for &(_, p_key, l) in &groups[..batch_end] {
+                for o in 0..8u32 {
+                    merge_keys.insert((child(p_key, l + 1, o), l));
+                }
+            }
+            let prev_control = cur_grid.control;
+            if non_conservative {
+                cur_grid.control = OctreeControl::NonConservativeFluxControl;
+            }
+            let res = cur_grid
+                .coarsen_where(&cur_theta, None, |leaf, _| merge_keys.contains(&(leaf.key, leaf.level)))?;
+            let merged_here = (cur_grid.leaf_count().saturating_sub(res.grid.leaf_count())) / 7;
+            if merged_here > 0 {
+                let (next_sol, next_etas) =
+                    inherit_solid_and_etas_on_coarsen(&cur_grid, &cur_solid, &cur_etas, &res.grid);
+                cur_grid = res.grid;
+                cur_grid.control = prev_control;
+                cur_theta = res.field;
+                cur_solid = next_sol;
+                cur_etas = next_etas;
+                merged_this_round = merged_here;
+                total_merged += merged_here;
+                break;
+            }
+            cur_grid.control = prev_control;
+            if batch_end == groups.len() {
+                break;
+            }
+            batch_end = (batch_end * 2).min(groups.len());
+        }
+        if merged_this_round == 0 {
+            return Err(FluidError::InvalidParams(format!(
+                "cannot satisfy max_leaves ({max_leaves}) under 2:1 balance and solid geometry constraints; minimum achievable = {}",
+                cur_grid.leaf_count()
+            )));
+        }
+    }
+    Ok((cur_grid, cur_theta, cur_solid, total_merged))
+}
+
 fn density_anomaly_from_theta(
     grid: &OctreeGrid,
     theta: &[f64],
-    solid: &[f64],
+    solid: &[u8],
     state: &OctreeFluidState,
 ) -> Vec<f64> {
     let factor = -state.params.rho0 * state.params.beta;
@@ -992,7 +1344,7 @@ fn density_anomaly_from_theta(
         .iter()
         .enumerate()
         .map(|(i, leaf)| {
-            if solid[i] >= 0.5 {
+            if solid[i] != 0 {
                 0.0
             } else {
                 let z = leaf.centre(&grid.dims).z;
@@ -1076,15 +1428,15 @@ fn select_budget_capped_target(
 }
 
 /// Transfers `theta` and `solid` level-by-level from `cur_grid` onto `target_grid` using
-/// conservative minmod-linear prolongation (or deliberately biased transfer under
-/// `non_conservative`).
+/// conservative minmod-linear prolongation for `theta` (or deliberately biased transfer under
+/// `non_conservative`) and exact piecewise-constant parent inheritance for `solid`.
 fn transfer_fields_to_target(
     cur_grid: &OctreeGrid,
     target_grid: &OctreeGrid,
     cur_theta: &[f64],
-    cur_solid: &[f64],
+    cur_solid: &[u8],
     non_conservative: bool,
-) -> Result<(OctreeGrid, Vec<f64>, Vec<f64>), FluidError> {
+) -> Result<(OctreeGrid, Vec<f64>, Vec<u8>), FluidError> {
     let mut grid = cur_grid.clone();
     let mut theta = cur_theta.to_vec();
     let mut solid = cur_solid.to_vec();
@@ -1105,7 +1457,7 @@ fn transfer_fields_to_target(
             .map(|l| l.level == split_lvl && target_grid.index_table().get(l.key, l.level).is_none())
             .collect();
         let (next_g, mut next_th) = grid.prolong_selected(&theta, &step_mask)?;
-        let (_, next_sol) = grid.prolong_selected(&solid, &step_mask)?;
+        let next_sol = inherit_solid_on_split(&grid, &solid, &next_g);
         if non_conservative {
             for v in &mut next_th {
                 *v *= 0.96;
@@ -1123,13 +1475,14 @@ fn rebuild_and_project_state(
     old_state: &OctreeFluidState,
     new_grid: OctreeGrid,
     new_theta: Vec<f64>,
-    new_solid_f64: &[f64],
+    solid_u8: &[u8],
     dt: f64,
 ) -> Result<OctreeFluidState, FluidError> {
     let new_faces = new_grid.build_faces();
-    let solid_u8: Vec<u8> = new_solid_f64.iter().map(|&s| u8::from(s >= 0.5)).collect();
-    let new_mask =
-        OctreeSolidMask::from_solid_cells_with_bcs(&new_grid, &new_faces, &solid_u8, old_state.op.mask.bcs)?;
+    let mut new_mask =
+        OctreeSolidMask::from_solid_cells_with_bcs(&new_grid, &new_faces, solid_u8, old_state.op.mask.bcs)?;
+    let new_face_vel =
+        transfer_face_velocities_and_open_frac(old_state, &new_grid, &new_faces, &mut new_mask);
     let new_op = OctreePoissonOperator::build(
         new_grid,
         new_faces,
@@ -1138,7 +1491,6 @@ fn rebuild_and_project_state(
         old_state.params.control,
     )?;
     let new_mg = OctreeMgHierarchy::build(&new_op);
-    let new_face_vel = transfer_face_velocities(old_state, &new_op);
     let n = new_op.len();
     let mut next_state = OctreeFluidState {
         op: new_op,
@@ -1154,12 +1506,13 @@ fn rebuild_and_project_state(
     Ok(next_state)
 }
 
-fn transfer_face_velocities(old_state: &OctreeFluidState, new_op: &OctreePoissonOperator) -> Vec<f64> {
-    let f_count = new_op.faces.faces.len();
-    if old_state.face_vel.iter().all(|&v| v == 0.0) {
-        return vec![0.0_f64; f_count];
-    }
-
+fn transfer_face_velocities_and_open_frac(
+    old_state: &OctreeFluidState,
+    new_grid: &OctreeGrid,
+    new_faces: &super::octree::OctreeFaces,
+    new_mask: &mut OctreeSolidMask,
+) -> Vec<f64> {
+    let f_count = new_faces.faces.len();
     let dims = &old_state.op.grid.dims;
     let half_h_min = 0.5 * dims.finest_pitch();
     let quant = |c: Vec3| -> [i64; 3] {
@@ -1179,47 +1532,55 @@ fn transfer_face_velocities(old_state: &OctreeFluidState, new_op: &OctreePoisson
         plane_map.entry((ax, q[ax as usize])).or_default().push(f_idx);
     }
 
+    let vel_zero = old_state.face_vel.iter().all(|&v| v == 0.0);
+
     // Reconstruct cell-centred velocities on old grid for interior split-face interpolation.
     let n_old = old_state.op.len();
-    let mut sum_minus = vec![[0.0_f64; 3]; n_old];
-    let mut sum_plus = vec![[0.0_f64; 3]; n_old];
-    for (f_idx, face) in old_state.op.faces.faces.iter().enumerate() {
-        let ax = face.axis.index();
-        let flux = old_state.op.mask.open_frac[f_idx] * face.area * old_state.face_vel[f_idx];
-        if let Some(r) = face.right_leaf
-            && old_state.op.fluid[r] != 0
-        {
-            sum_minus[r][ax] += flux;
-        }
-        if let Some(l) = face.left_leaf
-            && old_state.op.fluid[l] != 0
-        {
-            sum_plus[l][ax] += flux;
-        }
-    }
     let mut old_cell_vel = vec![Vec3::ZERO; n_old];
-    for (i, leaf) in old_state.op.grid.leaves().iter().enumerate() {
-        if old_state.op.fluid[i] == 0 {
-            continue;
+    if !vel_zero {
+        let mut sum_minus = vec![[0.0_f64; 3]; n_old];
+        let mut sum_plus = vec![[0.0_f64; 3]; n_old];
+        for (f_idx, face) in old_state.op.faces.faces.iter().enumerate() {
+            let ax = face.axis.index();
+            let flux = old_state.op.mask.open_frac[f_idx] * face.area * old_state.face_vel[f_idx];
+            if let Some(r) = face.right_leaf
+                && old_state.op.fluid[r] != 0
+            {
+                sum_minus[r][ax] += flux;
+            }
+            if let Some(l) = face.left_leaf
+                && old_state.op.fluid[l] != 0
+            {
+                sum_plus[l][ax] += flux;
+            }
         }
-        let h = leaf.pitch(dims);
-        let inv_area = 1.0 / (h * h);
-        old_cell_vel[i] = Vec3::new(
-            0.5 * (sum_minus[i][0] + sum_plus[i][0]) * inv_area,
-            0.5 * (sum_minus[i][1] + sum_plus[i][1]) * inv_area,
-            0.5 * (sum_minus[i][2] + sum_plus[i][2]) * inv_area,
-        );
+        for (i, leaf) in old_state.op.grid.leaves().iter().enumerate() {
+            if old_state.op.fluid[i] == 0 {
+                continue;
+            }
+            let h = leaf.pitch(dims);
+            let inv_area = 1.0 / (h * h);
+            old_cell_vel[i] = Vec3::new(
+                0.5 * (sum_minus[i][0] + sum_plus[i][0]) * inv_area,
+                0.5 * (sum_minus[i][1] + sum_plus[i][1]) * inv_area,
+                0.5 * (sum_minus[i][2] + sum_plus[i][2]) * inv_area,
+            );
+        }
     }
 
+    let _ = new_grid;
     let mut out = vec![0.0_f64; f_count];
-    for (f_idx, face) in new_op.faces.faces.iter().enumerate() {
-        if new_op.mask.open_frac[f_idx] <= 0.0 {
+    for (f_idx, face) in new_faces.faces.iter().enumerate() {
+        if new_mask.open_frac[f_idx] <= 0.0 {
             continue;
         }
         let ax = face.axis.index();
         let q = quant(face.centre);
         if let Some(&old_f) = exact_map.get(&(ax as u8, face.level, q)) {
-            out[f_idx] = old_state.face_vel[old_f];
+            new_mask.open_frac[f_idx] = old_state.op.mask.open_frac[old_f];
+            if new_mask.open_frac[f_idx] > 0.0 && !vel_zero {
+                out[f_idx] = old_state.face_vel[old_f];
+            }
             continue;
         }
 
@@ -1232,7 +1593,8 @@ fn transfer_face_velocities(old_state: &OctreeFluidState, new_op: &OctreePoisson
 
             let mut coarse_match = None;
             let mut fine_flux_sum = 0.0_f64;
-            let mut fine_area_sum = 0.0_f64;
+            let mut fine_open_area_sum = 0.0_f64;
+            let mut fine_total_area_sum = 0.0_f64;
 
             for &old_f_idx in candidates {
                 let old_f = &old_state.op.faces.faces[old_f_idx];
@@ -1242,28 +1604,41 @@ fn transfer_face_velocities(old_state: &OctreeFluidState, new_op: &OctreePoisson
                     && (fc[u_ax] - oc[u_ax]).abs() < half_old
                     && (fc[v_ax] - oc[v_ax]).abs() < half_old
                 {
-                    coarse_match = Some(old_state.face_vel[old_f_idx]);
+                    coarse_match =
+                        Some((old_state.op.mask.open_frac[old_f_idx], old_state.face_vel[old_f_idx]));
                     break;
                 }
                 if old_f.level < face.level
                     && (oc[u_ax] - fc[u_ax]).abs() < half_new
                     && (oc[v_ax] - fc[v_ax]).abs() < half_new
                 {
-                    fine_flux_sum += old_state.face_vel[old_f_idx] * old_f.area;
-                    fine_area_sum += old_f.area;
+                    let a_old = old_state.op.mask.open_frac[old_f_idx];
+                    let open_area = a_old * old_f.area;
+                    fine_flux_sum += open_area * old_state.face_vel[old_f_idx];
+                    fine_open_area_sum += open_area;
+                    fine_total_area_sum += old_f.area;
                 }
             }
 
-            if let Some(val) = coarse_match {
-                out[f_idx] = val;
+            if let Some((a_coarse, v_coarse)) = coarse_match {
+                new_mask.open_frac[f_idx] = a_coarse;
+                if a_coarse > 0.0 && !vel_zero {
+                    out[f_idx] = v_coarse;
+                }
                 continue;
             }
-            if fine_area_sum > 0.0 {
-                out[f_idx] = fine_flux_sum / fine_area_sum;
+            if fine_total_area_sum > 0.0 {
+                new_mask.open_frac[f_idx] = (fine_open_area_sum / fine_total_area_sum).clamp(0.0, 1.0);
+                if fine_open_area_sum > 0.0 && !vel_zero {
+                    out[f_idx] = fine_flux_sum / fine_open_area_sum;
+                }
                 continue;
             }
         }
 
+        if vel_zero {
+            continue;
+        }
         // Interior face created inside a newly split parent leaf: interpolate from cell centres.
         let mut n_vec = Vec3::ZERO;
         let eps = 0.1 * dims.finest_pitch();
@@ -1390,7 +1765,9 @@ mod tests {
         let sig_err = (oct_u_sig - mac_u_sig).abs() / mac_u_sig.abs().max(1e-30);
         assert!(sig_err <= 1e-12, "uniform signal parity err {sig_err:.3e} > 1e-12");
 
-        // Multi-tower gradiometer difference R_1 - R_2 matches S_1 - S_2 to <= 1e-13.
+        // Multi-tower gradiometer difference R_1 - R_2: verify effective_density_weights,
+        // effective_grad_r_norm, and MaxAbs mode non-tautologically.
+        let graded_map2 = OctreeResponseMap::build(&graded, spec2).unwrap();
         let multi_diff = MultiTowerResponseMap::build(
             &graded,
             &[spec1, spec2],
@@ -1399,17 +1776,78 @@ mod tests {
         .unwrap();
         let sigs = multi_diff.tower_signals(&delta_rho).unwrap();
         let diff_sig = multi_diff.evaluate_signal(&delta_rho).unwrap();
-        let diff_err = (diff_sig - (sigs[0] - sigs[1])).abs() / diff_sig.abs().max(1.0);
+        let eff_dot: f64 =
+            multi_diff.effective_density_weights.iter().zip(delta_rho.iter()).map(|(&w, &dr)| w * dr).sum();
+        let diff_err = (eff_dot - (sigs[0] - sigs[1])).abs() / diff_sig.abs().max(1.0);
         assert!(diff_err <= 1e-13, "multi-tower diff err {diff_err:.3e} > 1e-13");
+        assert!((diff_sig - eff_dot).abs() <= 1e-15);
 
-        // Paired failing control: OmitGeometryWeightControl / blind weights fail parity > 1e-1.
+        let grad_diff_err = multi_diff
+            .effective_grad_r_norm
+            .iter()
+            .enumerate()
+            .map(|(i, &gn)| {
+                let exact =
+                    (graded_map1.grad_r_rad_per_kg_m[i] - graded_map2.grad_r_rad_per_kg_m[i]).length();
+                rel_err(gn, exact)
+            })
+            .fold(0.0_f64, f64::max);
+        assert!(grad_diff_err <= 1e-13, "multi-tower grad_r diff err {grad_diff_err:.3e} > 1e-13");
+
+        let multi_max =
+            MultiTowerResponseMap::build(&graded, &[spec1, spec2], ResponseCombineMode::MaxAbs).unwrap();
+        let max_w_err = multi_max
+            .effective_density_weights
+            .iter()
+            .enumerate()
+            .map(|(i, &w)| {
+                let exact = graded_map1.density_weights_rad_per_kg_m3[i]
+                    .abs()
+                    .max(graded_map2.density_weights_rad_per_kg_m3[i].abs());
+                rel_err(w, exact)
+            })
+            .fold(0.0_f64, f64::max);
+        let max_g_err = multi_max
+            .effective_grad_r_norm
+            .iter()
+            .enumerate()
+            .map(|(i, &g)| {
+                let exact = graded_map1.grad_r_rad_per_kg_m[i]
+                    .length()
+                    .max(graded_map2.grad_r_rad_per_kg_m[i].length());
+                rel_err(g, exact)
+            })
+            .fold(0.0_f64, f64::max);
+        let max_sig_err =
+            rel_err(multi_max.evaluate_signal(&delta_rho).unwrap(), sigs[0].abs().max(sigs[1].abs()));
+        assert!(max_w_err <= 1e-14 && max_g_err <= 1e-14 && max_sig_err <= 1e-14);
+
+        // Paired failing controls: OmitGeometryWeightControl & uniform-weight BlindGradientControl fail parity > 1e-1.
         let bad_mac =
             FluidResponseMap::build(fluid_dims, spec1, FluidResponseControl::OmitGeometryWeightControl)
                 .unwrap();
         let bad_err = rel_err(bad_mac.dot_density_anomaly(&u_dr).unwrap(), oct_u_sig);
-        assert!(bad_err > 1e-1, "bad weight control must fail parity, got {bad_err:.3e}");
+        assert!(bad_err > 1e-1, "OmitGeometryWeightControl must fail parity, got {bad_err:.3e}");
 
-        // Validation guards: NaN, negative thresholds, coarsen >= refine, max_leaves == 0, length mismatches.
+        let blind_uniform_w = oct_map1
+            .density_weights_rad_per_kg_m3
+            .iter()
+            .zip(oct_map1.leaf_volumes_m3.iter())
+            .map(|(&w, &v)| w.abs() / v)
+            .fold(0.0_f64, f64::max);
+        let blind_sig: f64 = oct_dr_at_leaf
+            .iter()
+            .zip(oct_map1.leaf_volumes_m3.iter())
+            .map(|(&dr, &v)| blind_uniform_w * v * dr)
+            .sum();
+        let blind_parity_err = (blind_sig - oct_u_sig).abs() / oct_u_sig.abs();
+        assert!(
+            blind_parity_err > 1e-1,
+            "BlindGradientControl uniform weight must fail parity, got {blind_parity_err:.3e}"
+        );
+
+        // Validation guards: NaN, negative thresholds, coarsen >= refine, max_leaves == 0,
+        // max_leaves below max_level floor, dims & length mismatches.
         assert!(matches!(
             GoalRefinementConfig::new(&dims, f64::NAN, 1e-9, 0, 3, 100, 3, GoalRefinementControl::None),
             Err(FluidError::InvalidParams(_))
@@ -1426,8 +1864,26 @@ mod tests {
             GoalRefinementConfig::new(&dims, 1e-8, 1e-9, 0, 3, 0, 3, GoalRefinementControl::None),
             Err(FluidError::InvalidParams(_))
         ));
+        assert!(matches!(
+            GoalRefinementConfig::new(&dims, 1e-8, 1e-9, 0, 2, 4, 3, GoalRefinementControl::None),
+            Err(FluidError::InvalidParams(_))
+        ));
         assert!(matches!(graded_map1.dot_density_anomaly(&[0.0; 3]), Err(FluidError::MaskMismatch(_))));
         assert!(matches!(graded_map1.thermal_weights_rad_k(-1.0, 3e-3), Err(FluidError::InvalidParams(_))));
+        let wrong_dims = OctreeDims::new(Vec3::ZERO, 16.0, 3).unwrap();
+        let wrong_grid =
+            OctreeGrid::new_uniform(wrong_dims, 2, BalanceRule::Face, OctreeControl::None).unwrap();
+        let wrong_state = OctreeFluidState::new(wrong_grid, None, OctreeFluidParams::default()).unwrap();
+        assert!(matches!(graded_map1.contribute_fluid_state(&wrong_state), Err(FluidError::MaskMismatch(_))));
+        assert!(matches!(
+            compute_goal_indicators(
+                &wrong_state.op.grid,
+                &multi_diff,
+                &[0.0; 8],
+                GoalRefinementControl::None
+            ),
+            Err(FluidError::MaskMismatch(_))
+        ));
 
         eprintln!(
             "GR1: w_mass_err={w_mass_err:.3e}, w_rho_err={w_rho_err:.3e}, sum_err={sum_err:.3e}, sig_err={sig_err:.3e}, diff_err={diff_err:.3e}"
@@ -1559,10 +2015,17 @@ mod tests {
             uni_grid.leaf_count(),
             goal_grid.leaf_count()
         );
-        // Control B (BlindGradientControl): >= 2x larger signal error at the same leaf budget.
+        // Control B (BlindGradientControl): >= 2x larger signal error and worse error-per-leaf at
+        // the same leaf budget.
         assert!(
             blind_err >= 2.0 * goal_err && goal_err < 0.02,
             "goal-oriented err ({goal_err:.3e}) must be < 0.02 and >= 2x better than BlindGradientControl ({blind_err:.3e})"
+        );
+        let goal_cost_err = goal_err * (goal_grid.leaf_count() as f64);
+        let blind_cost_err = blind_err * (blind_grid.leaf_count() as f64);
+        assert!(
+            goal_cost_err < blind_cost_err,
+            "goal error*leaves ({goal_cost_err:.3e}) must beat blind ({blind_cost_err:.3e})"
         );
 
         eprintln!(
@@ -1759,6 +2222,35 @@ mod tests {
         );
         assert!(capped_grid.check_balanced().is_ok());
 
+        // Starting over-budget (512 leaves -> max_leaves = 100) must conservatively coarsen into budget.
+        let fine_grid = OctreeGrid::new_uniform(dims, 0, BalanceRule::Face, OctreeControl::None).unwrap();
+        let mut fine_state = OctreeFluidState::new(fine_grid, None, params).unwrap();
+        for (i, &leaf) in fine_state.op.grid.leaves().iter().enumerate() {
+            fine_state.theta[i] = base_plume(leaf.centre(&dims));
+        }
+        let over_cfg = GoalRefinementConfig::new(
+            &dims,
+            refine_th * 100.0,
+            coarsen_th * 100.0,
+            0,
+            3,
+            100,
+            2,
+            GoalRefinementControl::None,
+        )
+        .unwrap();
+        let (shrunk_state, shrunk_rep) =
+            regrid_fluid_state_by_response(&fine_state, &[spec], ResponseCombineMode::MaxAbs, over_cfg, 0.05)
+                .unwrap();
+        assert!(shrunk_state.op.grid.leaf_count() <= 100 && shrunk_state.op.grid.check_balanced().is_ok());
+        assert!(shrunk_rep.mass_rel_err <= 1e-13);
+
+        // Impossible budget (min 8 leaves for max_level=2, requesting max_leaves=4) must return InvalidParams.
+        assert!(matches!(
+            GoalRefinementConfig::new(&dims, 1e-5, 1e-6, 0, 2, 4, 2, GoalRefinementControl::None),
+            Err(FluidError::InvalidParams(_))
+        ));
+
         eprintln!(
             "GR3: hyst_flips={hyst_flips}, no_hyst_flips={no_hyst_flips}, capped_leaves={}/{tiny_budget}",
             capped_grid.leaf_count()
@@ -1802,9 +2294,106 @@ mod tests {
         )
         .unwrap();
         assert!(coarse_rep.coarsened_groups > 0);
+        assert!(coarse_state.op.grid.check_balanced().is_ok());
         assert!(coarse_rep.mass_rel_err <= 1e-13, "coarsen mass err {:.3e} > 1e-13", coarse_rep.mass_rel_err);
         assert!(coarse_rep.max_div_after <= 1e-11);
-        let _ = coarse_state;
+
+        // Interior solid obstacle test: mixed solid/fluid sibling groups must never merge,
+        // solid volume & mask remain exact, fluid mass is conserved (<= 1e-13), MGPCG div <= 1e-11,
+        // and uniform fluid beside solid obstacle has zero artificial indicator.
+        let obs_base_grid = OctreeGrid::new_uniform(dims, 1, BalanceRule::Face, OctreeControl::None).unwrap();
+        let obs_faces = obs_base_grid.build_faces();
+        let obs_solid: Vec<u8> = obs_base_grid
+            .leaves()
+            .iter()
+            .map(|l| {
+                let c = l.centre(&dims);
+                u8::from(c.x >= 2.0 && c.x < 4.0 && c.y >= 2.0 && c.y < 4.0 && c.z >= 2.0 && c.z < 4.0)
+            })
+            .collect();
+        let obs_mask = OctreeSolidMask::from_solid_cells(&obs_base_grid, &obs_faces, &obs_solid).unwrap();
+        let mut obs_state = OctreeFluidState::new(obs_base_grid, Some(obs_mask), params).unwrap();
+        for (i, fl) in obs_state.op.fluid.iter().enumerate() {
+            if *fl != 0 {
+                obs_state.theta[i] = 2.0;
+            }
+        }
+        let obs_dr_uni = state_density_anomaly(&obs_state).unwrap();
+        let obs_resp_uni =
+            MultiTowerResponseMap::build(&obs_state.op.grid, &[spec], ResponseCombineMode::MaxAbs).unwrap();
+        let obs_ind_uni = compute_goal_indicators_with_solid(
+            &obs_state.op.grid,
+            &obs_resp_uni,
+            &obs_dr_uni,
+            Some(&obs_state.op.mask.solid),
+            GoalRefinementControl::None,
+        )
+        .unwrap();
+        assert!(
+            obs_ind_uni.iter().all(|b| b.local_delta_rho == 0.0),
+            "uniform fluid beside solid obstacle must have zero local_delta_rho"
+        );
+
+        obs_state.add_thermal_blob(Vec3::new(1.5, 2.5, 2.5), 1.2, 3.5);
+        obs_state.apply_buoyancy(0.05);
+        let _ = obs_state.project(0.05).unwrap();
+        let solid_vol_before: f64 = obs_state
+            .op
+            .grid
+            .leaves()
+            .iter()
+            .enumerate()
+            .filter(|&(i, _)| obs_state.op.mask.solid[i] != 0)
+            .map(|(_, l)| l.volume(&dims))
+            .sum();
+
+        let obs_refine_cfg =
+            GoalRefinementConfig::new(&dims, 5e-7, 1e-8, 0, 4, 900, 2, GoalRefinementControl::None).unwrap();
+        let (obs_refined, obs_ref_rep) = regrid_fluid_state_by_response(
+            &obs_state,
+            &[spec],
+            ResponseCombineMode::MaxAbs,
+            obs_refine_cfg,
+            0.05,
+        )
+        .unwrap();
+        assert!(obs_ref_rep.mass_rel_err <= 1e-13);
+        assert!(obs_ref_rep.max_div_after <= 1e-11);
+        assert!(obs_refined.op.grid.check_balanced().is_ok());
+        let solid_vol_ref: f64 = obs_refined
+            .op
+            .grid
+            .leaves()
+            .iter()
+            .enumerate()
+            .filter(|&(i, _)| obs_refined.op.mask.solid[i] != 0)
+            .map(|(_, l)| l.volume(&dims))
+            .sum();
+        assert!((solid_vol_ref - solid_vol_before).abs() <= 1e-14);
+
+        let obs_coarsen_cfg =
+            GoalRefinementConfig::new(&dims, 10.0, 1.0, 0, 4, 900, 3, GoalRefinementControl::None).unwrap();
+        let (obs_coarse, obs_coarse_rep) = regrid_fluid_state_by_response(
+            &obs_refined,
+            &[spec],
+            ResponseCombineMode::MaxAbs,
+            obs_coarsen_cfg,
+            0.05,
+        )
+        .unwrap();
+        assert!(obs_coarse_rep.mass_rel_err <= 1e-13);
+        assert!(obs_coarse_rep.max_div_after <= 1e-11);
+        assert!(obs_coarse.op.grid.check_balanced().is_ok());
+        let solid_vol_coarse: f64 = obs_coarse
+            .op
+            .grid
+            .leaves()
+            .iter()
+            .enumerate()
+            .filter(|&(i, _)| obs_coarse.op.mask.solid[i] != 0)
+            .map(|(_, l)| l.volume(&dims))
+            .sum();
+        assert!((solid_vol_coarse - solid_vol_before).abs() <= 1e-14);
 
         // Hydrostatic rest (linear stratification theta(z), u = 0) stays at rest across regrid + steps.
         let mut rest = OctreeFluidState::new(
@@ -1922,8 +2511,13 @@ mod tests {
             let blind_sig = OctreeResponseMap::build_readout(&blind_g, spec).unwrap().dot_density_anomaly(&blind_dr).unwrap();
             let goal_sig_err = (goal_sig - ref_sig).abs() / ref_sig.abs();
             let blind_sig_err = (blind_sig - ref_sig).abs() / ref_sig.abs();
+            assert!(parity_err <= 1e-12, "parity err {parity_err:.3e} > 1e-12");
             assert!(u_oct.leaf_count() >= 3 * goal_g.leaf_count());
             assert!(blind_sig_err >= 2.0 * goal_sig_err && goal_sig_err < 0.02);
+            assert!(
+                goal_sig_err * (goal_g.leaf_count() as f64)
+                    < blind_sig_err * (blind_g.leaf_count() as f64)
+            );
 
             // 3. Conservative regrid & MGPCG divergence.
             let mut st = OctreeFluidState::new(initial, None, OctreeFluidParams { kappa: 0.0, ..OctreeFluidParams::default() }).unwrap();
@@ -1938,6 +2532,8 @@ mod tests {
                 0.05,
             )
             .unwrap();
+            assert!(rep.mass_rel_err <= 1e-13, "regrid mass err {:.3e} > 1e-13", rep.mass_rel_err);
+            assert!(rep.max_div_after <= 1e-11, "regrid div {:.3e} > 1e-11", rep.max_div_after);
 
             // Check that uniform FluidGridF64 builds/stays valid as a smoke check on shared imports.
             let _ = (FluidGridF64::new, FluidParams::default, SolidMask::sealed_box);

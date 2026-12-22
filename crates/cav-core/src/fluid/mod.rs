@@ -61,7 +61,8 @@ pub use octree_projection::{
 pub use octree_refine::{
     GoalIndicatorBreakdown, GoalRefinementConfig, GoalRefinementControl, GoalRefinementReport,
     MultiTowerResponseMap, OctreeContributionMap, OctreeResponseMap, ResponseCombineMode,
-    build_goal_oriented_grid_for_field, compute_goal_indicators, regrid_fluid_state_by_response,
+    build_goal_oriented_grid_for_field, compute_goal_indicators, compute_goal_indicators_with_solid,
+    regrid_fluid_state_by_response,
 };
 pub use pressure::{MultigridLevel, PressureStats};
 pub use response::{
