@@ -59,6 +59,7 @@ pub mod panels_for_tests {
     pub use crate::panels::{scrolling, silent, tower_detail, world_rows};
 }
 pub mod panes;
+pub mod profiler_bench;
 pub use cav_plot::plots;
 pub mod shell;
 pub mod theme;

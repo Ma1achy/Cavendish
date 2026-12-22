@@ -39,6 +39,9 @@ pub(super) struct Maker {
     pub threads: usize,
     /// Handed out, not yet taken in.
     pub in_flight: HashSet<Want>,
+    /// Unused natively (cuts step synchronously with `can_wait() == true`); present for shared interface.
+    #[allow(dead_code)]
+    pub cut_in_flight: HashSet<Want>,
     stopped: Arc<AtomicBool>,
     jobs: Option<Sender<(Want, cav_prof::Context)>>,
     done: Receiver<(Want, Made)>,
@@ -115,6 +118,7 @@ impl Maker {
             surface_min_level,
             threads,
             in_flight: HashSet::new(),
+            cut_in_flight: HashSet::new(),
             stopped,
             jobs: Some(jobs),
             done,
@@ -129,6 +133,16 @@ impl Maker {
         {
             self.in_flight.insert(want);
         }
+    }
+
+    /// Unused natively (`can_wait() == true`); present for parity with [`super::maker_web::Maker`].
+    #[allow(dead_code)]
+    pub fn send_cut_error(&mut self, _want: Want) {}
+
+    /// Unused natively (`can_wait() == true`); present for parity with [`super::maker_web::Maker`].
+    #[allow(dead_code)]
+    pub fn take_cut_errors(&mut self) -> Vec<(Want, super::wire::CutErrorAnswer)> {
+        Vec::new()
     }
 
     /// What is done; when `wait` and nothing is, waits (up to a second) for the first and, while

@@ -16,9 +16,11 @@ use std::sync::Arc;
 use cav_core::voxel::coarse::mesh::SurfaceMesh;
 use cav_core::voxel::tree::Leaf;
 use cav_core::voxel::world::{Brick, CHUNK_CELLS, ChunkCells, ChunkKey, MAX_MATERIALS};
+use cav_sim::world::cut::NodeInfo;
 use cav_sim::world::emitters::EmitterTree;
 use cav_sim::world::light::flat::FlatLight;
 use cav_sim::world::light::{CutRule, LightParams};
+use cav_sim::world::live_cut::LiveCut;
 use cav_sim::world::{World, WorldSpec};
 
 use super::{Made, SharedCoarseMemo, Want, make_one};
@@ -36,6 +38,7 @@ const KIND_NOTHING: u8 = 0;
 const KIND_SET_WORLD: u8 = 1;
 const KIND_MAKE_ONE: u8 = 2;
 const KIND_LIGHT_TREE: u8 = 3;
+const KIND_CUT_ERROR: u8 = 4;
 
 const MADE_NONE: u8 = 0;
 const MADE_CHUNK: u8 = 1;
@@ -46,6 +49,9 @@ const MADE_REFUSED: u8 = 4;
 const LIGHT_EMPTY: u8 = 1;
 const LIGHT_ACTIVE: u8 = 2;
 const LIGHT_ERR: u8 = 3;
+
+const CUT_OK: u8 = 1;
+const CUT_ERR: u8 = 2;
 
 /// Somewhere world streaming and emitter-tree jobs run off the caller's thread: in a page, the
 /// application's multi-core Web Worker pool.
@@ -143,11 +149,11 @@ pub fn world_bytes(world_key: u64) -> Option<Arc<[u8]>> {
     })
 }
 
-/// Returns the `world_hash` required by `request` if it is a world or light-tree job.
+/// Returns the `world_hash` required by `request` if it is a world, light-tree, or cut-error job.
 #[must_use]
 pub fn needs_world(request: &[u8]) -> Option<u64> {
     let kind = *request.first()?;
-    if kind != KIND_MAKE_ONE && kind != KIND_LIGHT_TREE {
+    if !matches!(kind, KIND_MAKE_ONE | KIND_LIGHT_TREE | KIND_CUT_ERROR) {
         return None;
     }
     let bytes: [u8; 8] = request.get(1..9)?.try_into().ok()?;
@@ -175,6 +181,19 @@ pub fn make_request(world_hash: u64, use_cut: bool, surface_min_level: u8, want:
     out.extend_from_slice(&world_hash.to_le_bytes());
     out.push(u8::from(use_cut));
     out.push(surface_min_level);
+    out.push(want.0);
+    for c in want.1.to_array() {
+        out.extend_from_slice(&c.to_le_bytes());
+    }
+    out
+}
+
+/// Encodes a cut-error (`NodeInfo`, geometric error, appearance error) job for `want` on world `world_hash`.
+#[must_use]
+pub fn cut_error_request(world_hash: u64, want: Want) -> Vec<u8> {
+    let mut out = Vec::with_capacity(34);
+    out.push(KIND_CUT_ERROR);
+    out.extend_from_slice(&world_hash.to_le_bytes());
     out.push(want.0);
     for c in want.1.to_array() {
         out.extend_from_slice(&c.to_le_bytes());
@@ -322,6 +341,32 @@ pub fn serve(request: &[u8]) -> Vec<u8> {
             match world.build_flat_light_and_tree(params, Some(&resident)) {
                 Ok(built) => encode_light_ok(built.as_ref()),
                 Err(err) => encode_light_err(&err),
+            }
+        }
+        KIND_CUT_ERROR => {
+            let Ok(hash) = r.u64() else { return encode_cut_err("malformed cut-error job header") };
+            let Ok(level) = r.byte() else { return encode_cut_err("malformed cut-error job level") };
+            let Ok(key) = r.key() else { return encode_cut_err("malformed cut-error job key") };
+            if r.at != body_len {
+                return encode_cut_err("cut-error job has trailing bytes");
+            }
+            if level > cav_sim::world::clipmap::MAX_LEVELS {
+                return encode_cut_err(&format!("cut-error level {level} exceeds MAX_LEVELS"));
+            }
+            let Some((world, memo)) = get_worker_world(hash) else {
+                return encode_cut_err(&format!("worker has no world cached for hash {hash:#x}"));
+            };
+            let result = if !world.reaches_brick(level, key) {
+                Ok((NodeInfo { empty: true, error: 0, cost: 0 }, 0, 0))
+            } else if level == 0 {
+                Ok((NodeInfo { empty: false, error: 0, cost: 1 }, 0, 0))
+            } else {
+                memo.get_brick(&world, level, key)
+                    .map(|opt| LiveCut::node_error_from_brick(&world.grid, opt.as_deref()))
+            };
+            match result {
+                Ok((info, geom, app)) => encode_cut_ok(info, geom, app),
+                Err(why) => encode_cut_err(&why),
             }
         }
         _ => vec![KIND_NOTHING],
@@ -476,6 +521,65 @@ pub fn decode_light_answer(bytes: &[u8]) -> Result<Result<Option<(EmitterTree, F
     };
     if r.at != bytes.len() {
         return Err("light wire answer has trailing bytes".to_owned());
+    }
+    Ok(out)
+}
+
+fn encode_cut_ok(info: NodeInfo, geom_err: u64, app_err: u64) -> Vec<u8> {
+    let mut w = Writer(Vec::with_capacity(35));
+    w.byte(KIND_CUT_ERROR);
+    w.byte(CUT_OK);
+    w.byte(u8::from(info.empty));
+    w.u64(info.error);
+    w.u64(info.cost);
+    w.u64(geom_err);
+    w.u64(app_err);
+    w.0
+}
+
+fn encode_cut_err(why: &str) -> Vec<u8> {
+    let mut w = Writer(Vec::with_capacity(9 + why.len()));
+    w.byte(KIND_CUT_ERROR);
+    w.byte(CUT_ERR);
+    w.str_bytes(why.as_bytes());
+    w.0
+}
+
+/// Decoded worker cut-error payload (`(NodeInfo, geom_error, app_error)` or worker refusal message).
+pub type CutErrorAnswer = Result<(NodeInfo, u64, u64), String>;
+
+/// Decodes the answer returned by [`serve`] for a [`cut_error_request`] job.
+///
+/// # Errors
+/// Returns an error if the wire message itself is truncated, malformed, or has trailing bytes.
+#[allow(dead_code)]
+pub fn decode_cut_error_answer(bytes: &[u8]) -> Result<CutErrorAnswer, String> {
+    let mut r = Reader { bytes, at: 0 };
+    let kind = r.byte()?;
+    if kind != KIND_CUT_ERROR {
+        return Err(format!("unexpected cut-error wire answer kind {kind}"));
+    }
+    let out = match r.byte()? {
+        CUT_OK => {
+            let empty = match r.byte()? {
+                0 => false,
+                1 => true,
+                other => return Err(format!("invalid cut-error empty byte {other}")),
+            };
+            let error = r.u64()?;
+            let cost = r.u64()?;
+            if cost > 1 || (empty && (cost != 0 || error != 0)) {
+                return Err(format!("invalid cut-error NodeInfo ({empty}, {error}, {cost})"));
+            }
+            let geom = r.u64()?;
+            let app = r.u64()?;
+            Ok((NodeInfo { empty, error, cost }, geom, app))
+        }
+        CUT_ERR => Err(r.utf8()?),
+        other => return Err(format!("unexpected cut-error wire variant {other}")),
+    };
+    if r.at != bytes.len() {
+        return Err("cut-error wire answer has trailing bytes".to_owned());
     }
     Ok(out)
 }
@@ -816,6 +920,33 @@ mod tests {
         bad_mat_ans.extend_from_slice(&0u32.to_le_bytes()); // key
         bad_mat_ans.extend_from_slice(&[0u8, 1u8, 5u8]); // level=0, count=1, material=5 (>= pal_len)
         assert!(decode_made(&bad_mat_ans).is_err());
+
+        // Cut-error (`KIND_CUT_ERROR`) round-trip matches direct `LiveCut::node_error_from_brick`
+        // bit-for-bit across occupied (`L1`), empty (`L4`), and missing (`L0`) nodes, and rejects
+        // hostile truncated/non-canonical/trailing inputs.
+        let mut brick_cache = cav_core::voxel::coarse::CoarseCache::new();
+        for want in [(1u8, ChunkKey::new(0, 0, 0)), (4u8, ChunkKey::new(50, 50, 50))] {
+            let cut_req = cut_error_request(hash, want);
+            assert_eq!(needs_world(&cut_req), Some(hash));
+            let ans = serve(&cut_req);
+            let decoded = decode_cut_error_answer(&ans).unwrap().unwrap();
+            let direct = if !direct_world.reaches_brick(want.0, want.1) {
+                (NodeInfo { empty: true, error: 0, cost: 0 }, 0, 0)
+            } else {
+                let b = direct_world.coarse_brick(want.0, want.1, &mut brick_cache).unwrap();
+                LiveCut::node_error_from_brick(&direct_world.grid, b.as_deref())
+            };
+            assert_eq!(decoded, direct, "cut-error mismatch for {want:?}");
+        }
+        assert!(decode_cut_error_answer(&[]).is_err());
+        assert!(decode_cut_error_answer(&[KIND_CUT_ERROR, CUT_OK, 2, 0]).is_err());
+        let mut cut_trailing = serve(&cut_error_request(hash, (1, ChunkKey::new(0, 0, 0))));
+        cut_trailing.push(0);
+        assert!(decode_cut_error_answer(&cut_trailing).is_err());
+        let mut bad_level_req = cut_error_request(hash, (99, ChunkKey::new(0, 0, 0)));
+        assert!(decode_cut_error_answer(&serve(&bad_level_req)).unwrap().is_err());
+        bad_level_req.push(1);
+        assert!(decode_cut_error_answer(&serve(&bad_level_req)).unwrap().is_err());
     }
 
     #[test]

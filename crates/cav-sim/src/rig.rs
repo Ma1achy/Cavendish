@@ -568,7 +568,7 @@ fn walk_local_turn(name: &str, step_frequency: f64, swing: &[Swing], t: Time) ->
 enum CompiledGait {
     Still,
     Walk { step_frequency: f64, swing: Vec<Swing> },
-    Sway(Box<sway::CompiledSway>),
+    Sway(Arc<sway::CompiledSway>),
 }
 
 /// A [`RigSpec`] with its parent indices and any [`Gait::Sway`] modal beam response precompiled
@@ -607,9 +607,7 @@ impl CompiledRig {
             Gait::Walk { step_frequency, swing, .. } => {
                 CompiledGait::Walk { step_frequency: *step_frequency, swing: swing.clone() }
             }
-            Gait::Sway(sway) => {
-                CompiledGait::Sway(Box::new(sway::CompiledSway::build(&rig.bones, &parents, sway)?))
-            }
+            Gait::Sway(sway) => CompiledGait::Sway(sway::CompiledSway::build(&rig.bones, &parents, sway)?),
         };
         Ok(Self { bones: rig.bones.clone(), parents, gait })
     }

@@ -451,14 +451,73 @@ impl WorldSpec {
     pub fn grid(&self) -> WorldGrid {
         WorldGrid { origin: Vec3::from_array(self.origin), pitch: self.pitch, supersample: self.supersample }
     }
+}
 
+struct FnvWriter(u64);
+
+impl std::io::Write for FnvWriter {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        for &b in buf {
+            self.0 = (self.0 ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3);
+        }
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+impl WorldSpec {
     /// A hash of everything that decides the world's chunks (pitch, sampling, origin, materials'
     /// order and the pieces), FNV-1a over their JSON: what a region file is keyed by. Not of the
     /// colours, the streaming, the read or the level of detail, which change no chunk.
     #[must_use]
     pub fn hash(&self) -> u64 {
-        let text = self.chunk_text();
-        text.bytes().fold(0xcbf2_9ce4_8422_2325u64, |h, b| (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3))
+        let mut w = FnvWriter(0xcbf2_9ce4_8422_2325u64);
+        let densities: Vec<u64> = self.materials.iter().map(|m| m.density.to_bits()).collect();
+        // A zero frame hashes as it did before `hills_frame` existed; a moved one is another world.
+        let frame = (self.hills_frame != [0.0; 2]).then_some(self.hills_frame);
+        let (p, k, o, d, pcs) = (self.pitch, self.supersample, self.origin, densities, &self.pieces);
+        // Flat tuples, so that a world without a frame or prefabs hashes as main's (and S5's) did.
+        let res = if self.prefabs.is_empty() && self.instances.is_empty() {
+            match (&self.recipe, frame) {
+                (None, None) => serde_json::to_writer(&mut w, &(p, k, o, d, pcs)),
+                (Some(r), None) => serde_json::to_writer(&mut w, &(p, k, o, d, pcs, r.recipe().to_bytes())),
+                (None, Some(f)) => serde_json::to_writer(&mut w, &(p, k, o, d, pcs, f)),
+                (Some(r), Some(f)) => {
+                    serde_json::to_writer(&mut w, &(p, k, o, d, pcs, r.recipe().to_bytes(), f))
+                }
+            }
+        } else {
+            let mat_labels: Vec<&str> = self.materials.iter().map(|m| m.label.as_str()).collect();
+            let mut resolved_prefabs: BTreeMap<&str, Option<PrefabSpec>> = BTreeMap::new();
+            for inst in &self.instances {
+                resolved_prefabs
+                    .entry(inst.prefab.as_str())
+                    .or_insert_with(|| prefab::load_prefab(&inst.prefab, &self.prefabs).ok());
+            }
+            let resolved_prefabs: BTreeMap<&str, PrefabSpec> =
+                resolved_prefabs.into_iter().filter_map(|(k, v)| v.map(|s| (k, s))).collect();
+            let recipe_bytes = self.recipe.as_ref().map(|r| r.recipe().to_bytes());
+            serde_json::to_writer(
+                &mut w,
+                &(
+                    p,
+                    k,
+                    o,
+                    d,
+                    mat_labels,
+                    pcs,
+                    recipe_bytes,
+                    frame,
+                    &self.prefabs,
+                    resolved_prefabs,
+                    &self.instances,
+                ),
+            )
+        };
+        if res.is_ok() { w.0 } else { 0xcbf2_9ce4_8422_2325u64 }
     }
 
     /// Full-specification hash including visual appearance and base fields (`base`, `materials`:
@@ -466,64 +525,9 @@ impl WorldSpec {
     /// for disk chunk-cache stability. Allocates zero heap memory.
     #[must_use]
     pub fn full_spec_hash(&self) -> u64 {
-        struct FnvWriter(u64);
-        impl std::io::Write for FnvWriter {
-            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-                for &b in buf {
-                    self.0 = (self.0 ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3);
-                }
-                Ok(buf.len())
-            }
-            fn flush(&mut self) -> std::io::Result<()> {
-                Ok(())
-            }
-        }
         let mut w = FnvWriter(self.hash() ^ 0x9e37_79b9_7f4a_7c15);
         let _ = serde_json::to_writer(&mut w, &(&self.base, &self.materials));
         w.0
-    }
-
-    /// The JSON of everything that decides the world's chunks: what [`Self::hash`] hashes.
-    fn chunk_text(&self) -> String {
-        let densities: Vec<u64> = self.materials.iter().map(|m| m.density.to_bits()).collect();
-        // A zero frame hashes as it did before `hills_frame` existed; a moved one is another world.
-        let frame = (self.hills_frame != [0.0; 2]).then_some(self.hills_frame);
-        let (p, k, o, d, pcs) = (self.pitch, self.supersample, self.origin, densities, &self.pieces);
-        // Flat tuples, so that a world without a frame or prefabs hashes as main's (and S5's) did.
-        if self.prefabs.is_empty() && self.instances.is_empty() {
-            match (&self.recipe, frame) {
-                (None, None) => serde_json::to_string(&(p, k, o, d, pcs)),
-                (Some(r), None) => serde_json::to_string(&(p, k, o, d, pcs, r.recipe().to_bytes())),
-                (None, Some(f)) => serde_json::to_string(&(p, k, o, d, pcs, f)),
-                (Some(r), Some(f)) => serde_json::to_string(&(p, k, o, d, pcs, r.recipe().to_bytes(), f)),
-            }
-        } else {
-            let mat_labels: Vec<&str> = self.materials.iter().map(|m| m.label.as_str()).collect();
-            let resolved_prefabs: BTreeMap<&str, PrefabSpec> = self
-                .instances
-                .iter()
-                .filter_map(|inst| {
-                    prefab::load_prefab(&inst.prefab, &self.prefabs)
-                        .ok()
-                        .map(|spec| (inst.prefab.as_str(), spec))
-                })
-                .collect();
-            let recipe_bytes = self.recipe.as_ref().map(|r| r.recipe().to_bytes());
-            serde_json::to_string(&(
-                p,
-                k,
-                o,
-                d,
-                mat_labels,
-                pcs,
-                recipe_bytes,
-                frame,
-                &self.prefabs,
-                resolved_prefabs,
-                &self.instances,
-            ))
-        }
-        .unwrap_or_default()
     }
 }
 

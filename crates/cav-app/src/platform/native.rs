@@ -61,3 +61,79 @@ pub fn dropped(ctx: &egui::Context) -> Vec<(String, Option<Vec<u8>>)> {
         i.raw.dropped_files.iter().map(|f| (f.path().to_string_lossy().into_owned(), None)).collect()
     })
 }
+
+/// Current pixel-to-point scaling reported by egui.
+#[must_use]
+pub fn device_pixel_ratio(ctx: &egui::Context) -> f32 {
+    ctx.pixels_per_point()
+}
+
+/// Current UTC ISO-8601 timestamp from the system clock.
+#[must_use]
+pub fn timestamp_iso() -> String {
+    utc_iso_now()
+}
+
+/// Static runtime environment metadata for profiler/benchmark JSON reports (queried once).
+#[must_use]
+pub fn environment_info(ctx: &egui::Context) -> crate::profiler_bench::PlatformInfo {
+    crate::profiler_bench::PlatformInfo {
+        target: format!("native-{}-{}", std::env::consts::OS, std::env::consts::ARCH),
+        user_agent: None,
+        hardware_concurrency: std::thread::available_parallelism().ok().map(std::num::NonZeroUsize::get),
+        device_pixel_ratio: device_pixel_ratio(ctx),
+        timestamp_iso: String::new(),
+    }
+}
+
+/// Browser Web Worker pool stats (`None` natively, where OS thread pools are used).
+#[must_use]
+pub const fn worker_pool_stats() -> Option<crate::lane::LaneStats> {
+    None
+}
+
+/// Copies `text` to the system clipboard via egui's viewport clipboard integration.
+///
+/// # Errors
+/// Returns an error if the clipboard cannot be updated.
+pub fn copy_text_to_clipboard(ctx: &egui::Context, text: &str) -> Result<(), String> {
+    ctx.copy_text(text.to_owned());
+    Ok(())
+}
+
+/// Writes a benchmark JSON report to `exports/<filename>` natively and returns the saved path message.
+///
+/// # Errors
+/// Returns an error if the `exports` directory cannot be created or the file cannot be written.
+pub fn download_json_file(filename: &str, json: &str) -> Result<String, String> {
+    let safe_name = crate::address::download_name(filename)
+        .filter(|n| n.ends_with(".json"))
+        .unwrap_or_else(|| "cavendish-benchmark.json".to_owned());
+    let dir = std::path::Path::new("exports");
+    std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    let path = dir.join(&safe_name);
+    std::fs::write(&path, json).map_err(|e| format!("{}: {e}", path.display()))?;
+    Ok(format!("Saved {}", path.display()))
+}
+
+fn utc_iso_now() -> String {
+    let secs =
+        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs()) as i64;
+    let days = secs.div_euclid(86_400);
+    let rem = secs.rem_euclid(86_400);
+    let hour = rem / 3600;
+    let minute = (rem % 3600) / 60;
+    let second = rem % 60;
+    // Civil-from-days algorithm (Howard Hinnant), UTC epoch 1970-01-01.
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = mp + if mp < 10 { 3 } else { -9 };
+    let y = y + i64::from(m <= 2);
+    format!("{y:04}-{m:02}-{d:02}T{hour:02}:{minute:02}:{second:02}Z")
+}

@@ -84,6 +84,7 @@ struct PaneCut {
     held: usize,
     gpu_ready: GpuReady,
     provisional: u64,
+    provisional_nodes: Vec<Entry>,
     limited: bool,
     fast_forward_unattached: bool,
     fast_forward_cache: Option<(HandoverOptions, Handover, u64)>,
@@ -110,6 +111,7 @@ impl Default for PaneCut {
             held: 0,
             gpu_ready: GpuReady::new(),
             provisional: 0,
+            provisional_nodes: Vec::new(),
             limited: false,
             fast_forward_unattached: false,
             fast_forward_cache: None,
@@ -396,6 +398,7 @@ impl PaneCuts {
         slot.list = list;
         slot.needed = needed;
         slot.provisional = run.provisional;
+        slot.provisional_nodes = if run.provisional == 0 { Vec::new() } else { run.provisional_nodes };
         slot.limited = run.cut.limited;
         slot.last_refresh_key = None;
         if payload_changed {
@@ -473,6 +476,7 @@ impl PaneCuts {
                 // Nothing could be made (a node over its caps): what is left is drawn as it is.
                 for p in &mut self.panes {
                     p.provisional = 0;
+                    p.provisional_nodes.clear();
                 }
                 break;
             }
@@ -512,6 +516,89 @@ impl PaneCuts {
     #[must_use]
     pub fn provisional(&self) -> u64 {
         self.panes.iter().map(|p| p.provisional).sum()
+    }
+
+    /// Collects up to `cap` distinct unknown `level > 0` nodes recorded by `LiveCut` during cut
+    /// selection (coarsest-first) across active panes, round-robin starting at `self.next_pane`.
+    #[must_use]
+    pub(super) fn provisional_nodes(&mut self, cap: usize) -> Vec<Entry> {
+        let Some(live) = &self.live else {
+            return Vec::new();
+        };
+        if cap == 0 || self.panes.is_empty() || self.provisional() == 0 {
+            return Vec::new();
+        }
+        let count = self.panes.len();
+        let start = self.next_pane % count;
+        let mut cursors = vec![0usize; count];
+        let mut out = Vec::with_capacity(cap.min(64));
+        let mut seen = std::collections::HashSet::with_capacity(cap.min(64));
+        while out.len() < cap {
+            let mut any_in_pass = false;
+            for offset in 0..count {
+                if out.len() >= cap {
+                    break;
+                }
+                let pane = (start + offset) % count;
+                let slot = &self.panes[pane];
+                if slot.provisional == 0 {
+                    continue;
+                }
+                let list = &slot.provisional_nodes;
+                let cur = &mut cursors[pane];
+                while *cur < list.len() {
+                    let entry = list[*cur];
+                    *cur += 1;
+                    if !live.is_known(entry) && seen.insert(entry) {
+                        out.push(entry);
+                        any_in_pass = true;
+                        break;
+                    }
+                }
+            }
+            if !any_in_pass {
+                break;
+            }
+        }
+        self.next_pane = (start + 1) % count;
+        out
+    }
+
+    /// Records externally evaluated coarse nodes (via worker `KIND_CUT_ERROR`) in `self.built`.
+    pub(super) fn record_external_builds(&mut self, count: u64) {
+        self.built += count;
+        if count > 0 {
+            cav_prof::count!(work, "cut.builds", count);
+        }
+    }
+
+    /// Re-evaluates all panes that currently have provisional nodes with zero synchronous brick
+    /// builds after external [`CutMemory`] has been recalled into [`LiveCut`].
+    pub(super) fn refresh_known(&mut self) -> bool {
+        if self.provisional() == 0 {
+            return false;
+        }
+        let mut changed = false;
+        for pane in 0..self.panes.len() {
+            let Some(view) = self.panes[pane].view else { continue };
+            if self.panes[pane].provisional == 0 {
+                continue;
+            }
+            let budget = self.pane_budget(pane);
+            let Some(live) = &self.live else { break };
+            let run = live.cut_with_app_until(
+                &view,
+                self.panes[pane].app_cap_milli,
+                self.panes[pane].tau_app_eff_milli,
+                Some(budget),
+                self.options,
+                &self.panes[pane].state,
+                0,
+                None,
+            );
+            changed |= Self::keep(&mut self.panes[pane], view, None, run, &mut self.next_handover_stamp);
+        }
+        changed
     }
 
     /// Pane `pane`'s list: the nodes its cut wants drawn, `(level, key)`, a partition of the

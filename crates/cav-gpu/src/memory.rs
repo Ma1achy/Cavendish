@@ -76,6 +76,12 @@ impl GpuLedger {
         }
     }
 
+    /// Snapshot of currently live GPU bytes across all nine [`GpuMemoryKind`]s, without allocating.
+    #[must_use]
+    pub fn snapshot_kinds(&self) -> [u64; 9] {
+        std::array::from_fn(|i| self.kinds[i].live_bytes.load(Ordering::Relaxed))
+    }
+
     /// Total live GPU bytes across all [`GpuMemoryKind`]s.
     #[must_use]
     pub fn live_bytes(&self) -> u64 {

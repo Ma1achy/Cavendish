@@ -1731,6 +1731,24 @@ impl Engine {
         }
     }
 
+    /// Moves pane `pane`'s camera without recording into the journal or undo history (for
+    /// scripted benchmarks and non-destructive previews).
+    pub fn preview_camera(&mut self, pane: usize, target: [f64; 3], yaw: f64, pitch: f64, distance: f64) {
+        if pane >= self.panes
+            || target.iter().any(|c| !c.is_finite())
+            || !(yaw.is_finite() && pitch.is_finite() && distance.is_finite() && distance > 0.0)
+        {
+            return;
+        }
+        let view = &mut self.views[pane];
+        view.target = target;
+        view.yaw = 180.0 - (180.0 - yaw).rem_euclid(360.0);
+        view.pitch = pitch.clamp(-90.0, 90.0);
+        view.distance = distance.clamp(DISTANCE_RANGE.0, DISTANCE_RANGE.1);
+        self.generation += 1;
+        self.refresh_lods();
+    }
+
     /// Arranges the figure as `next`, the views carried with their labels
     /// ([`ViewCommand::Mosaic`] says how). Every one of the [`MAX_PANES`] kept views goes on
     /// being kept, but those a copy displaces from the far end.

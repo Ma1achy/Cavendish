@@ -122,12 +122,40 @@ struct PaneHandover {
 
 #[path = "world/ao_mesh.rs"]
 pub mod ao_mesh;
+#[path = "world/mesh_wire.rs"]
+pub mod mesh_wire;
 #[cfg(not(target_arch = "wasm32"))]
 #[path = "world/mesher_native.rs"]
 mod mesher;
 #[cfg(target_arch = "wasm32")]
 #[path = "world/mesher_web.rs"]
 mod mesher;
+#[cfg(test)]
+#[path = "world/mesher_web.rs"]
+mod mesher_web_test;
+
+type SentBrickEntry = (Arc<Brick>, [bool; 6], bool, bool, u64);
+type ReadyBrickEntry = (Arc<Brick>, [bool; 6], bool, bool, u64, ChunkMeshData);
+
+pub(super) enum ChunkMeshData {
+    Mesh { mesh: Mesh, sway_bytes: Vec<u8> },
+    Packed { quads: Vec<[u32; 2]>, ao: bool },
+}
+
+pub(super) enum DoneEvent {
+    Ready {
+        item: (u8, ChunkKey),
+        cells: Arc<ChunkCells>,
+        around: [bool; 6],
+        data: ChunkMeshData,
+    },
+    #[allow(dead_code)]
+    Refused {
+        item: (u8, ChunkKey),
+        cells: Arc<ChunkCells>,
+        why: String,
+    },
+}
 
 #[cfg(not(target_arch = "wasm32"))]
 #[path = "world/auto_light_native.rs"]
@@ -1435,14 +1463,25 @@ pub fn greedy_mesh_chunk_into(
     slot: u16,
     out: &mut Mesh,
 ) {
+    let skirts =
+        std::array::from_fn(|face| mesh_wire::NeighbourSkirt::from_cells(neighbours[face], face, &[], false));
+    greedy_mesh_chunk_skirts_into(cells, &skirts, slot, out);
+}
+
+pub(crate) fn greedy_mesh_chunk_skirts_into(
+    cells: &ChunkCells,
+    skirts: &[mesh_wire::NeighbourSkirt; 6],
+    slot: u16,
+    out: &mut Mesh,
+) {
     out.vertices.clear();
     out.indices.clear();
     if cells.leaves.is_empty() {
         return;
     }
     let mut face_skip = 0u8;
-    for (face, nb) in neighbours.iter().enumerate() {
-        if nb.is_some_and(is_solid_chunk) {
+    for (face, skirt) in skirts.iter().enumerate() {
+        if skirt.is_solid() {
             face_skip |= 1u8 << face;
         }
     }
@@ -1505,45 +1544,9 @@ pub fn greedy_mesh_chunk_into(
         if occ_z_mask == 0 {
             return;
         }
-        for (face, nb) in neighbours.iter().enumerate() {
-            if !touch_rim[face] || (face_skip >> face) & 1 != 0 {
-                continue;
-            }
-            let Some(nb) = nb else { continue };
-            let axis = face / 2;
-            let layer = facing_layer(face);
-            for leaf in &nb.leaves {
-                let lo = cav_core::voxel::morton::decode(leaf.key);
-                let side = 1u32 << leaf.level;
-                if layer < lo[axis] || layer >= lo[axis] + side {
-                    continue;
-                }
-                match axis {
-                    0 => {
-                        let bit = if face == 0 { 1u64 } else { 1u64 << 33 };
-                        for z in lo[2]..(lo[2] + side).min(CHUNK_SIDE) {
-                            for y in lo[1]..(lo[1] + side).min(CHUNK_SIDE) {
-                                state.occ[(z + 1) as usize][(y + 1) as usize] |= bit;
-                            }
-                        }
-                    }
-                    1 => {
-                        let rim_y = if face == 2 { 0usize } else { 33 };
-                        let span_x = side.min(CHUNK_SIDE - lo[0]);
-                        let x_bits = (u64::MAX >> (64 - span_x)) << (lo[0] + 1);
-                        for z in lo[2]..(lo[2] + side).min(CHUNK_SIDE) {
-                            state.occ[(z + 1) as usize][rim_y] |= x_bits;
-                        }
-                    }
-                    _ => {
-                        let rim_z = if face == 4 { 0usize } else { 33 };
-                        let span_x = side.min(CHUNK_SIDE - lo[0]);
-                        let x_bits = (u64::MAX >> (64 - span_x)) << (lo[0] + 1);
-                        for y in lo[1]..(lo[1] + side).min(CHUNK_SIDE) {
-                            state.occ[rim_z][(y + 1) as usize] |= x_bits;
-                        }
-                    }
-                }
+        for (face, skirt) in skirts.iter().enumerate() {
+            if touch_rim[face] && (face_skip >> face) & 1 == 0 {
+                skirt.apply_total(&mut state.occ, face);
             }
         }
         let _ = mesh_from_occ::<true>(cells_buf, uniform_mat, occ_z_mask, face_skip, state, slot, out);
@@ -2079,9 +2082,22 @@ pub fn greedy_mesh_chunk_with_sway_into(
     out: &mut Mesh,
     sway_out: &mut Vec<u8>,
 ) {
+    let skirts =
+        std::array::from_fn(|face| mesh_wire::NeighbourSkirt::from_cells(neighbours[face], face, &[], false));
+    greedy_mesh_chunk_with_sway_skirts_into(cells, &skirts, slot, sway_grid, out, sway_out);
+}
+
+pub(crate) fn greedy_mesh_chunk_with_sway_skirts_into(
+    cells: &ChunkCells,
+    skirts: &[mesh_wire::NeighbourSkirt; 6],
+    slot: u16,
+    sway_grid: Option<&[u8]>,
+    out: &mut Mesh,
+    sway_out: &mut Vec<u8>,
+) {
     sway_out.clear();
     let Some(sway) = sway_grid else {
-        greedy_mesh_chunk_into(cells, neighbours, slot, out);
+        greedy_mesh_chunk_skirts_into(cells, skirts, slot, out);
         return;
     };
     assert!(sway.len() >= CHUNK_CELLS, "sway_grid must hold CHUNK_CELLS bytes");
@@ -2091,8 +2107,8 @@ pub fn greedy_mesh_chunk_with_sway_into(
         return;
     }
     let mut face_skip = 0u8;
-    for (face, nb) in neighbours.iter().enumerate() {
-        if nb.is_some_and(is_solid_chunk) {
+    for (face, skirt) in skirts.iter().enumerate() {
+        if skirt.is_solid() {
             face_skip |= 1u8 << face;
         }
     }
@@ -2179,45 +2195,9 @@ pub fn greedy_mesh_chunk_with_sway_into(
                 }
             }
         }
-        for (face, nb) in neighbours.iter().enumerate() {
-            if !touch_rim[face] || (face_skip >> face) & 1 != 0 {
-                continue;
-            }
-            let Some(nb) = nb else { continue };
-            let axis = face / 2;
-            let layer = facing_layer(face);
-            for leaf in &nb.leaves {
-                let lo = cav_core::voxel::morton::decode(leaf.key);
-                let side = 1u32 << leaf.level;
-                if layer < lo[axis] || layer >= lo[axis] + side {
-                    continue;
-                }
-                match axis {
-                    0 => {
-                        let bit = if face == 0 { 1u64 } else { 1u64 << 33 };
-                        for z in lo[2]..(lo[2] + side).min(CHUNK_SIDE) {
-                            for y in lo[1]..(lo[1] + side).min(CHUNK_SIDE) {
-                                state.occ[(z + 1) as usize][(y + 1) as usize] |= bit;
-                            }
-                        }
-                    }
-                    1 => {
-                        let rim_y = if face == 2 { 0usize } else { 33 };
-                        let span_x = side.min(CHUNK_SIDE - lo[0]);
-                        let x_bits = (u64::MAX >> (64 - span_x)) << (lo[0] + 1);
-                        for z in lo[2]..(lo[2] + side).min(CHUNK_SIDE) {
-                            state.occ[(z + 1) as usize][rim_y] |= x_bits;
-                        }
-                    }
-                    _ => {
-                        let rim_z = if face == 4 { 0usize } else { 33 };
-                        let span_x = side.min(CHUNK_SIDE - lo[0]);
-                        let x_bits = (u64::MAX >> (64 - span_x)) << (lo[0] + 1);
-                        for y in lo[1]..(lo[1] + side).min(CHUNK_SIDE) {
-                            state.occ[rim_z][(y + 1) as usize] |= x_bits;
-                        }
-                    }
-                }
+        for (face, skirt) in skirts.iter().enumerate() {
+            if touch_rim[face] && (face_skip >> face) & 1 == 0 {
+                skirt.apply_total(&mut state.occ, face);
             }
         }
         let _ = mesh_from_occ::<true>(cells_buf, None, occ_z_mask, face_skip, state, slot, out);
@@ -2273,6 +2253,8 @@ struct WorldSwayScratch {
     rigid_occ: Box<[[u64; 34]; 34]>,
     free_verts: Box<[[u64; 33]; 33]>,
     sway_grid: Box<[u8; CHUNK_CELLS]>,
+    sway_occ: Box<[[u32; 32]; 32]>,
+    prev_sway_z_mask: u32,
 }
 
 impl WorldSwayScratch {
@@ -2281,6 +2263,8 @@ impl WorldSwayScratch {
             rigid_occ: vec![[0u64; 34]; 34].into_boxed_slice().try_into().expect("34 rows"),
             free_verts: vec![[0u64; 33]; 33].into_boxed_slice().try_into().expect("33 rows"),
             sway_grid: vec![0u8; CHUNK_CELLS].into_boxed_slice().try_into().expect("CHUNK_CELLS"),
+            sway_occ: vec![[0u32; 32]; 32].into_boxed_slice().try_into().expect("32 rows"),
+            prev_sway_z_mask: 0,
         }
     }
 }
@@ -2301,21 +2285,51 @@ pub fn mesh_with_world_sway_into(
     sway_out: &mut Vec<u8>,
 ) {
     if cells.leaves.is_empty() || !palette_has_sway(&cells.palette, sway_kinds) {
+        let skirts = std::array::from_fn(|face| {
+            mesh_wire::NeighbourSkirt::from_cells(neighbours[face], face, &[], false)
+        });
+        mesh_with_world_sway_skirts_into(cells, &skirts, want_ao, sway_kinds, out, sway_out);
+        return;
+    }
+    let skirts = std::array::from_fn(|face| {
+        mesh_wire::NeighbourSkirt::from_cells(neighbours[face], face, sway_kinds, true)
+    });
+    mesh_with_world_sway_skirts_into(cells, &skirts, want_ao, sway_kinds, out, sway_out);
+}
+
+pub(crate) fn mesh_with_world_sway_skirts_into(
+    cells: &ChunkCells,
+    skirts: &[mesh_wire::NeighbourSkirt; 6],
+    want_ao: bool,
+    sway_kinds: &[SwayKind],
+    out: &mut Mesh,
+    sway_out: &mut Vec<u8>,
+) {
+    if cells.leaves.is_empty() || !palette_has_sway(&cells.palette, sway_kinds) {
         sway_out.clear();
         if want_ao {
-            ao_mesh::greedy_mesh_chunk_ao_into(cells, neighbours, 0, out);
+            ao_mesh::greedy_mesh_chunk_ao_with_sway_skirts_into(cells, skirts, 0, None, out, sway_out);
         } else {
-            greedy_mesh_chunk_into(cells, neighbours, 0, out);
+            greedy_mesh_chunk_skirts_into(cells, skirts, 0, out);
             out.ao = false;
         }
         return;
     }
     WORLD_SWAY_SCRATCH.with(|scratch_cell| {
         let mut sc = scratch_cell.borrow_mut();
-        let WorldSwayScratch { rigid_occ, free_verts, sway_grid } = &mut *sc;
+        let WorldSwayScratch { rigid_occ, free_verts, sway_grid, sway_occ, prev_sway_z_mask } = &mut *sc;
+        let mut prev = *prev_sway_z_mask;
+        while prev != 0 {
+            let z = prev.trailing_zeros() as usize;
+            prev &= prev - 1;
+            sway_occ[z].fill(0);
+            let base = z * 1024;
+            sway_grid[base..base + 1024].fill(0);
+        }
         rigid_occ.fill([0u64; 34]);
-        sway_grid.fill(0);
 
+        let mut sway_z_mask = 0u32;
+        let mut touch_sway_rim = [false; 6];
         for leaf in &cells.leaves {
             let mat = cells.palette.get(usize::from(leaf.material)).copied().unwrap_or(0);
             let kind = sway_kinds.get(usize::from(mat)).copied().unwrap_or(SwayKind::None);
@@ -2332,9 +2346,18 @@ pub fn mesh_with_world_sway_into(
                     }
                 }
             } else {
+                touch_sway_rim[0] |= cx == 0;
+                touch_sway_rim[1] |= cx + side == CHUNK_SIDE;
+                touch_sway_rim[2] |= cy == 0;
+                touch_sway_rim[3] |= cy + side == CHUNK_SIDE;
+                touch_sway_rim[4] |= cz == 0;
+                touch_sway_rim[5] |= cz + side == CHUNK_SIDE;
+                sway_z_mask |= (u32::MAX >> (32 - side)) << cz;
+                let sx_bits = (u32::MAX >> (32 - side)) << cx;
                 let k = kind.as_u8();
                 for z in cz..cz + side {
                     for y in cy..cy + side {
+                        sway_occ[z as usize][y as usize] |= sx_bits;
                         let base = cell_index([cx, y, z]);
                         sway_grid[base..base + side as usize].fill(k);
                     }
@@ -2342,51 +2365,16 @@ pub fn mesh_with_world_sway_into(
             }
         }
 
-        for (face, nb) in neighbours.iter().enumerate() {
-            let Some(nb) = nb else { continue };
-            let axis = face / 2;
-            let layer = facing_layer(face);
-            for leaf in &nb.leaves {
-                let mat = nb.palette.get(usize::from(leaf.material)).copied().unwrap_or(0);
-                let kind = sway_kinds.get(usize::from(mat)).copied().unwrap_or(SwayKind::None);
-                if kind != SwayKind::None {
-                    continue;
-                }
-                let lo = cav_core::voxel::morton::decode(leaf.key);
-                let side = 1u32 << leaf.level;
-                if layer < lo[axis] || layer >= lo[axis] + side {
-                    continue;
-                }
-                match axis {
-                    0 => {
-                        let bit = if face == 0 { 1u64 } else { 1u64 << 33 };
-                        for z in lo[2]..(lo[2] + side).min(CHUNK_SIDE) {
-                            for y in lo[1]..(lo[1] + side).min(CHUNK_SIDE) {
-                                rigid_occ[(z + 1) as usize][(y + 1) as usize] |= bit;
-                            }
-                        }
-                    }
-                    1 => {
-                        let rim_y = if face == 2 { 0usize } else { 33 };
-                        let span_x = side.min(CHUNK_SIDE - lo[0]);
-                        let x_bits = (u64::MAX >> (64 - span_x)) << (lo[0] + 1);
-                        for z in lo[2]..(lo[2] + side).min(CHUNK_SIDE) {
-                            rigid_occ[(z + 1) as usize][rim_y] |= x_bits;
-                        }
-                    }
-                    _ => {
-                        let rim_z = if face == 4 { 0usize } else { 33 };
-                        let span_x = side.min(CHUNK_SIDE - lo[0]);
-                        let x_bits = (u64::MAX >> (64 - span_x)) << (lo[0] + 1);
-                        for y in lo[1]..(lo[1] + side).min(CHUNK_SIDE) {
-                            rigid_occ[rim_z][(y + 1) as usize] |= x_bits;
-                        }
-                    }
-                }
+        for (face, skirt) in skirts.iter().enumerate() {
+            if touch_sway_rim[face] {
+                skirt.apply_rigid(rigid_occ, face);
             }
         }
 
-        for vz in 0..=32usize {
+        let mut vz_mask = u64::from(sway_z_mask) | (u64::from(sway_z_mask) << 1);
+        while vz_mask != 0 {
+            let vz = vz_mask.trailing_zeros() as usize;
+            vz_mask &= vz_mask - 1;
             for vy in 0..=32usize {
                 let pair = rigid_occ[vz][vy]
                     | rigid_occ[vz][vy + 1]
@@ -2397,38 +2385,47 @@ pub fn mesh_with_world_sway_into(
             }
         }
 
-        for z in 0..32usize {
+        let mut sz = sway_z_mask;
+        while sz != 0 {
+            let z = sz.trailing_zeros() as usize;
+            sz &= sz - 1;
             for y in 0..32usize {
+                let mut sx = sway_occ[z][y];
+                if sx == 0 {
+                    continue;
+                }
                 let row_free =
                     free_verts[z][y] & free_verts[z][y + 1] & free_verts[z + 1][y] & free_verts[z + 1][y + 1];
+                let two_free = (row_free & (row_free >> 1)) as u32;
                 let row_base = (z * 32 + y) * 32;
-                for x in 0..32usize {
+                while sx != 0 {
+                    let x = sx.trailing_zeros() as usize;
+                    sx &= sx - 1;
                     let k = sway_grid[row_base + x];
-                    if k != 0 {
-                        let all_free = k < 3 && (((row_free >> x) & 3) == 3);
-                        sway_grid[row_base + x] = if all_free { k | 0xF8 } else { k | 0x80 };
-                    }
+                    let all_free = k < 3 && (((two_free >> x) & 1) != 0);
+                    sway_grid[row_base + x] = if all_free { k | 0xF8 } else { k | 0x80 };
                 }
             }
         }
+        *prev_sway_z_mask = sway_z_mask;
 
         if want_ao {
-            ao_mesh::greedy_mesh_chunk_ao_with_sway_into(
+            ao_mesh::greedy_mesh_chunk_ao_with_sway_skirts_into(
                 cells,
-                neighbours,
+                skirts,
                 0,
                 Some(&sway_grid[..]),
                 out,
                 sway_out,
             );
         } else {
-            greedy_mesh_chunk_with_sway_into(cells, neighbours, 0, Some(&sway_grid[..]), out, sway_out);
+            greedy_mesh_chunk_with_sway_skirts_into(cells, skirts, 0, Some(&sway_grid[..]), out, sway_out);
             out.ao = false;
         }
 
         for (qi, quad) in out.vertices.as_chunks::<4>().0.iter().enumerate() {
             let s = sway_out[qi];
-            if s == 0 {
+            if s == 0 || (s & 0xF8) == 0xF8 {
                 continue;
             }
             let face = usize::from(quad[0].attributes[0]);
@@ -2489,6 +2486,57 @@ fn mesh_chunk_for_world(
     let mut sway = Vec::new();
     mesh_with_world_sway_into(cells, neighbours, want_ao, sway_kinds, &mut mesh, &mut sway);
     (mesh, sway)
+}
+
+pub(crate) fn mesh_chunk_for_world_with_skirts(
+    cells: &ChunkCells,
+    skirts: &[mesh_wire::NeighbourSkirt; 6],
+    want_ao: bool,
+    use_cell_ref: bool,
+    sway_kinds: &[SwayKind],
+    out: &mut Mesh,
+    sway_out: &mut Vec<u8>,
+) {
+    if use_cell_ref {
+        let layers: [Option<Vec<u8>>; 6] = std::array::from_fn(|face| {
+            if matches!(skirts[face], mesh_wire::NeighbourSkirt::Empty) {
+                return None;
+            }
+            let rows = skirts[face].total_rows();
+            let mut layer = vec![0u8; CHUNK_CELLS];
+            let axis = face / 2;
+            let near = facing_layer(face);
+            for (r_idx, &row) in rows.iter().enumerate() {
+                let mut b = row;
+                while b != 0 {
+                    let bit = b.trailing_zeros();
+                    b &= b - 1;
+                    let mut c = [0u32; 3];
+                    c[axis] = near;
+                    match axis {
+                        0 => {
+                            c[1] = bit;
+                            c[2] = r_idx as u32;
+                        }
+                        1 => {
+                            c[0] = bit;
+                            c[2] = r_idx as u32;
+                        }
+                        _ => {
+                            c[0] = bit;
+                            c[1] = r_idx as u32;
+                        }
+                    }
+                    layer[cell_index(c)] = 1;
+                }
+            }
+            Some(layer)
+        });
+        *out = greedy_mesh_by_cells(&cells.materials(), layers.each_ref().map(Option::as_deref), 0);
+        sway_out.clear();
+        return;
+    }
+    mesh_with_world_sway_skirts_into(cells, skirts, want_ao, sway_kinds, out, sway_out);
 }
 
 /// [`greedy_mesh`] as it was before TASK-S4-27, cell by cell: the reference its test holds it to.
@@ -3411,8 +3459,39 @@ fn to_mesh_with_sway<'f>(
     todo
 }
 
-type StagedChunk = (Arc<ChunkCells>, [bool; 6], Mesh, Vec<u8>);
-type ReadyChunk = (ChunkKey, Arc<ChunkCells>, [bool; 6], Mesh, Vec<u8>);
+type StagedChunk = (Arc<ChunkCells>, [bool; 6], ChunkMeshData);
+type ReadyChunk = (ChunkKey, Arc<ChunkCells>, [bool; 6], ChunkMeshData);
+
+impl ChunkMeshData {
+    fn quad_count(&self) -> u32 {
+        match self {
+            Self::Mesh { mesh, .. } => (mesh.indices.len() / 6) as u32,
+            Self::Packed { quads, .. } => quads.len() as u32,
+        }
+    }
+
+    fn vertex_count(&self) -> usize {
+        (self.quad_count() as usize) * 4
+    }
+
+    const fn ao(&self) -> bool {
+        match self {
+            Self::Mesh { mesh, .. } => mesh.ao,
+            Self::Packed { ao, .. } => *ao,
+        }
+    }
+}
+
+fn unpack_quads_to_mesh(quads: &[[u32; 2]], ao: bool, slot: u16) -> Mesh {
+    let mut vertices = Vec::with_capacity(quads.len() * 4);
+    let mut indices = Vec::with_capacity(quads.len() * 6);
+    for (qi, &q) in quads.iter().enumerate() {
+        let first = (qi * 4) as u32;
+        vertices.extend(unpack_quad(q, slot));
+        indices.extend([first, first + 1, first + 2, first, first + 2, first + 3]);
+    }
+    Mesh { vertices, indices, ao }
+}
 
 /// Computes the maximal subset of `staged` whose `then[f] == true` neighbours all lie in
 /// `ready_now ∪ promotable`, so background-meshed L0 waves commit atomically without ever drawing
@@ -3426,7 +3505,7 @@ fn promotable_staged_keys(
         let before = promotable.len();
         let snap = promotable.clone();
         promotable.retain(|key| {
-            let (_, then, _, _) = &staged[key];
+            let (_, then, _) = &staged[key];
             (0..6).all(|f| {
                 if !then[f] {
                     return true;
@@ -4709,6 +4788,15 @@ pub struct WorldGpu {
     /// For each in-flight background L0 job, which of its 6 neighbours were in `near_keys` when
     /// it was handed out (`gpu_a_mesh_made_from_old_neighbours_is_made_again`).
     sent_near: HashMap<ChunkKey, [bool; 6]>,
+    /// In-flight off-thread coarse brick (`level >= 1`) meshing metadata.
+    sent_bricks: HashMap<(u8, ChunkKey), SentBrickEntry>,
+    /// Completed off-thread coarse brick meshes awaiting upload in `ensure_coarse_brick`.
+    ready_bricks: HashMap<(u8, ChunkKey), ReadyBrickEntry>,
+    /// Chunks whose worker mesh failed or was refused, keyed by `ChunkKey` and `Arc` identity so
+    /// the frame loop never re-queues the same failing chunk indefinitely.
+    refused_meshes: HashMap<ChunkKey, Arc<ChunkCells>>,
+    /// Coarse bricks whose worker mesh failed or was refused, preventing infinite re-queueing.
+    refused_bricks: HashMap<(u8, ChunkKey), Arc<Brick>>,
     /// Completed background L0 meshes waiting for same-wave `then[f] == true` partners before
     /// promoting together to `meshes` / `empty`.
     staged: HashMap<ChunkKey, StagedChunk>,
@@ -5722,7 +5810,11 @@ impl WorldGpu {
         if !self.background {
             self.mesher = None;
             self.sent_near.clear();
+            self.sent_bricks.clear();
+            self.ready_bricks.clear();
             self.staged.clear();
+            self.refused_meshes.clear();
+            self.refused_bricks.clear();
         }
         if !self.background_auto_light {
             self.auto_light_job = None;
@@ -5861,6 +5953,10 @@ impl WorldGpu {
         self.empty.remove(&key);
         self.sent_near.remove(&key);
         self.staged.remove(&key);
+        self.refused_meshes.remove(&key);
+        if let Some(mesher) = &mut self.mesher {
+            mesher.cancel_stale((0, key), None);
+        }
     }
 
     /// Lets fallback cubic coarse brick `key` go: its slot and `QuadArena` block given back.
@@ -5871,6 +5967,12 @@ impl WorldGpu {
             if let Some(block) = brick.block {
                 self.quads.give(block);
             }
+        }
+        self.sent_bricks.remove(&key);
+        self.ready_bricks.remove(&key);
+        self.refused_bricks.remove(&key);
+        if let Some(mesher) = &mut self.mesher {
+            mesher.cancel_stale(key, None);
         }
     }
 
@@ -5892,6 +5994,12 @@ impl WorldGpu {
     #[must_use]
     pub fn counts(&self) -> [usize; 3] {
         [self.meshes.len(), self.bricks.len() + self.surfaces.len(), self.vertices]
+    }
+
+    /// Resident level-0 chunk meshes, coarse cubic bricks, smooth coarse surfaces, and level-0 vertices.
+    #[must_use]
+    pub fn counts_detailed(&self) -> [usize; 4] {
+        [self.meshes.len(), self.bricks.len(), self.surfaces.len(), self.vertices]
     }
 
     /// Resident GPU geometry arena bytes held for currently uploaded level-0 chunks (`QuadArena`),
@@ -5959,7 +6067,7 @@ impl WorldGpu {
         let notes_bytes = self.notes.capacity() * size_of::<String>()
             + self.notes.iter().map(String::capacity).sum::<usize>();
         let mesher_bytes =
-            self.mesher.as_ref().map_or(0, |m| hashset_heap_bytes::<ChunkKey>(m.in_flight.capacity()));
+            self.mesher.as_ref().map_or(0, |m| hashset_heap_bytes::<(u8, ChunkKey)>(m.in_flight.capacity()));
         let handovers_bytes = btreemap_heap_bytes::<u64, PaneHandover>(self.handovers.len())
             + self.handovers.values().map(|p| p.handover.resident_bytes()).sum::<usize>();
         hashmap_heap_bytes::<ChunkKey, GpuMesh>(self.meshes.capacity())
@@ -6998,6 +7106,23 @@ impl WorldGpu {
         )
     }
 
+    fn handle_brick_ready(&mut self, item: (u8, ChunkKey), then: [bool; 6], data: ChunkMeshData) {
+        if let Some((brick, sent_around, smear, cell_ref, sway_hash)) = self.sent_bricks.remove(&item)
+            && sent_around == then
+        {
+            self.ready_bricks.insert(item, (brick, then, smear, cell_ref, sway_hash, data));
+        }
+    }
+
+    fn handle_brick_refused(&mut self, item: (u8, ChunkKey), why: String, refused_notes: &mut Vec<String>) {
+        if let Some((brick, ..)) = self.sent_bricks.remove(&item)
+            && !self.refused_bricks.get(&item).is_some_and(|b| Arc::ptr_eq(b, &brick))
+        {
+            self.refused_bricks.insert(item, brick);
+            refused_notes.push(why);
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn prepare_handover_with_hiz(
         &mut self,
@@ -7221,31 +7346,67 @@ impl WorldGpu {
                 })
             };
             let mut ready_now = ready_l0_keys(&near, &self.meshes, &self.empty);
+            self.refused_meshes.retain(|k, c| near_now.get(k).is_some_and(|cur| Arc::ptr_eq(c, cur)));
+            let mut refused_notes: Vec<String> = Vec::new();
             {
+                let events = {
+                    let mesher = self.mesher.get_or_insert_with(|| mesher::Mesher::new(threads));
+                    mesher.done()
+                };
+                for event in events {
+                    match event {
+                        DoneEvent::Ready { item: (0, key), cells, around: then, data } => {
+                            let was_near = self.sent_near.remove(&key);
+                            if accept_stale {
+                                ready_now.insert(key);
+                                ready.push((key, cells, then, data));
+                                continue;
+                            }
+                            if was_near.is_none() {
+                                continue;
+                            }
+                            if near_now.get(&key).is_some_and(|c| Arc::ptr_eq(c, &cells)) {
+                                ready_now.insert(key);
+                                ready.push((key, cells, then, data));
+                            }
+                        }
+                        DoneEvent::Ready { item: (lvl, key), around: then, data, .. } => {
+                            self.handle_brick_ready((lvl, key), then, data);
+                        }
+                        DoneEvent::Refused { item: (0, key), cells, why } => {
+                            self.sent_near.remove(&key);
+                            if !self.refused_meshes.get(&key).is_some_and(|c| Arc::ptr_eq(c, &cells)) {
+                                self.refused_meshes.insert(key, cells);
+                                refused_notes.push(why);
+                            }
+                        }
+                        DoneEvent::Refused { item: (lvl, key), why, .. } => {
+                            self.handle_brick_refused((lvl, key), why, &mut refused_notes);
+                        }
+                    }
+                }
                 let mesher = self.mesher.get_or_insert_with(|| mesher::Mesher::new(threads));
-                for (key, cells, then, mesh, sway_bytes) in mesher.done() {
-                    let was_near = self.sent_near.remove(&key);
-                    if accept_stale {
-                        ready_now.insert(key);
-                        ready.push((key, cells, then, mesh, sway_bytes));
-                        continue;
+                if !accept_stale {
+                    let stale_sent: Vec<ChunkKey> =
+                        self.sent_near.keys().copied().filter(|k| !near_now.contains_key(k)).collect();
+                    for k in stale_sent {
+                        self.sent_near.remove(&k);
+                        mesher.cancel_stale((0, k), None);
                     }
-                    if was_near.is_none() {
-                        continue;
-                    }
-                    if near_now.get(&key).is_some_and(|c| Arc::ptr_eq(c, &cells)) {
-                        ready_now.insert(key);
-                        ready.push((key, cells, then, mesh, sway_bytes));
-                    }
+                }
+            }
+            for why in refused_notes {
+                if !self.notes.contains(&why) {
+                    self.notes.push(why);
                 }
             }
             let taken: HashSet<ChunkKey> = ready.iter().map(|r| r.0).collect();
             if !ready.is_empty() {
-                let verts: u64 = ready.iter().map(|r| r.3.vertices.len() as u64).sum();
+                let verts: u64 = ready.iter().map(|r| r.3.vertex_count() as u64).sum();
                 cav_prof::count!(work, "mesh.chunks_meshed", ready.len() as u64);
                 cav_prof::count!(work, "mesh.vertices", verts);
                 self.meshed += ready.len() as u64;
-                for (key, cells, now, mesh, sway_bytes) in ready {
+                for (key, cells, now, data) in ready {
                     let sway_hash = sway_hash_for_palette(&cells.palette, &sway_kinds);
                     uploaded_bytes += self.upload_l0_mesh(
                         gpu,
@@ -7255,8 +7416,7 @@ impl WorldGpu {
                         key,
                         &cells,
                         now,
-                        mesh,
-                        &sway_bytes,
+                        data,
                         sway_hash,
                         &glow_mask,
                     );
@@ -7264,10 +7424,13 @@ impl WorldGpu {
             }
             let mesher = self.mesher.get_or_insert_with(|| mesher::Mesher::new(threads));
             if self.full.is_none() {
-                let in_flight_cap = mesher::IN_FLIGHT_PER_THREAD * threads;
+                let in_flight_cap = mesher::IN_FLIGHT_PER_THREAD * mesher.workers();
                 let mut will_send: Vec<(ChunkKey, &Arc<ChunkCells>)> = Vec::new();
                 for (_, _, key, cells) in &todo {
-                    if taken.contains(key) || mesher.in_flight.contains(key) {
+                    if taken.contains(key)
+                        || mesher.in_flight.contains(&(0, *key))
+                        || self.refused_meshes.get(key).is_some_and(|c| Arc::ptr_eq(c, cells))
+                    {
                         continue;
                     }
                     if mesher.in_flight.len() + will_send.len() >= in_flight_cap {
@@ -7280,19 +7443,38 @@ impl WorldGpu {
                 for (key, cells) in will_send {
                     let now = around_l0(frame, &wave_occluders, key, buried_drawn, cull_undrawn);
                     let neighbours = neighbours_of_with(&wave_occluders, key);
+                    let need_rigid = !use_cell_ref && palette_has_sway(&cells.palette, &sway_kinds);
+                    let skirts = std::array::from_fn(|face| {
+                        mesh_wire::NeighbourSkirt::from_cells(
+                            neighbours[face].as_deref(),
+                            face,
+                            &sway_kinds,
+                            need_rigid,
+                        )
+                    });
                     self.sent_near.insert(key, near_flags_of(key));
                     mesher.send(
-                        key,
+                        (0, key),
                         Arc::clone(cells),
-                        neighbours,
+                        skirts,
                         now,
                         want_ao,
+                        use_cell_ref,
+                        !per_chunk,
                         Arc::clone(&sway_kinds),
                         cav_prof::context(),
                     );
                 }
             }
-            skipped = todo.iter().filter(|t| !taken.contains(&t.2)).count() + mesher.in_flight.len();
+            let l0_in_flight = mesher.in_flight.iter().filter(|k| k.0 == 0).count();
+            skipped = todo
+                .iter()
+                .filter(|t| {
+                    !taken.contains(&t.2)
+                        && !self.refused_meshes.get(&t.2).is_some_and(|c| Arc::ptr_eq(c, t.3))
+                })
+                .count()
+                + l0_in_flight;
         } else {
             if !effective_complete && todo.len() > most {
                 skipped = todo.len() - most;
@@ -7350,12 +7532,12 @@ impl WorldGpu {
                 for ((_, _, key, cells), (mesh, sway_bytes)) in part.iter().zip(part_meshes) {
                     part_verts += mesh.vertices.len() as u64;
                     let now = around_l0(frame, occ_ref, *key, buried_drawn, cull_undrawn);
-                    part_ready.push((*key, Arc::clone(cells), now, mesh, sway_bytes));
+                    part_ready.push((*key, Arc::clone(cells), now, ChunkMeshData::Mesh { mesh, sway_bytes }));
                 }
                 cav_prof::count!(work, "mesh.chunks_meshed", part_ready.len() as u64);
                 cav_prof::count!(work, "mesh.vertices", part_verts);
                 self.meshed += part_ready.len() as u64;
-                for (key, cells, now, mesh, sway_bytes) in part_ready {
+                for (key, cells, now, data) in part_ready {
                     let sway_hash = sway_hash_for_palette(&cells.palette, &sway_kinds);
                     uploaded_bytes += self.upload_l0_mesh(
                         gpu,
@@ -7365,8 +7547,7 @@ impl WorldGpu {
                         key,
                         &cells,
                         now,
-                        mesh,
-                        &sway_bytes,
+                        data,
                         sway_hash,
                         &glow_mask,
                     );
@@ -7535,6 +7716,7 @@ impl WorldGpu {
                         want_ao,
                         deadline,
                         true,
+                        off_frame,
                     );
                     uploaded_bytes += bytes;
                     deferred |= was_deferred;
@@ -7706,8 +7888,7 @@ impl WorldGpu {
                             key,
                             &cells,
                             desired,
-                            mesh,
-                            &sway_bytes,
+                            ChunkMeshData::Mesh { mesh, sway_bytes },
                             sway_hash,
                             &glow_mask,
                         );
@@ -7744,6 +7925,7 @@ impl WorldGpu {
                             stream_id,
                             want_ao,
                             deadline,
+                            false,
                             false,
                         );
                         uploaded_bytes += bytes;
@@ -8175,8 +8357,7 @@ impl WorldGpu {
         key: ChunkKey,
         cells: &Arc<ChunkCells>,
         now: [bool; 6],
-        mut mesh: Mesh,
-        sway_bytes: &[u8],
+        data: ChunkMeshData,
         sway_hash: u64,
         mesh_glow_mask: &[u64; 4],
     ) -> u64
@@ -8189,7 +8370,8 @@ impl WorldGpu {
         if let Some(old) = &old {
             self.vertices -= old.vertex_count;
         }
-        if mesh.indices.is_empty() {
+        let quads = data.quad_count();
+        if quads == 0 {
             if let Some(old) = old {
                 self.free_meshes.push(old.slot);
                 if let Some(block) = old.block {
@@ -8200,7 +8382,9 @@ impl WorldGpu {
             return 0;
         }
         self.empty.remove(&key);
-        let reached = if self.vertices + mesh.vertices.len() > self.caps.vertices {
+        let vertex_count = (quads as usize) * 4;
+        let index_count = quads * 6;
+        let reached = if self.vertices + vertex_count > self.caps.vertices {
             Some(format!(
                 "near field vertices: meshes past {} vertices are not drawn (the nearest are)",
                 self.caps.vertices
@@ -8228,7 +8412,6 @@ impl WorldGpu {
             }
             return 0;
         }
-        let quads = (mesh.indices.len() / 6) as u32;
         let old_block = old.as_ref().and_then(|o| o.block);
         let block = if self.per_chunk_draw {
             if let Some(b) = old_block {
@@ -8281,27 +8464,50 @@ impl WorldGpu {
             Some(old) => old.slot,
             None => self.free_meshes.pop().expect("a free slot, checked above"),
         };
-        let mut packed_cache = if block.is_some() || palette_has_glow(&cells.palette, mesh_glow_mask) {
-            Some(pack_quads_with_sway(&mesh, sway_bytes))
-        } else {
-            None
+        let ao = data.ao();
+        let has_glow = palette_has_glow(&cells.palette, mesh_glow_mask);
+        let (buffers, packed_cache) = match data {
+            ChunkMeshData::Packed { quads: packed, ao } => {
+                if self.per_chunk_draw {
+                    let mut mesh = unpack_quads_to_mesh(&packed, ao, slot as u16);
+                    let bufs = make_buffers(&mut mesh, slot);
+                    uploaded_bytes += (mesh.vertices.len() * size_of::<ChunkVertex>()
+                        + mesh.indices.len() * size_of::<u32>()) as u64;
+                    (Some(bufs), has_glow.then_some(packed))
+                } else {
+                    (None, (block.is_some() || has_glow).then_some(packed))
+                }
+            }
+            ChunkMeshData::Mesh { mut mesh, sway_bytes } => {
+                let packed = if block.is_some() || has_glow {
+                    Some(pack_quads_with_sway(&mesh, &sway_bytes))
+                } else {
+                    None
+                };
+                let bufs = self.per_chunk_draw.then(|| make_buffers(&mut mesh, slot));
+                if bufs.is_some() {
+                    uploaded_bytes += (mesh.vertices.len() * size_of::<ChunkVertex>()
+                        + mesh.indices.len() * size_of::<u32>()) as u64;
+                }
+                (bufs, packed)
+            }
         };
-        let buffers = self.per_chunk_draw.then(|| make_buffers(&mut mesh, slot));
-        if buffers.is_some() {
-            uploaded_bytes += (mesh.vertices.len() * size_of::<ChunkVertex>()
-                + mesh.indices.len() * size_of::<u32>()) as u64;
-        }
-        if let Some((at, _)) = block {
-            let packed = packed_cache.get_or_insert_with(|| pack_quads_with_sway(&mesh, sway_bytes));
+        if let Some((at, _)) = block
+            && let Some(packed) = packed_cache.as_deref()
+        {
             let quad_bytes: &[u8] = bytemuck::cast_slice(packed);
             uploaded_bytes += quad_bytes.len() as u64;
             crate::tracked::write_buffer(gpu, arena, u64::from(at) * 8, quad_bytes);
         }
-        let glow_quads = packed_cache
-            .as_deref()
-            .map(|p| extract_glow_quads_from_packed(p, mesh_glow_mask))
-            .unwrap_or_default();
-        self.vertices += mesh.vertices.len();
+        let glow_quads = if has_glow {
+            packed_cache
+                .as_deref()
+                .map(|p| extract_glow_quads_from_packed(p, mesh_glow_mask))
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+        self.vertices += vertex_count;
         self.meshes.insert(
             key,
             GpuMesh {
@@ -8309,16 +8515,160 @@ impl WorldGpu {
                 buffers,
                 block,
                 quads,
-                count: mesh.indices.len() as u32,
-                vertex_count: mesh.vertices.len(),
+                count: index_count,
+                vertex_count,
                 source: Arc::clone(cells),
                 around: now,
-                ao: mesh.ao,
+                ao,
                 sway_hash,
                 glow_mask: *mesh_glow_mask,
                 glow_quads,
             },
         );
+        uploaded_bytes
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn upload_brick_data<F>(
+        &mut self,
+        gpu: &Gpu,
+        arena: &wgpu::Buffer,
+        arena_room: u32,
+        frame: &WorldFrame,
+        make_buffers: &F,
+        key: (u8, ChunkKey),
+        src_brick: Arc<Brick>,
+        around_now: [bool; 6],
+        smear: bool,
+        use_cell_ref: bool,
+        want_sway: u64,
+        data: ChunkMeshData,
+    ) -> u64
+    where
+        F: Fn(&mut Mesh, u32) -> (crate::tracked::TrackedBuffer, crate::tracked::TrackedBuffer),
+    {
+        let per_chunk = self.per_chunk_draw;
+        let Some((slot, old_block)) = self.bricks.get(&key).map(|gb| (gb.slot, gb.block)) else {
+            return 0;
+        };
+        let quads = data.quad_count();
+        let data_ao = data.ao();
+        if quads == 0 {
+            if let Some(old_b) = old_block {
+                self.quads.give(old_b);
+            }
+            if let Some(gb) = self.bricks.get_mut(&key) {
+                gb.buffers = None;
+                gb.block = None;
+                gb.quads = 0;
+                gb.count = 0;
+                gb.source = src_brick;
+                gb.around = around_now;
+                gb.smeared = smear;
+                gb.cell_ref = use_cell_ref;
+                gb.per_chunk = per_chunk;
+                gb.ao = data_ao;
+                gb.sway_hash = want_sway;
+            }
+            return 0;
+        }
+        let block = if per_chunk {
+            if let Some(old_b) = old_block {
+                self.quads.give(old_b);
+            }
+            None
+        } else {
+            let mut got = self.quads.take(quads, arena_room);
+            let mut old_given = false;
+            if got.is_none()
+                && let Some(b) = old_block
+            {
+                self.quads.give(b);
+                old_given = true;
+                got = self.quads.take(quads, arena_room);
+                if got.is_none() {
+                    let again = self.quads.take_exact(b);
+                    debug_assert!(again, "the old coarse block is taken back");
+                    old_given = false;
+                }
+            }
+            match got {
+                Some(block) => {
+                    if !old_given && let Some(b) = old_block {
+                        self.quads.give(b);
+                    }
+                    Some(block)
+                }
+                None => {
+                    let note = format!(
+                        "far field quads: the world's quad buffer is full ({arena_room} quads); bricks past it are not drawn"
+                    );
+                    if !self.notes.contains(&note) {
+                        self.notes.push(note);
+                    }
+                    return 0;
+                }
+            }
+        };
+        let mut uploaded_bytes = 0u64;
+        let brick_glow_mask = glow_mask_of(&frame.glow);
+        let has_glow = palette_has_glow(&src_brick.cells.palette, &brick_glow_mask);
+        let (buffers, packed_cache) = match data {
+            ChunkMeshData::Packed { quads: packed, ao } => {
+                if per_chunk {
+                    let mut mesh = unpack_quads_to_mesh(&packed, ao, slot as u16);
+                    let bufs = make_buffers(&mut mesh, slot);
+                    uploaded_bytes += (mesh.vertices.len() * size_of::<ChunkVertex>()
+                        + mesh.indices.len() * size_of::<u32>()) as u64;
+                    (Some(bufs), has_glow.then_some(packed))
+                } else {
+                    (None, (block.is_some() || has_glow).then_some(packed))
+                }
+            }
+            ChunkMeshData::Mesh { mut mesh, sway_bytes } => {
+                let packed = if block.is_some() || has_glow {
+                    Some(pack_quads_with_sway(&mesh, &sway_bytes))
+                } else {
+                    None
+                };
+                let bufs = per_chunk.then(|| make_buffers(&mut mesh, slot));
+                if bufs.is_some() {
+                    uploaded_bytes += (mesh.vertices.len() * size_of::<ChunkVertex>()
+                        + mesh.indices.len() * size_of::<u32>()) as u64;
+                }
+                (bufs, packed)
+            }
+        };
+        if let Some((at, _)) = block
+            && let Some(packed) = packed_cache.as_deref()
+        {
+            let quad_bytes: &[u8] = bytemuck::cast_slice(packed);
+            uploaded_bytes += quad_bytes.len() as u64;
+            crate::tracked::write_buffer(gpu, arena, u64::from(at) * 8, quad_bytes);
+        }
+        let glow_quads = if has_glow {
+            packed_cache
+                .as_deref()
+                .map(|p| extract_glow_quads_from_packed(p, &brick_glow_mask))
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+        if let Some(gb) = self.bricks.get_mut(&key) {
+            gb.buffers = buffers;
+            gb.block = block;
+            gb.quads = quads;
+            gb.count = quads * 6;
+            gb.source = src_brick;
+            gb.around = around_now;
+            gb.smeared = smear;
+            gb.cell_ref = use_cell_ref;
+            gb.per_chunk = per_chunk;
+            gb.ao = data_ao;
+            gb.sway_hash = want_sway;
+            gb.glow_mask = brick_glow_mask;
+            gb.glow_quads = glow_quads;
+        }
         uploaded_bytes
     }
 
@@ -8333,12 +8683,13 @@ impl WorldGpu {
         make_buffers: &F,
         coarse_mesh_buf: &mut Mesh,
         coarse_sway_bytes: &mut Vec<u8>,
-        sway_kinds: &[SwayKind],
+        sway_kinds: &Arc<[SwayKind]>,
         key: (u8, ChunkKey),
         stream_id: u64,
         want_ao: bool,
         deadline: Option<(web_time::Instant, f64)>,
         allow_defer_unmeshed: bool,
+        off_frame: bool,
     ) -> (u64, bool)
     where
         F: Fn(&mut Mesh, u32) -> (crate::tracked::TrackedBuffer, crate::tracked::TrackedBuffer),
@@ -8392,7 +8743,93 @@ impl WorldGpu {
         if up_to_date {
             return (0, false);
         }
-        self.seal_cache_epoch = self.seal_cache_epoch.wrapping_add(1);
+        if let Some((r_brick, r_around, r_smear, r_cell_ref, r_sway_hash, data)) =
+            self.ready_bricks.remove(&key)
+            && Arc::ptr_eq(&r_brick, &src_brick)
+            && r_around == around_now
+            && r_smear == smear
+            && r_cell_ref == use_cell_ref
+            && r_sway_hash == want_sway
+            && (data.ao() || !want_ao)
+        {
+            self.seal_cache_epoch = self.seal_cache_epoch.wrapping_add(1);
+            let bytes = self.upload_brick_data(
+                gpu,
+                arena,
+                arena_room,
+                frame,
+                make_buffers,
+                key,
+                src_brick,
+                around_now,
+                smear,
+                use_cell_ref,
+                want_sway,
+                data,
+            );
+            return (bytes, false);
+        }
+        let unmeshed = self.bricks.get(&key).is_some_and(|gb| gb.count == u32::MAX);
+        if off_frame && allow_defer_unmeshed && unmeshed {
+            if self.refused_bricks.get(&key).is_some_and(|b| Arc::ptr_eq(b, &src_brick)) {
+                return (0, false);
+            }
+            let nb_bricks: [Option<Arc<Brick>>; 6] = std::array::from_fn(|face| {
+                if !around_now[face] {
+                    return None;
+                }
+                let d = AROUND[face];
+                let nb = (
+                    key.0,
+                    ChunkKey::new(
+                        key.1.x + i64::from(d[0]),
+                        key.1.y + i64::from(d[1]),
+                        key.1.z + i64::from(d[2]),
+                    ),
+                );
+                brick_source(&self.bricks, &nb)
+            });
+            if let Some(mesher) = self.mesher.as_mut() {
+                let in_flight_cap = mesher::IN_FLIGHT_PER_THREAD * mesher.workers();
+                if !mesher.in_flight.contains(&key) && mesher.in_flight.len() < in_flight_cap {
+                    let own_cells: Arc<ChunkCells> = Arc::new(if smear {
+                        src_brick.smeared_subblock_cells()
+                    } else {
+                        src_brick.effective_cells().into_owned()
+                    });
+                    let need_rigid = !use_cell_ref && palette_has_sway(&own_cells.palette, sway_kinds);
+                    let skirts = std::array::from_fn(|face| {
+                        let nb_cells = nb_bricks[face].as_deref().map(|b| {
+                            if smear {
+                                std::borrow::Cow::Owned(b.smeared_subblock_cells())
+                            } else {
+                                b.effective_cells()
+                            }
+                        });
+                        mesh_wire::NeighbourSkirt::from_cells(
+                            nb_cells.as_deref(),
+                            face,
+                            sway_kinds,
+                            need_rigid,
+                        )
+                    });
+                    self.sent_bricks
+                        .insert(key, (Arc::clone(&src_brick), around_now, smear, use_cell_ref, want_sway));
+                    mesher.send(
+                        key,
+                        own_cells,
+                        skirts,
+                        around_now,
+                        want_ao,
+                        use_cell_ref,
+                        !per_chunk,
+                        Arc::clone(sway_kinds),
+                        cav_prof::context(),
+                    );
+                }
+                return (0, true);
+            }
+        }
         let safe_to_defer = self.bricks.get(&key).is_some_and(|gb| {
             (allow_defer_unmeshed && gb.count == u32::MAX)
                 || (gb.count != u32::MAX
@@ -8403,6 +8840,7 @@ impl WorldGpu {
         {
             return (0, true);
         }
+        self.seal_cache_epoch = self.seal_cache_epoch.wrapping_add(1);
         let nb_bricks: [Option<Arc<Brick>>; 6] = std::array::from_fn(|face| {
             if !around_now[face] {
                 return None;
@@ -9016,7 +9454,6 @@ impl WorldGpu {
         let mut ready: Vec<ReadyChunk> = Vec::new();
         if off_frame {
             let threads = cav_sim::read::threads().max(1);
-            let mesher = self.mesher.get_or_insert_with(|| mesher::Mesher::new(threads));
             let near_now: HashMap<ChunkKey, &Arc<ChunkCells>> = near.iter().map(|(k, c)| (*k, *c)).collect();
             let near_flags_of = |k: ChunkKey| -> [bool; 6] {
                 AROUND.map(|d| {
@@ -9027,31 +9464,67 @@ impl WorldGpu {
                     ))
                 })
             };
-            for (key, cells, then, mesh, sway_bytes) in mesher.done() {
-                let was_near = self.sent_near.remove(&key);
-                if accept_stale {
-                    ready_now.insert(key);
-                    ready.push((key, cells, then, mesh, sway_bytes));
-                    continue;
-                }
-                let Some(was_near) = was_near else { continue };
-                let current = near_now.get(&key).is_some_and(|c| Arc::ptr_eq(c, &cells));
-                if !current {
-                    continue;
-                }
-                let now_near = near_flags_of(key);
-                let culled_gone = (0..6).any(|f| then[f] && !now_near[f]);
-                let arrived_since_send = (0..6).any(|f| !was_near[f] && now_near[f]);
-                if !culled_gone && !arrived_since_send {
-                    self.staged.insert(key, (cells, then, mesh, sway_bytes));
+            self.refused_meshes.retain(|k, c| near_now.get(k).is_some_and(|cur| Arc::ptr_eq(c, cur)));
+            let mut refused_notes: Vec<String> = Vec::new();
+            let events = {
+                let mesher = self.mesher.get_or_insert_with(|| mesher::Mesher::new(threads));
+                mesher.done()
+            };
+            for event in events {
+                match event {
+                    DoneEvent::Ready { item: (0, key), cells, around: then, data } => {
+                        let was_near = self.sent_near.remove(&key);
+                        if accept_stale {
+                            ready_now.insert(key);
+                            ready.push((key, cells, then, data));
+                            continue;
+                        }
+                        let Some(was_near) = was_near else { continue };
+                        let current = near_now.get(&key).is_some_and(|c| Arc::ptr_eq(c, &cells));
+                        if !current {
+                            continue;
+                        }
+                        let now_near = near_flags_of(key);
+                        let culled_gone = (0..6).any(|f| then[f] && !now_near[f]);
+                        let arrived_since_send = (0..6).any(|f| !was_near[f] && now_near[f]);
+                        if !culled_gone && !arrived_since_send {
+                            self.staged.insert(key, (cells, then, data));
+                        }
+                    }
+                    DoneEvent::Ready { item: (lvl, key), around: then, data, .. } => {
+                        self.handle_brick_ready((lvl, key), then, data);
+                    }
+                    DoneEvent::Refused { item: (0, key), cells, why } => {
+                        self.sent_near.remove(&key);
+                        if !self.refused_meshes.get(&key).is_some_and(|c| Arc::ptr_eq(c, &cells)) {
+                            self.refused_meshes.insert(key, cells);
+                            refused_notes.push(why);
+                        }
+                    }
+                    DoneEvent::Refused { item: (lvl, key), why, .. } => {
+                        self.handle_brick_refused((lvl, key), why, &mut refused_notes);
+                    }
                 }
             }
-            self.staged
-                .retain(|key, (cells, _, _, _)| near_now.get(key).is_some_and(|c| Arc::ptr_eq(c, cells)));
+            for why in refused_notes {
+                if !self.notes.contains(&why) {
+                    self.notes.push(why);
+                }
+            }
+            let mesher = self.mesher.get_or_insert_with(|| mesher::Mesher::new(threads));
+            if !accept_stale {
+                let stale_sent: Vec<ChunkKey> =
+                    self.sent_near.keys().copied().filter(|k| !near_now.contains_key(k)).collect();
+                for k in stale_sent {
+                    self.sent_near.remove(&k);
+                    mesher.cancel_stale((0, k), None);
+                }
+            }
+            self.staged.retain(|key, (cells, _, _)| near_now.get(key).is_some_and(|c| Arc::ptr_eq(c, cells)));
             loop {
                 let before = self.staged.len();
                 let staged_keys: HashSet<ChunkKey> = self.staged.keys().copied().collect();
-                self.staged.retain(|key, (_, then, _, _)| {
+                self.staged.retain(|key, (_, then, _)| {
                     (0..6).all(|f| {
                         if !then[f] {
                             return true;
@@ -9065,7 +9538,7 @@ impl WorldGpu {
                         near_keys.contains(&nb)
                             && (ready_now.contains(&nb)
                                 || staged_keys.contains(&nb)
-                                || mesher.in_flight.contains(&nb))
+                                || mesher.in_flight.contains(&(0, nb)))
                     })
                 });
                 if self.staged.len() == before {
@@ -9073,9 +9546,9 @@ impl WorldGpu {
                 }
             }
             for key in promotable_staged_keys(&self.staged, &ready_now) {
-                if let Some((cells, then, mesh, sway_bytes)) = self.staged.remove(&key) {
+                if let Some((cells, then, data)) = self.staged.remove(&key) {
                     ready_now.insert(key);
-                    ready.push((key, cells, then, mesh, sway_bytes));
+                    ready.push((key, cells, then, data));
                 }
             }
             // Synchronously seal any already-drawn L0 chunk whose cells changed or whose neighbour
@@ -9106,7 +9579,7 @@ impl WorldGpu {
                 for (key, cells) in sync_unsealed {
                     let now = around_l0(frame, &ready_now, key, buried_drawn, cull_undrawn);
                     let (mesh, sway_bytes) = mesh_of_with(&ready_now, key, cells);
-                    ready.push((key, Arc::clone(cells), now, mesh, sway_bytes));
+                    ready.push((key, Arc::clone(cells), now, ChunkMeshData::Mesh { mesh, sway_bytes }));
                 }
             }
             // Refresh `todo` against updated `ready_now` so newly-arrived neighbours trigger
@@ -9126,10 +9599,14 @@ impl WorldGpu {
                 );
             }
             let taken: HashSet<ChunkKey> = ready.iter().map(|r| r.0).collect();
-            let in_flight_cap = mesher::IN_FLIGHT_PER_THREAD * threads;
+            let in_flight_cap = mesher::IN_FLIGHT_PER_THREAD * mesher.workers();
             let mut will_send: Vec<(ChunkKey, &Arc<ChunkCells>)> = Vec::new();
             for (_, _, key, cells) in &todo {
-                if taken.contains(key) || self.staged.contains_key(key) || mesher.in_flight.contains(key) {
+                if taken.contains(key)
+                    || self.staged.contains_key(key)
+                    || mesher.in_flight.contains(&(0, *key))
+                    || self.refused_meshes.get(key).is_some_and(|c| Arc::ptr_eq(c, cells))
+                {
                     continue;
                 }
                 if mesher.in_flight.len() + will_send.len() >= in_flight_cap {
@@ -9147,18 +9624,35 @@ impl WorldGpu {
             for (key, cells) in will_send {
                 let now = around_l0(frame, &wave_occluders, key, buried_drawn, cull_undrawn);
                 let neighbours = neighbours_of_with(&wave_occluders, key);
+                let need_rigid = !use_cell_ref && palette_has_sway(&cells.palette, &sway_kinds);
+                let skirts = std::array::from_fn(|face| {
+                    mesh_wire::NeighbourSkirt::from_cells(
+                        neighbours[face].as_deref(),
+                        face,
+                        &sway_kinds,
+                        need_rigid,
+                    )
+                });
                 self.sent_near.insert(key, near_flags_of(key));
                 mesher.send(
-                    key,
+                    (0, key),
                     Arc::clone(cells),
-                    neighbours,
+                    skirts,
                     now,
                     want_ao,
+                    use_cell_ref,
+                    !self.per_chunk_draw,
                     Arc::clone(&sway_kinds),
                     cav_prof::context(),
                 );
             }
-            skipped = todo.iter().filter(|t| !taken.contains(&t.2)).count()
+            skipped = todo
+                .iter()
+                .filter(|t| {
+                    !taken.contains(&t.2)
+                        && !self.refused_meshes.get(&t.2).is_some_and(|c| Arc::ptr_eq(c, t.3))
+                })
+                .count()
                 + self.staged.len()
                 + mesher.in_flight.len();
         } else {
@@ -9243,7 +9737,7 @@ impl WorldGpu {
                 };
                 for ((_, _, key, cells), (mesh, sway_bytes)) in part.iter().zip(part_meshes) {
                     let now = around_l0(frame, occ_ref, *key, buried_drawn, cull_undrawn);
-                    done_items.push((*key, Arc::clone(cells), now, mesh, sway_bytes));
+                    done_items.push((*key, Arc::clone(cells), now, ChunkMeshData::Mesh { mesh, sway_bytes }));
                 }
                 processed += part.len();
             }
@@ -9255,7 +9749,7 @@ impl WorldGpu {
             && self.staged.is_empty()
             && self.mesher.as_ref().is_none_or(|m| m.in_flight.is_empty());
         if !ready.is_empty() {
-            let verts: u64 = ready.iter().map(|r| r.3.vertices.len() as u64).sum();
+            let verts: u64 = ready.iter().map(|r| r.3.vertex_count() as u64).sum();
             cav_prof::count!(work, "mesh.chunks_meshed", ready.len() as u64);
             cav_prof::count!(work, "mesh.vertices", verts);
         }
@@ -9288,143 +9782,20 @@ impl WorldGpu {
                 buffer("world slot indices", bytemuck::cast_slice(&mesh.indices), wgpu::BufferUsages::INDEX),
             )
         };
-        for (key, cells, now, mut mesh, sway_bytes) in ready {
-            let (key, cells) = (&key, &cells);
-            let want_sway = sway_hash_for_palette(&cells.palette, &sway_kinds);
-            let old = self.meshes.remove(key);
-            if let Some(old) = &old {
-                self.vertices -= old.vertex_count;
-            }
-            if mesh.indices.is_empty() {
-                if let Some(old) = old {
-                    self.free_meshes.push(old.slot);
-                    if let Some(block) = old.block {
-                        self.quads.give(block);
-                    }
-                }
-                self.empty.insert(*key, (Arc::clone(cells), now));
-                continue;
-            }
-            self.empty.remove(key);
-            let reached = if self.vertices + mesh.vertices.len() > self.caps.vertices {
-                Some(format!(
-                    "near field vertices: meshes past {} vertices are not drawn (the nearest are)",
-                    self.caps.vertices
-                ))
-            } else if old.is_none() && self.free_meshes.is_empty() {
-                Some(format!(
-                    "near field chunks: chunks past {} are not drawn (the nearest are)",
-                    self.caps.meshes
-                ))
-            } else {
-                None
-            };
-            if let Some(note) = reached {
-                if let Some(old) = old {
-                    self.vertices += old.vertex_count;
-                    self.meshes.insert(*key, old);
-                }
-                if !self.notes.contains(&note) {
-                    self.notes.push(note.clone());
-                }
-                match &mut self.full {
-                    Some((_, notes)) if !notes.contains(&note) => notes.push(note),
-                    Some(_) => {}
-                    None => self.full = Some((0, vec![note])),
-                }
-                continue;
-            }
-            let quads = (mesh.indices.len() / 6) as u32;
-            let old_block = old.as_ref().and_then(|o| o.block);
-            let block = if self.per_chunk_draw {
-                if let Some(b) = old_block {
-                    self.quads.give(b);
-                }
-                None
-            } else {
-                let mut got = self.quads.take(quads, arena_room);
-                let mut old_given = false;
-                if got.is_none()
-                    && let Some(b) = old_block
-                {
-                    self.quads.give(b);
-                    old_given = true;
-                    got = self.quads.take(quads, arena_room);
-                    if got.is_none() {
-                        let again = self.quads.take_exact(b);
-                        debug_assert!(again, "the old block is taken back");
-                        old_given = false;
-                    }
-                }
-                match got {
-                    Some(block) => {
-                        if !old_given && let Some(b) = old_block {
-                            self.quads.give(b);
-                        }
-                        Some(block)
-                    }
-                    None => {
-                        let note = format!(
-                            "near field quads: the world's quad buffer is full ({arena_room} quads); meshes past it are not drawn"
-                        );
-                        if let Some(old) = old {
-                            self.vertices += old.vertex_count;
-                            self.meshes.insert(*key, old);
-                        }
-                        if !self.notes.contains(&note) {
-                            self.notes.push(note.clone());
-                        }
-                        match &mut self.full {
-                            Some((_, notes)) if !notes.contains(&note) => notes.push(note),
-                            Some(_) => {}
-                            None => self.full = Some((0, vec![note])),
-                        }
-                        continue;
-                    }
-                }
-            };
-            let slot = match &old {
-                Some(old) => old.slot,
-                None => self.free_meshes.pop().expect("a free slot, checked above"),
-            };
-            let list_glow_mask = glow_mask_of(&frame.glow);
-            let mut packed_cache = if block.is_some() || palette_has_glow(&cells.palette, &list_glow_mask) {
-                Some(pack_quads_with_sway(&mesh, &sway_bytes))
-            } else {
-                None
-            };
-            let buffers = self.per_chunk_draw.then(|| make_buffers(&mut mesh, slot));
-            if buffers.is_some() {
-                uploaded_bytes += (mesh.vertices.len() * size_of::<ChunkVertex>()
-                    + mesh.indices.len() * size_of::<u32>()) as u64;
-            }
-            if let Some((at, _)) = block {
-                let packed = packed_cache.get_or_insert_with(|| pack_quads_with_sway(&mesh, &sway_bytes));
-                let quad_bytes: &[u8] = bytemuck::cast_slice(packed);
-                uploaded_bytes += quad_bytes.len() as u64;
-                crate::tracked::write_buffer(gpu, arena, u64::from(at) * 8, quad_bytes);
-            }
-            let glow_quads = packed_cache
-                .as_deref()
-                .map(|p| extract_glow_quads_from_packed(p, &list_glow_mask))
-                .unwrap_or_default();
-            self.vertices += mesh.vertices.len();
-            self.meshes.insert(
-                *key,
-                GpuMesh {
-                    slot,
-                    buffers,
-                    block,
-                    quads,
-                    count: mesh.indices.len() as u32,
-                    vertex_count: mesh.vertices.len(),
-                    source: Arc::clone(cells),
-                    around: now,
-                    ao: mesh.ao,
-                    sway_hash: want_sway,
-                    glow_mask: list_glow_mask,
-                    glow_quads,
-                },
+        let list_glow_mask = glow_mask_of(&frame.glow);
+        for (key, cells, now, data) in ready {
+            let sway_hash = sway_hash_for_palette(&cells.palette, &sway_kinds);
+            uploaded_bytes += self.upload_l0_mesh(
+                gpu,
+                arena,
+                arena_room,
+                &make_buffers,
+                key,
+                &cells,
+                now,
+                data,
+                sway_hash,
+                &list_glow_mask,
             );
         }
         if self.idle == Some(print) {
@@ -12863,8 +13234,7 @@ mod tests {
             (
                 Arc::clone(frame.chunks.get(&k_a).unwrap()),
                 [false, true, false, false, false, false],
-                Mesh::default(),
-                Vec::new(),
+                ChunkMeshData::Mesh { mesh: Mesh::default(), sway_bytes: Vec::new() },
             ),
         );
         assert!(
@@ -12877,8 +13247,7 @@ mod tests {
             (
                 Arc::clone(frame.chunks.get(&k_b).unwrap()),
                 [true, false, false, false, false, false],
-                Mesh::default(),
-                Vec::new(),
+                ChunkMeshData::Mesh { mesh: Mesh::default(), sway_bytes: Vec::new() },
             ),
         );
         assert_eq!(promotable_staged_keys(&staged, &ready_empty), vec![k_a, k_b]);
@@ -15106,5 +15475,394 @@ mod tests {
             ss_base_ns / ss_fast_ns.max(1.0),
             sway_base_ns / sway_fast_ns.max(1.0),
         );
+    }
+
+    #[test]
+    fn sway_and_ao_occ_y_optimizations_match_reference_bit_for_bit() {
+        let spec = cav_sim::load("alpine-valley").expect("alpine-valley");
+        let world_spec = spec.world.as_ref().expect("world");
+        let sim_world = cav_sim::world::World::new(world_spec);
+        let sway_kinds = sway_kinds_from_rules(&cav_sim::materials::sway_rules(&world_spec.materials));
+        let mut checked_sway = 0usize;
+        let mut checked_ao = 0usize;
+        for kz in -1..=1 {
+            for ky in -1..=1 {
+                for kx in -1..=1 {
+                    let key = ChunkKey::new(kx, ky, kz);
+                    let Some(c) = sim_world.chunk(key).unwrap() else { continue };
+                    let cells = ChunkCells::of(&c);
+                    let nbs: [Option<ChunkCells>; 6] = std::array::from_fn(|face| {
+                        let d = AROUND[face];
+                        let nb = ChunkKey::new(
+                            key.x + i64::from(d[0]),
+                            key.y + i64::from(d[1]),
+                            key.z + i64::from(d[2]),
+                        );
+                        sim_world.chunk(nb).unwrap().map(|nc| ChunkCells::of(&nc))
+                    });
+                    let nb_refs = nbs.each_ref().map(|o| o.as_ref());
+                    let mut mesh = Mesh::default();
+                    let mut sway = Vec::new();
+                    mesh_with_world_sway_into(&cells, nb_refs, true, &sway_kinds, &mut mesh, &mut sway);
+                    assert!(mesh.ao);
+                    let padded = ao_mesh::Padded::new(&cells, nb_refs);
+                    let has_sway = palette_has_sway(&cells.palette, &sway_kinds);
+                    if has_sway {
+                        checked_sway += 1;
+                    }
+                    checked_ao += 1;
+                    for (qi, quad) in mesh.vertices.as_chunks::<4>().0.iter().enumerate() {
+                        let face = usize::from(quad[0].attributes[0]);
+                        let axis = face / 2;
+                        let (u, v) = ((axis + 1) % 3, (axis + 2) % 3);
+                        let plane = i32::from(quad[0].cell[axis]) - i32::from(face % 2 == 1);
+                        let a0 = i32::from(quad[0].cell[u]);
+                        let b0 = i32::from(quad[0].cell[w_idx(u, v)]);
+                        let mut cell_c = [0i32; 3];
+                        cell_c[axis] = plane;
+                        cell_c[u] = a0;
+                        cell_c[v] = b0;
+                        assert_eq!(
+                            quad[0].attributes[3],
+                            padded.face_ao(cell_c, face),
+                            "AO mismatch on {key:?} face={face} quad={qi}"
+                        );
+                        if has_sway && sway[qi] != 0 {
+                            assert_ne!(sway[qi] & 0x80, 0, "sway bit7 must be set on {key:?}");
+                        }
+                    }
+                }
+            }
+        }
+        assert!(checked_ao >= 6 && checked_sway >= 1, "checked_ao={checked_ao} checked_sway={checked_sway}");
+    }
+
+    const fn w_idx(_u: usize, v: usize) -> usize {
+        v
+    }
+
+    #[test]
+    fn mesher_web_dispatches_cancels_stale_and_handles_refusals() {
+        use std::cell::RefCell;
+        use std::collections::{BTreeMap, HashSet};
+        use std::rc::Rc;
+
+        struct MockRemote {
+            next_ticket: RefCell<u64>,
+            sent: RefCell<BTreeMap<u64, Vec<u8>>>,
+            replies: RefCell<BTreeMap<u64, Vec<u8>>>,
+            cancelled: RefCell<HashSet<u64>>,
+            flushes: RefCell<usize>,
+        }
+
+        impl mesh_wire::Remote for MockRemote {
+            fn send(&self, request: Vec<u8>) -> u64 {
+                let mut t = self.next_ticket.borrow_mut();
+                *t += 1;
+                let ticket = *t;
+                self.sent.borrow_mut().insert(ticket, request);
+                ticket
+            }
+
+            fn flush(&self) {
+                *self.flushes.borrow_mut() += 1;
+            }
+
+            fn take(&self, ticket: u64) -> Option<Vec<u8>> {
+                self.replies.borrow_mut().remove(&ticket)
+            }
+
+            fn cancel(&self, ticket: u64) {
+                self.cancelled.borrow_mut().insert(ticket);
+                self.sent.borrow_mut().remove(&ticket);
+                self.replies.borrow_mut().remove(&ticket);
+            }
+
+            fn workers(&self) -> usize {
+                4
+            }
+        }
+
+        let mock = Rc::new(MockRemote {
+            next_ticket: RefCell::new(0),
+            sent: RefCell::new(BTreeMap::new()),
+            replies: RefCell::new(BTreeMap::new()),
+            cancelled: RefCell::new(HashSet::new()),
+            flushes: RefCell::new(0),
+        });
+        mesh_wire::install(Rc::clone(&mock) as _);
+
+        let cells = Arc::new(ChunkCells {
+            key: ChunkKey::new(0, 0, 0),
+            leaves: vec![cav_core::voxel::Leaf { key: 0, level: 2, count: 1, material: 0 }],
+            palette: vec![0],
+        });
+        let cells_v2 = Arc::new(ChunkCells {
+            key: ChunkKey::new(0, 0, 0),
+            leaves: vec![cav_core::voxel::Leaf { key: 0, level: 3, count: 1, material: 0 }],
+            palette: vec![0],
+        });
+        let skirts = [mesh_wire::NeighbourSkirt::Empty; 6];
+        let sway: Arc<[SwayKind]> = Arc::from([]);
+
+        let mut mesher = super::mesher_web_test::Mesher::new(1);
+        assert_eq!(mesher.workers(), 4);
+
+        // 1. Dispatch -> serve -> Ready bit-identical packed quads.
+        let item0 = (0u8, ChunkKey::new(0, 0, 0));
+        mesher.send(
+            item0,
+            Arc::clone(&cells),
+            skirts,
+            [false; 6],
+            true,
+            false,
+            true,
+            Arc::clone(&sway),
+            cav_prof::context(),
+        );
+        assert!(mesher.in_flight.contains(&item0));
+        let req0 = mock.sent.borrow_mut().remove(&1).expect("ticket 1 sent");
+        mock.replies.borrow_mut().insert(1, mesh_wire::serve(&req0));
+        let events = mesher.done();
+        assert_eq!(*mock.flushes.borrow(), 1);
+        assert!(!mesher.in_flight.contains(&item0));
+        assert_eq!(events.len(), 1);
+        match &events[0] {
+            DoneEvent::Ready { item, data: ChunkMeshData::Packed { quads, ao }, .. } => {
+                assert_eq!(*item, item0);
+                assert!(*ao);
+                let (m, s) = mesh_chunk_for_world(&cells, [None; 6], true, false, &sway);
+                assert_eq!(*quads, pack_quads_with_sway(&m, &s));
+            }
+            _ => panic!("expected Ready packed mesh"),
+        }
+
+        // 2. Empty worker answer emits Refused carrying owning Arc, and WorldGpu clears refused caches on set_background(false).
+        let item1 = (1u8, ChunkKey::new(1, 0, 0));
+        mesher.send(
+            item1,
+            Arc::clone(&cells),
+            skirts,
+            [false; 6],
+            true,
+            false,
+            true,
+            Arc::clone(&sway),
+            cav_prof::context(),
+        );
+        mock.replies.borrow_mut().insert(2, Vec::new());
+        let refused_ev = mesher.done();
+        assert!(!mesher.in_flight.contains(&item1));
+        assert!(matches!(
+            &refused_ev[..],
+            [DoneEvent::Refused { item, cells: ev_cells, .. }] if *item == item1 && Arc::ptr_eq(ev_cells, &cells)
+        ));
+
+        let mut world_gpu = WorldGpu::default();
+        world_gpu.refused_meshes.insert(ChunkKey::new(1, 0, 0), Arc::clone(&cells));
+        assert!(
+            world_gpu.refused_meshes.get(&ChunkKey::new(1, 0, 0)).is_some_and(|c| Arc::ptr_eq(c, &cells))
+        );
+        world_gpu.set_background(false);
+        assert!(world_gpu.refused_meshes.is_empty());
+        assert!(world_gpu.refused_bricks.is_empty());
+
+        // 3. Superseding with stale check cancels ticket 3, and Drop cancels ticket 4.
+        mesher.send(
+            item1,
+            Arc::clone(&cells_v2),
+            skirts,
+            [false; 6],
+            true,
+            false,
+            true,
+            Arc::clone(&sway),
+            cav_prof::context(),
+        );
+        assert!(mesher.in_flight.contains(&item1));
+        mesher.cancel_stale(item1, Some(&cells));
+        assert!(mock.cancelled.borrow().contains(&3));
+        assert!(!mesher.in_flight.contains(&item1));
+
+        let item2 = (0u8, ChunkKey::new(2, 0, 0));
+        mesher.send(
+            item2,
+            Arc::clone(&cells),
+            skirts,
+            [false; 6],
+            true,
+            false,
+            true,
+            Arc::clone(&sway),
+            cav_prof::context(),
+        );
+        drop(mesher);
+        assert!(mock.cancelled.borrow().contains(&4));
+        mesh_wire::clear_remote();
+    }
+
+    #[test]
+    #[ignore = "paired Wave 7 release CPU microbenchmark"]
+    fn opt_wave7_bench() {
+        for scene_name in ["alpine-valley", "aegean-village"] {
+            let spec = cav_sim::load(scene_name).expect("scene");
+            let world_spec = spec.world.as_ref().expect("world");
+            let sim_world = cav_sim::world::World::new(world_spec);
+            let sway_rules = cav_sim::materials::sway_rules(&world_spec.materials);
+            let sway_kinds = sway_kinds_from_rules(&sway_rules);
+            let mut chunks = ChunkMap::new();
+            for kz in -1..=1 {
+                for ky in -4..=4 {
+                    for kx in -4..=4 {
+                        let key = ChunkKey::new(kx, ky, kz);
+                        if let Ok(Some(c)) = sim_world.chunk(key) {
+                            chunks.insert(key, Arc::new(ChunkCells::of(&c)));
+                        }
+                    }
+                }
+            }
+            let non_empty: Vec<ChunkKey> = chunks.keys().copied().collect();
+            let sample = &non_empty[..non_empty.len().min(64)];
+            let mut sway_chunks = 0usize;
+            let mut total_quads = 0usize;
+            let mut full_nb_bytes = 0usize;
+            let mut skirt_req_bytes = 0usize;
+            let mut packed_ans_bytes = 0usize;
+            let mut raw_mesh_bytes = 0usize;
+
+            let t_mesh = std::time::Instant::now();
+            for &key in sample {
+                let cells = &chunks[&key];
+                if palette_has_sway(&cells.palette, &sway_kinds) {
+                    sway_chunks += 1;
+                }
+                let nbs: [Option<&ChunkCells>; 6] = std::array::from_fn(|face| {
+                    let d = AROUND[face];
+                    let nb = ChunkKey::new(
+                        key.x + i64::from(d[0]),
+                        key.y + i64::from(d[1]),
+                        key.z + i64::from(d[2]),
+                    );
+                    chunks.get(&nb).map(Arc::as_ref)
+                });
+                let (mesh, sway_bytes) = mesh_chunk_for_world(cells, nbs, true, false, &sway_kinds);
+                let packed = pack_quads_with_sway(&mesh, &sway_bytes);
+                total_quads += packed.len();
+            }
+            let mesh_ms = t_mesh.elapsed().as_secs_f64() * 1e3;
+
+            let mut mesh_sway_ms = 0.0;
+            let mut mesh_rigid_ms = 0.0;
+            let mut reusable_mesh = Mesh::default();
+            let mut reusable_sway = Vec::new();
+            let t_reuse = std::time::Instant::now();
+            for &key in sample {
+                let cells = &chunks[&key];
+                let nbs: [Option<&ChunkCells>; 6] = std::array::from_fn(|face| {
+                    let d = AROUND[face];
+                    let nb = ChunkKey::new(
+                        key.x + i64::from(d[0]),
+                        key.y + i64::from(d[1]),
+                        key.z + i64::from(d[2]),
+                    );
+                    chunks.get(&nb).map(Arc::as_ref)
+                });
+                let t0 = std::time::Instant::now();
+                mesh_with_world_sway_into(
+                    cells,
+                    nbs,
+                    true,
+                    &sway_kinds,
+                    &mut reusable_mesh,
+                    &mut reusable_sway,
+                );
+                let packed = pack_quads_with_sway(&reusable_mesh, &reusable_sway);
+                let dt = t0.elapsed().as_secs_f64() * 1e3;
+                if palette_has_sway(&cells.palette, &sway_kinds) {
+                    mesh_sway_ms += dt;
+                } else {
+                    mesh_rigid_ms += dt;
+                }
+                raw_mesh_bytes += reusable_mesh.vertices.len() * size_of::<ChunkVertex>()
+                    + reusable_mesh.indices.len() * size_of::<u32>()
+                    + reusable_sway.len();
+                packed_ans_bytes += 7 + packed.len() * 8;
+            }
+            let reusable_ms = t_reuse.elapsed().as_secs_f64() * 1e3;
+
+            let mut coarse_cache = cav_core::voxel::coarse::CoarseCache::new();
+            let mut bricks = Vec::new();
+            for kz in -1..=0 {
+                for ky in -2..=1 {
+                    for kx in -2..=1 {
+                        let key = ChunkKey::new(kx, ky, kz);
+                        if let Ok(Some(cb)) = sim_world.coarse_brick(1, key, &mut coarse_cache)
+                            && let Some(b) = cb.to_brick()
+                        {
+                            bricks.push(b);
+                        }
+                    }
+                }
+            }
+            let t_brick = std::time::Instant::now();
+            let mut brick_quads = 0usize;
+            for b in &bricks {
+                let eff = b.effective_cells();
+                mesh_with_world_sway_into(
+                    &eff,
+                    [None; 6],
+                    true,
+                    &sway_kinds,
+                    &mut reusable_mesh,
+                    &mut reusable_sway,
+                );
+                let _ = pack_quads_with_sway(&reusable_mesh, &reusable_sway);
+                brick_quads += reusable_mesh.indices.len() / 6;
+            }
+            let brick_ms = t_brick.elapsed().as_secs_f64() * 1e3;
+
+            // Measure full wire codec round-trip (encode with 1-voxel skirts -> serve -> decode).
+            let mut total_req_bytes = 0usize;
+            let mut wire_quads = 0usize;
+            let t_wire = std::time::Instant::now();
+            for &key in sample {
+                let cells = &chunks[&key];
+                let nbs: [Option<&ChunkCells>; 6] = std::array::from_fn(|face| {
+                    let d = AROUND[face];
+                    let nb = ChunkKey::new(
+                        key.x + i64::from(d[0]),
+                        key.y + i64::from(d[1]),
+                        key.z + i64::from(d[2]),
+                    );
+                    chunks.get(&nb).map(Arc::as_ref)
+                });
+                let need_rigid = palette_has_sway(&cells.palette, &sway_kinds);
+                let skirts = std::array::from_fn(|face| {
+                    mesh_wire::NeighbourSkirt::from_cells(nbs[face], face, &sway_kinds, need_rigid)
+                });
+                let req = mesh_wire::encode_request(cells, &skirts, true, false, &sway_kinds);
+                let ans = mesh_wire::serve(&req);
+                let dec = mesh_wire::decode_answer(&ans).unwrap().unwrap();
+                total_req_bytes += req.len();
+                let own_approx = 30 + cells.palette.len() + cells.leaves.len() * 7;
+                skirt_req_bytes += req.len().saturating_sub(own_approx + sway_kinds.len() + 5);
+                full_nb_bytes +=
+                    nbs.iter().flatten().map(|c| 30 + c.palette.len() + c.leaves.len() * 7).sum::<usize>();
+                wire_quads += dec.quads.len();
+            }
+            assert_eq!(wire_quads, total_quads, "{scene_name}: wire quad count mismatch");
+            let wire_ms = t_wire.elapsed().as_secs_f64() * 1e3;
+
+            eprintln!(
+                "OPT_WAVE7_BENCH {scene_name}: sample={} (sway={sway_chunks}) quads={total_quads} | mesh+pack={mesh_ms:.2}ms ({:.3}ms/chunk; reusable={reusable_ms:.2}ms; sway={mesh_sway_ms:.2}ms rigid={mesh_rigid_ms:.2}ms) | bricks={} ({brick_quads} quads, {brick_ms:.2}ms) | wire_rt={wire_ms:.2}ms | nb_wire: full={full_nb_bytes}B skirt={skirt_req_bytes}B ({:.1}x) | ans_wire: raw={raw_mesh_bytes}B packed={packed_ans_bytes}B ({:.1}x) | avg_req={}B",
+                sample.len(),
+                mesh_ms / sample.len().max(1) as f64,
+                bricks.len(),
+                full_nb_bytes as f64 / skirt_req_bytes.max(1) as f64,
+                raw_mesh_bytes as f64 / packed_ans_bytes.max(1) as f64,
+                total_req_bytes / sample.len().max(1),
+            );
+        }
     }
 }
