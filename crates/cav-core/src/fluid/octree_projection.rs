@@ -159,6 +159,27 @@ pub enum HydrostaticReference {
 }
 
 impl HydrostaticReference {
+    /// Validates finite coefficients.
+    ///
+    /// # Errors
+    /// Returns [`FluidError::InvalidParams`] if any reference coefficient is non-finite.
+    pub fn validate(self) -> Result<(), FluidError> {
+        let ok = match self {
+            Self::None | Self::Profile(_) => true,
+            Self::Constant(t0) => t0.is_finite(),
+            Self::Linear { theta0, dtheta_dz, z0 } => {
+                theta0.is_finite() && dtheta_dz.is_finite() && z0.is_finite()
+            }
+            Self::Quadratic { c0, c1, c2, z0 } => {
+                c0.is_finite() && c1.is_finite() && c2.is_finite() && z0.is_finite()
+            }
+        };
+        if !ok {
+            return Err(FluidError::InvalidParams("HydrostaticReference coefficients must be finite".into()));
+        }
+        Ok(())
+    }
+
     /// Evaluates $\theta_{\text{ref}}(z)$ at height `z`.
     #[must_use]
     #[inline]
@@ -206,6 +227,37 @@ pub enum OctreeSolverKind {
         /// L-infinity residual tolerance.
         tol: f64,
     },
+}
+
+impl OctreeSolverKind {
+    /// Validates solver tolerances and symmetric smoother counts.
+    ///
+    /// # Errors
+    /// Returns [`FluidError::InvalidParams`] if `tol` is negative or non-finite, or if `Mgpcg` has
+    /// `pre_smooth != post_smooth`, `pre_smooth == 0`, or `coarsest_smooth == 0`.
+    pub fn validate(self) -> Result<(), FluidError> {
+        match self {
+            Self::Mgpcg { tol, pre_smooth, post_smooth, coarsest_smooth, .. } => {
+                if !tol.is_finite() || tol < 0.0 {
+                    return Err(FluidError::InvalidParams(format!("PCG tolerance must be >= 0, got {tol}")));
+                }
+                if pre_smooth == 0 || pre_smooth != post_smooth {
+                    return Err(FluidError::InvalidParams(format!(
+                        "MGPCG requires pre_smooth == post_smooth >= 1 for symmetric preconditioning, got ({pre_smooth}, {post_smooth})"
+                    )));
+                }
+                if coarsest_smooth == 0 {
+                    return Err(FluidError::InvalidParams("MGPCG requires coarsest_smooth >= 1".into()));
+                }
+            }
+            Self::UnpreconditionedCg { tol, .. } | Self::JacobiPcg { tol, .. } => {
+                if !tol.is_finite() || tol < 0.0 {
+                    return Err(FluidError::InvalidParams(format!("PCG tolerance must be >= 0, got {tol}")));
+                }
+            }
+        }
+        Ok(())
+    }
 }
 
 impl Default for OctreeSolverKind {
@@ -273,6 +325,22 @@ impl OctreeSolidMask {
         let mut face_dirichlet = vec![None; faces.faces.len()];
 
         for (f_idx, face) in faces.faces.iter().enumerate() {
+            if let Some(l) = face.left_leaf
+                && l >= solid_norm.len()
+            {
+                return Err(FluidError::MaskMismatch(format!(
+                    "face {f_idx} left_leaf {l} >= leaf count {}",
+                    solid_norm.len()
+                )));
+            }
+            if let Some(r) = face.right_leaf
+                && r >= solid_norm.len()
+            {
+                return Err(FluidError::MaskMismatch(format!(
+                    "face {f_idx} right_leaf {r} >= leaf count {}",
+                    solid_norm.len()
+                )));
+            }
             match face.kind {
                 FaceKind::BoundaryMin => {
                     let fluid_adj = face.right_leaf.is_some_and(|r| solid_norm[r] == 0);
@@ -427,6 +495,9 @@ impl OctreePoissonOperator {
                 "helmholtz_lambda must be finite and <= 0.0, got {helmholtz_lambda}"
             )));
         }
+        grid.check_balanced().map_err(|(a, b)| {
+            FluidError::InvalidDims(format!("octree is not 2:1 balanced between leaves {a} and {b}"))
+        })?;
         let n = grid.leaf_count();
         let f_count = faces.faces.len();
         if mask.solid.len() != n || mask.open_frac.len() != f_count || mask.face_dirichlet.len() != f_count {
@@ -444,6 +515,59 @@ impl OctreePoissonOperator {
         let mut dirichlet_rhs = vec![0.0_f64; n];
 
         for (f_idx, face) in faces.faces.iter().enumerate() {
+            if let Some(l) = face.left_leaf
+                && l >= n
+            {
+                return Err(FluidError::MaskMismatch(format!("face {f_idx} left_leaf {l} >= {n}")));
+            }
+            if let Some(r) = face.right_leaf
+                && r >= n
+            {
+                return Err(FluidError::MaskMismatch(format!("face {f_idx} right_leaf {r} >= {n}")));
+            }
+            let a_f = mask.open_frac[f_idx];
+            if !a_f.is_finite() || !(0.0..=1.0).contains(&a_f) {
+                return Err(FluidError::InvalidParams(format!(
+                    "open_frac[{f_idx}] must be finite and in [0, 1], got {a_f}"
+                )));
+            }
+            if let Some(p_d) = mask.face_dirichlet[f_idx]
+                && !p_d.is_finite()
+            {
+                return Err(FluidError::InvalidParams(format!(
+                    "face_dirichlet[{f_idx}] must be finite, got {p_d}"
+                )));
+            }
+            match face.kind {
+                FaceKind::BoundaryMin | FaceKind::BoundaryMax => {
+                    let adj = face.left_leaf.or(face.right_leaf).expect("boundary face has adjacent leaf");
+                    if mask.face_dirichlet[f_idx].is_none() && a_f > 0.0 {
+                        return Err(FluidError::InvalidParams(format!(
+                            "Neumann boundary face {f_idx} must have open_frac == 0.0, got {a_f}"
+                        )));
+                    }
+                    if fluid[adj] == 0 && a_f > 0.0 {
+                        return Err(FluidError::InvalidParams(format!(
+                            "solid-adjacent boundary face {f_idx} must have open_frac == 0.0, got {a_f}"
+                        )));
+                    }
+                }
+                FaceKind::Equal | FaceKind::FineSubFace { .. } => {
+                    if mask.face_dirichlet[f_idx].is_some() {
+                        return Err(FluidError::InvalidParams(format!(
+                            "interior face {f_idx} cannot carry Dirichlet boundary condition"
+                        )));
+                    }
+                    let l = face.left_leaf.expect("interior face has left_leaf");
+                    let r = face.right_leaf.expect("interior face has right_leaf");
+                    if (fluid[l] == 0 || fluid[r] == 0) && a_f > 0.0 {
+                        return Err(FluidError::InvalidParams(format!(
+                            "solid-adjacent interior face {f_idx} must have open_frac == 0.0, got {a_f}"
+                        )));
+                    }
+                }
+            }
+
             let delta = match (face.left_leaf, face.right_leaf) {
                 (Some(l), Some(r)) => {
                     0.5 * (grid.leaves()[l].pitch(&grid.dims) + grid.leaves()[r].pitch(&grid.dims))
@@ -453,7 +577,6 @@ impl OctreePoissonOperator {
                 (None, None) => unreachable!("face must have at least one adjacent leaf"),
             };
             face_delta[f_idx] = delta;
-            let a_f = mask.open_frac[f_idx].clamp(0.0, 1.0);
             let t_f = a_f * face.area / delta;
             face_trans[f_idx] = t_f;
 
@@ -461,10 +584,8 @@ impl OctreePoissonOperator {
                 && t_f > 0.0
             {
                 let adj = face.left_leaf.or(face.right_leaf).expect("boundary face has adjacent leaf");
-                if fluid[adj] != 0 {
-                    dirichlet_diag[adj] += t_f;
-                    dirichlet_rhs[adj] += t_f * p_d;
-                }
+                dirichlet_diag[adj] += t_f;
+                dirichlet_rhs[adj] += t_f * p_d;
             }
         }
 
@@ -672,6 +793,9 @@ impl OctreePoissonOperator {
         dt: f64,
         face_velocities: &mut [f64],
     ) -> Result<(), FluidError> {
+        if !dt.is_finite() || dt <= 0.0 {
+            return Err(FluidError::InvalidParams(format!("dt must be positive and finite, got {dt}")));
+        }
         if p.len() != self.fluid.len() || face_velocities.len() != self.faces.faces.len() {
             return Err(FluidError::MaskMismatch(
                 "pressure or face_velocities length mismatch in apply_pressure_gradient".into(),
@@ -789,7 +913,8 @@ pub struct OctreeMgHierarchy {
 }
 
 impl OctreeMgHierarchy {
-    /// Builds the nested minimum-level coarsening octree hierarchy from `op`.
+    /// Builds the nested minimum-level coarsening octree hierarchy from `op` using exact Galerkin
+    /// coarse operators $L_c = P^T L_f P$.
     #[must_use]
     pub fn build(op: &OctreePoissonOperator) -> Self {
         let n0 = op.len();
@@ -797,10 +922,17 @@ impl OctreeMgHierarchy {
 
         let mut levels = Vec::new();
         let mut cur_grid = op.grid.clone();
-        let mut cur_faces = op.faces.clone();
         let mut cur_fluid = op.fluid.clone();
-        let mut cur_open_frac = op.mask.open_frac.clone();
-        let mut cur_dir_diag = op.dirichlet_diag.clone();
+        let mut cur_mass: Vec<f64> =
+            (0..n0)
+                .map(|i| {
+                    if op.fluid[i] != 0 {
+                        op.dirichlet_diag[i] - op.helmholtz_lambda * op.vol[i]
+                    } else {
+                        0.0
+                    }
+                })
+                .collect();
         let mut cur_row_ptr = op.row_ptr.clone();
         let mut cur_col_idx = op.col_idx.clone();
         let mut cur_edge_weight = op.edge_weight.clone();
@@ -829,7 +961,7 @@ impl OctreeMgHierarchy {
             let mut next_leaves = Vec::with_capacity(n_cur);
             let mut fine_to_coarse = vec![0usize; n_cur];
             let mut next_fluid = Vec::with_capacity(n_cur);
-            let mut next_dir_diag = Vec::with_capacity(n_cur);
+            let mut next_mass = Vec::with_capacity(n_cur);
             let mut i = 0usize;
             while i < n_cur {
                 let leaf = leaves[i];
@@ -844,116 +976,94 @@ impl OctreeMgHierarchy {
                 {
                     next_leaves.push(OctreeLeaf { key: leaf.key, level: min_level + 1 });
                     let mut any_fluid = 0u8;
-                    let mut d_sum = 0.0_f64;
+                    let mut mass_sum = 0.0_f64;
                     for o in 0..8 {
                         fine_to_coarse[i + o] = c_idx;
                         any_fluid |= cur_fluid[i + o];
-                        d_sum += cur_dir_diag[i + o];
+                        mass_sum += cur_mass[i + o];
                     }
                     next_fluid.push(any_fluid);
-                    // Geometric coarse boundary conductance scales by 0.5 relative to sum of 4 fine faces.
-                    next_dir_diag.push(0.5 * d_sum);
+                    next_mass.push(mass_sum);
                     i += 8;
                 } else {
                     next_leaves.push(leaf);
                     fine_to_coarse[i] = c_idx;
                     next_fluid.push(cur_fluid[i]);
-                    next_dir_diag.push(cur_dir_diag[i]);
+                    next_mass.push(cur_mass[i]);
                     i += 1;
                 }
             }
 
+            // Assemble exact Galerkin coarse operator L_c = P^T L_f P before moving `cur_*`.
+            let n_next = next_leaves.len();
+            let mut adj: Vec<Vec<(usize, f64)>> = vec![Vec::new(); n_next];
+            for fi in 0..n_cur {
+                if cur_fluid[fi] == 0 {
+                    continue;
+                }
+                let pi = fine_to_coarse[fi];
+                for k in cur_row_ptr[fi]..cur_row_ptr[fi + 1] {
+                    let fj = cur_col_idx[k];
+                    if cur_fluid[fj] == 0 {
+                        continue;
+                    }
+                    let pj = fine_to_coarse[fj];
+                    if pi != pj {
+                        adj[pi].push((pj, cur_edge_weight[k]));
+                    }
+                }
+            }
+
+            let mut next_row_ptr = Vec::with_capacity(n_next + 1);
+            let mut next_col_idx = Vec::with_capacity(n_next * 6);
+            let mut next_edge_weight = Vec::with_capacity(n_next * 6);
+            let mut next_diag = vec![0.0_f64; n_next];
+            next_row_ptr.push(0);
+            for (pi, row) in adj.iter_mut().enumerate() {
+                if next_fluid[pi] == 0 {
+                    next_row_ptr.push(next_col_idx.len());
+                    continue;
+                }
+                row.sort_unstable_by_key(|e| e.0);
+                let mut merged_end = 0usize;
+                for k in 0..row.len() {
+                    if merged_end > 0 && row[merged_end - 1].0 == row[k].0 {
+                        row[merged_end - 1].1 += row[k].1;
+                    } else {
+                        row[merged_end] = row[k];
+                        merged_end += 1;
+                    }
+                }
+                row.truncate(merged_end);
+                let mut edge_sum = 0.0_f64;
+                for &(pj, w) in row.iter() {
+                    next_col_idx.push(pj);
+                    next_edge_weight.push(w);
+                    edge_sum += w;
+                }
+                next_diag[pi] = edge_sum + next_mass[pi];
+                next_row_ptr.push(next_col_idx.len());
+            }
+
             levels.push(OctreeMgLevel {
-                fluid: cur_fluid.clone(),
+                fluid: cur_fluid,
                 row_ptr: cur_row_ptr,
                 col_idx: cur_col_idx,
                 edge_weight: cur_edge_weight,
                 diag: cur_diag,
-                fine_to_coarse: Some(fine_to_coarse.clone()),
+                fine_to_coarse: Some(fine_to_coarse),
                 x: vec![0.0; n_cur],
                 b: vec![0.0; n_cur],
             });
 
-            // Map fine interior open-face areas onto coarse faces.
-            let mut area_pairs: Vec<(u64, f64, f64)> = Vec::with_capacity(cur_faces.faces.len());
-            for (f_idx, face) in cur_faces.faces.iter().enumerate() {
-                if let (Some(l), Some(r)) = (face.left_leaf, face.right_leaf) {
-                    let pl = fine_to_coarse[l];
-                    let pr = fine_to_coarse[r];
-                    if pl != pr {
-                        let (lo, hi) = if pl < pr { (pl as u64, pr as u64) } else { (pr as u64, pl as u64) };
-                        let key = (lo << 32) | hi;
-                        area_pairs.push((key, cur_open_frac[f_idx] * face.area, face.area));
-                    }
-                }
-            }
-            area_pairs.sort_unstable_by_key(|e| e.0);
-            let mut merged_pairs: Vec<(u64, f64)> = Vec::with_capacity(area_pairs.len());
-            let mut idx = 0usize;
-            while idx < area_pairs.len() {
-                let k = area_pairs[idx].0;
-                let mut open_a = 0.0_f64;
-                let mut tot_a = 0.0_f64;
-                while idx < area_pairs.len() && area_pairs[idx].0 == k {
-                    open_a += area_pairs[idx].1;
-                    tot_a += area_pairs[idx].2;
-                    idx += 1;
-                }
-                let frac = if tot_a > 0.0 { (open_a / tot_a).clamp(0.0, 1.0) } else { 0.0 };
-                merged_pairs.push((k, frac));
-            }
-
-            let next_grid =
+            cur_grid =
                 OctreeGrid::from_balanced_leaves(cur_grid.dims, cur_grid.rule, cur_grid.control, next_leaves);
-            let next_faces = next_grid.build_faces();
-            let mut next_open_frac = vec![0.0_f64; next_faces.faces.len()];
-            let mut next_face_delta = vec![0.0_f64; next_faces.faces.len()];
-            let mut next_face_trans = vec![0.0_f64; next_faces.faces.len()];
-            for (nf_idx, nf) in next_faces.faces.iter().enumerate() {
-                let delta = match (nf.left_leaf, nf.right_leaf) {
-                    (Some(l), Some(r)) => {
-                        0.5 * (next_grid.leaves()[l].pitch(&next_grid.dims)
-                            + next_grid.leaves()[r].pitch(&next_grid.dims))
-                    }
-                    (Some(l), None) => 0.5 * next_grid.leaves()[l].pitch(&next_grid.dims),
-                    (None, Some(r)) => 0.5 * next_grid.leaves()[r].pitch(&next_grid.dims),
-                    (None, None) => unreachable!(),
-                };
-                next_face_delta[nf_idx] = delta;
-                if let (Some(l), Some(r)) = (nf.left_leaf, nf.right_leaf) {
-                    let (lo, hi) = if l < r { (l as u64, r as u64) } else { (r as u64, l as u64) };
-                    let key = (lo << 32) | hi;
-                    let frac = merged_pairs
-                        .binary_search_by_key(&key, |e| e.0)
-                        .map_or(0.0, |pos| merged_pairs[pos].1);
-                    next_open_frac[nf_idx] = frac;
-                    next_face_trans[nf_idx] = frac * nf.area / delta;
-                }
-            }
-
-            let next_vol: Vec<f64> = next_grid.leaves().iter().map(|l| l.volume(&next_grid.dims)).collect();
-            let (nrp, nci, new_w, ndg) = build_csr_from_faces(
-                next_grid.leaf_count(),
-                &next_fluid,
-                &next_vol,
-                &next_faces,
-                &next_open_frac,
-                &next_face_delta,
-                &next_face_trans,
-                &next_dir_diag,
-                op.helmholtz_lambda,
-                OctreeProjectionControl::None,
-            );
-
-            cur_grid = next_grid;
-            cur_faces = next_faces;
             cur_fluid = next_fluid;
-            cur_open_frac = next_open_frac;
-            cur_dir_diag = next_dir_diag;
-            cur_row_ptr = nrp;
-            cur_col_idx = nci;
-            cur_edge_weight = new_w;
-            cur_diag = ndg;
+            cur_mass = next_mass;
+            cur_row_ptr = next_row_ptr;
+            cur_col_idx = next_col_idx;
+            cur_edge_weight = next_edge_weight;
+            cur_diag = next_diag;
         }
 
         Self {
@@ -997,6 +1107,7 @@ impl OctreeMgHierarchy {
             return Ok(PressureStats::default());
         }
 
+        solver.validate()?;
         let (max_iters, tol, precond) = match solver {
             OctreeSolverKind::Mgpcg { max_iters, tol, pre_smooth, post_smooth, coarsest_smooth } => {
                 (max_iters, tol, PrecondMode::Multigrid { pre_smooth, post_smooth, coarsest_smooth })
@@ -1006,9 +1117,6 @@ impl OctreeMgHierarchy {
             }
             OctreeSolverKind::JacobiPcg { max_iters, tol } => (max_iters, tol, PrecondMode::Jacobi),
         };
-        if !tol.is_finite() || tol < 0.0 {
-            return Err(FluidError::InvalidParams(format!("PCG tolerance must be >= 0, got {tol}")));
-        }
 
         // r = rhs - L p (with pure-Neumann component compatibility mean removed).
         self.r.copy_from_slice(rhs);
@@ -1030,15 +1138,18 @@ impl OctreeMgHierarchy {
         self.d.copy_from_slice(&self.z);
 
         let mut rz = dot_fluid(&self.r, &self.z, &self.levels[0].fluid);
+        let rz0 = rz.abs().max(1e-300);
+        let op_diag_max = self.levels[0].diag.iter().copied().fold(0.0_f64, nan_max).max(1e-300);
         let mut iters = 0usize;
 
         for iter in 1..=max_iters {
-            if rz.abs() <= 1e-30 {
+            if rz.abs() <= 1e-30 * rz0 {
                 break;
             }
             op.apply(&self.d, &mut self.q);
             let dq = dot_fluid(&self.d, &self.q, &self.levels[0].fluid);
-            if dq <= 1e-30 {
+            let dd = dot_fluid(&self.d, &self.d, &self.levels[0].fluid);
+            if dq <= 1e-30 * dd * op_diag_max {
                 break;
             }
             let alpha = rz / dq;
@@ -1057,7 +1168,7 @@ impl OctreeMgHierarchy {
             }
             self.apply_preconditioner(precond);
             let rz_next = dot_fluid(&self.r, &self.z, &self.levels[0].fluid);
-            if rz_next.abs() <= 1e-30 {
+            if rz_next.abs() <= 1e-30 * rz0 {
                 break;
             }
             let beta = rz_next / rz;
@@ -1268,6 +1379,8 @@ impl OctreeFluidParams {
         if self.helmholtz_lambda > 0.0 {
             return Err(FluidError::InvalidParams("helmholtz_lambda must be <= 0.0".into()));
         }
+        self.hydrostatic_ref.validate()?;
+        self.solver.validate()?;
         self.thermal_bc.validate()?;
         Ok(())
     }
@@ -1419,7 +1532,18 @@ impl OctreeFluidState {
     }
 
     /// Seeds a spherical temperature anomaly `theta += delta_theta` inside `radius` around `centre`.
+    ///
+    /// Ignores calls with non-finite `centre`, `radius`, or `delta_theta`, or negative `radius`.
     pub fn add_thermal_blob(&mut self, centre: Vec3, radius: f64, delta_theta: f64) {
+        if !centre.x.is_finite()
+            || !centre.y.is_finite()
+            || !centre.z.is_finite()
+            || !radius.is_finite()
+            || radius < 0.0
+            || !delta_theta.is_finite()
+        {
+            return;
+        }
         let r2 = radius * radius;
         for (i, &leaf) in self.op.grid.leaves().iter().enumerate() {
             if self.op.fluid[i] == 0 {
@@ -2227,6 +2351,52 @@ mod tests {
             worst_tj_err = worst_tj_err.max((f_sum - bad_c).abs() / f_sum.abs().max(1.0));
         }
         assert!(worst_tj_err > 1e-2 && bad_sum.abs() > 1e-2);
+
+        // Explicit validation guards: unbalanced tree, NaN/out-of-range open_frac, and solid open_frac > 0.
+        let unbal = OctreeGrid::from_regions(
+            graded_dims(4),
+            &graded_regions(&graded_dims(4)),
+            BalanceRule::Face,
+            OctreeControl::SkipBalanceControl,
+        )
+        .unwrap();
+        let unbal_faces = unbal.build_faces();
+        let unbal_mask = OctreeSolidMask::sealed_box(&unbal, &unbal_faces);
+        assert!(matches!(
+            OctreePoissonOperator::build(unbal, unbal_faces, unbal_mask, 0.0, OctreeProjectionControl::None),
+            Err(FluidError::InvalidDims(_))
+        ));
+
+        let mut nan_mask = bad_op.mask.clone();
+        nan_mask.open_frac[0] = f64::NAN;
+        assert!(matches!(
+            OctreePoissonOperator::build(
+                bad_op.grid.clone(),
+                bad_op.faces.clone(),
+                nan_mask,
+                0.0,
+                OctreeProjectionControl::None
+            ),
+            Err(FluidError::InvalidParams(_))
+        ));
+        let mut solid_open_mask = bad_op.mask.clone();
+        if let Some(sf) = bad_op.faces.faces.iter().position(|f| {
+            f.left_leaf.is_some_and(|l| bad_op.fluid[l] == 0)
+                || f.right_leaf.is_some_and(|r| bad_op.fluid[r] == 0)
+        }) {
+            solid_open_mask.open_frac[sf] = 0.5;
+            assert!(matches!(
+                OctreePoissonOperator::build(
+                    bad_op.grid.clone(),
+                    bad_op.faces.clone(),
+                    solid_open_mask,
+                    0.0,
+                    OctreeProjectionControl::None
+                ),
+                Err(FluidError::InvalidParams(_))
+            ));
+        }
+
         eprintln!(
             "OB1: sym_err={sym_err:.3e}, null_inf={null_inf:.3e}, div_after={div_after:.3e}, bad_sym={bad_sym:.3e}, bad_tj={worst_tj_err:.3e}"
         );
@@ -2302,12 +2472,30 @@ mod tests {
         let mut mg = OctreeMgHierarchy::build(&op);
         let mut p_mg = vec![0.0; n];
         let mg_stats = mg.solve(&op, &mut p_mg, &rhs, OctreeSolverKind::default()).unwrap();
-        assert!(mg_stats.residual_inf <= 1e-11, "MGPCG residual {:.3e}", mg_stats.residual_inf);
+        assert!(mg_stats.residual_inf <= 1e-12, "MGPCG residual {:.3e} > 1e-12", mg_stats.residual_inf);
+
+        // Asymmetric smoother count must be rejected to protect SPD preconditioning.
+        assert!(matches!(
+            mg.solve(
+                &op,
+                &mut p_mg,
+                &rhs,
+                OctreeSolverKind::Mgpcg {
+                    max_iters: 16,
+                    tol: 1e-12,
+                    pre_smooth: 2,
+                    post_smooth: 1,
+                    coarsest_smooth: 12,
+                },
+            ),
+            Err(FluidError::InvalidParams(_))
+        ));
 
         let mut p_cg = vec![0.0; n];
         let cg_stats = mg
-            .solve(&op, &mut p_cg, &rhs, OctreeSolverKind::UnpreconditionedCg { max_iters: 500, tol: 1e-12 })
+            .solve(&op, &mut p_cg, &rhs, OctreeSolverKind::UnpreconditionedCg { max_iters: 600, tol: 1e-12 })
             .unwrap();
+        assert!(cg_stats.residual_inf <= 1e-12, "CG residual {:.3e} > 1e-12", cg_stats.residual_inf);
         assert!(
             cg_stats.iterations >= 3 * mg_stats.iterations,
             "MGPCG ({} iters) must beat unpreconditioned CG ({} iters) by >= 3x",
@@ -2329,6 +2517,43 @@ mod tests {
             cg_short.residual_inf > 1e-5,
             "Unpreconditioned CG in MGPCG budget must not converge, got {:.3e}",
             cg_short.residual_inf
+        );
+
+        // Helmholtz SPD solve (lambda = -2.0 < 0.0) with MGPCG vs unpreconditioned CG.
+        let op_helm = OctreePoissonOperator::build(
+            op.grid.clone(),
+            op.faces.clone(),
+            op.mask.clone(),
+            -2.0,
+            OctreeProjectionControl::None,
+        )
+        .unwrap();
+        let mut rhs_helm = vec![0.0; n];
+        op_helm.apply(&exact_p, &mut rhs_helm);
+        let mut mg_helm = OctreeMgHierarchy::build(&op_helm);
+        let mut p_helm_mg = vec![0.0; n];
+        let helm_mg_stats =
+            mg_helm.solve(&op_helm, &mut p_helm_mg, &rhs_helm, OctreeSolverKind::default()).unwrap();
+        assert!(
+            helm_mg_stats.residual_inf <= 1e-12,
+            "Helmholtz MGPCG residual {:.3e} > 1e-12",
+            helm_mg_stats.residual_inf
+        );
+        let mut p_helm_cg = vec![0.0; n];
+        let helm_cg_stats = mg_helm
+            .solve(
+                &op_helm,
+                &mut p_helm_cg,
+                &rhs_helm,
+                OctreeSolverKind::UnpreconditionedCg { max_iters: 600, tol: 1e-12 },
+            )
+            .unwrap();
+        assert!(
+            helm_cg_stats.residual_inf <= 1e-12 && helm_cg_stats.iterations >= 3 * helm_mg_stats.iterations,
+            "Helmholtz MGPCG ({} iters) must beat CG ({} iters, res={:.3e})",
+            helm_mg_stats.iterations,
+            helm_cg_stats.iterations,
+            helm_cg_stats.residual_inf
         );
 
         // Disconnected two-chamber fluid domain (solid wall plane at x = 4.0) + mixed Dirichlet top.
@@ -2355,10 +2580,10 @@ mod tests {
             OctreeProjectionControl::None,
         )
         .unwrap();
-        let mut disc_mg = OctreeMgHierarchy::build(&disc_op);
+        let disc_mg = OctreeMgHierarchy::build(&disc_op);
         let mut disc_state = OctreeFluidState {
             op: disc_op.clone(),
-            mg: disc_mg.clone(),
+            mg: disc_mg,
             params: OctreeFluidParams::default(),
             face_vel: deterministic_vec(disc_op.faces.faces.len(), 909),
             theta: vec![0.0; disc_op.len()],
@@ -2366,6 +2591,7 @@ mod tests {
         };
         let disc_rep = disc_state.project(0.05).unwrap();
         let disc_div = disc_state.max_divergence();
+        assert!(disc_rep.residual_inf <= 1e-12, "disconnected Dirichlet res {:.3e}", disc_rep.residual_inf);
         assert!(disc_div <= 1e-11, "disconnected + Dirichlet divergence {disc_div:.3e} > 1e-11");
 
         // Also test pure Neumann disconnected chambers (two independent constant nullspaces).
@@ -2391,17 +2617,19 @@ mod tests {
         )
         .unwrap();
         neu_state.face_vel = deterministic_vec(neu_state.op.faces.faces.len(), 404);
-        let _ = neu_state.project(0.05).unwrap();
+        let neu_rep = neu_state.project(0.05).unwrap();
+        assert!(neu_rep.residual_inf <= 1e-12, "pure-Neumann disconnected res {:.3e}", neu_rep.residual_inf);
         assert!(neu_state.max_divergence() <= 1e-11);
-        let _ = (&mut disc_mg, disc_rep);
 
         eprintln!(
-            "OB3: mgpcg_iters={} (res={:.3e}), cg_iters={} (res={:.3e}), cg_short_res={:.3e}, disc_div={disc_div:.3e}",
+            "OB3: mgpcg_iters={} (res={:.3e}), cg_iters={} (res={:.3e}), cg_short_res={:.3e}, helm_mg_iters={} vs helm_cg_iters={}, disc_div={disc_div:.3e}",
             mg_stats.iterations,
             mg_stats.residual_inf,
             cg_stats.iterations,
             cg_stats.residual_inf,
-            cg_short.residual_inf
+            cg_short.residual_inf,
+            helm_mg_stats.iterations,
+            helm_cg_stats.iterations
         );
     }
 
@@ -2409,7 +2637,6 @@ mod tests {
     fn ob4_uniform_octree_vs_mac_grid_exact_parity() {
         let dims = FluidDims::new(8, 8, 8, 0.25, Vec3::new(-1.0, -1.0, 0.0)).unwrap();
         let mut solid = vec![0u8; dims.cell_count()];
-        // Add an interior solid block so solid-wall masking parity is also verified.
         for k in 3..5 {
             for j in 3..5 {
                 for i in 3..5 {
@@ -2417,7 +2644,6 @@ mod tests {
                 }
             }
         }
-        let mask = SolidMask::from_solid_cells(dims, &solid).unwrap();
         let params = FluidParams {
             nu: 0.0,
             kappa: 0.0,
@@ -2430,49 +2656,85 @@ mod tests {
             },
             ..FluidParams::default()
         };
-        let mut mac = FluidGridF64::new(dims, params, mask).unwrap();
-        mac.add_thermal_blob(Vec3::new(0.2, 0.1, 0.9), 0.7, 3.0);
-
-        let mut oct = OctreeFluidState::from_uniform_mac(
-            &mac,
-            BalanceRule::Face,
-            OctreeSolverKind::Mgpcg {
-                max_iters: 64,
-                tol: 1e-13,
-                pre_smooth: 2,
-                post_smooth: 2,
-                coarsest_smooth: 24,
-            },
-            OctreeProjectionControl::None,
-        )
-        .unwrap();
-
+        let solver = OctreeSolverKind::Mgpcg {
+            max_iters: 64,
+            tol: 1e-13,
+            pre_smooth: 2,
+            post_smooth: 2,
+            coarsest_smooth: 24,
+        };
         let dt = 0.05;
-        let _ = mac.step(dt).unwrap();
-        let _ = oct.step(dt).unwrap();
 
-        let (ou, ov, ow) = oct.to_uniform_mac_velocities().unwrap();
-        let du = ou.iter().zip(mac.u.iter()).map(|(a, b)| (a - b).abs()).fold(0.0_f64, f64::max);
-        let dv = ov.iter().zip(mac.v.iter()).map(|(a, b)| (a - b).abs()).fold(0.0_f64, f64::max);
-        let dw = ow.iter().zip(mac.w.iter()).map(|(a, b)| (a - b).abs()).fold(0.0_f64, f64::max);
-        let u_diff = du.max(dv).max(dw);
+        let mut worst_u_diff = 0.0_f64;
+        let mut worst_p_diff = 0.0_f64;
+        for (label, mask) in [
+            ("empty_box", SolidMask::sealed_box(dims)),
+            ("solid_obstacle", SolidMask::from_solid_cells(dims, &solid).unwrap()),
+        ] {
+            let mut mac = FluidGridF64::new(dims, params, mask).unwrap();
+            mac.add_thermal_blob(Vec3::new(0.2, 0.1, 0.9), 0.7, 3.0);
 
-        let mut p_diff = 0.0_f64;
-        for (idx, &leaf) in oct.op.grid.leaves().iter().enumerate() {
-            let [i, j, k] = leaf.coords();
-            let c = dims.cell_idx(i as usize, j as usize, k as usize);
-            p_diff = p_diff.max((oct.p[idx] - mac.p[c]).abs());
+            let mut oct = OctreeFluidState::from_uniform_mac(
+                &mac,
+                BalanceRule::Face,
+                solver,
+                OctreeProjectionControl::None,
+            )
+            .unwrap();
+
+            let _ = mac.step(dt).unwrap();
+            let _ = oct.step(dt).unwrap();
+
+            let (ou, ov, ow) = oct.to_uniform_mac_velocities().unwrap();
+            let du = ou.iter().zip(mac.u.iter()).map(|(a, b)| (a - b).abs()).fold(0.0_f64, f64::max);
+            let dv = ov.iter().zip(mac.v.iter()).map(|(a, b)| (a - b).abs()).fold(0.0_f64, f64::max);
+            let dw = ow.iter().zip(mac.w.iter()).map(|(a, b)| (a - b).abs()).fold(0.0_f64, f64::max);
+            let u_diff = du.max(dv).max(dw);
+
+            let mut p_diff = 0.0_f64;
+            for (idx, &leaf) in oct.op.grid.leaves().iter().enumerate() {
+                let [i, j, k] = leaf.coords();
+                let c = dims.cell_idx(i as usize, j as usize, k as usize);
+                p_diff = p_diff.max((oct.p[idx] - mac.p[c]).abs());
+            }
+
+            assert!(u_diff <= 1e-11, "{label} uniform velocity parity diff {u_diff:.3e} > 1e-11");
+            assert!(p_diff <= 1e-11, "{label} uniform pressure parity diff {p_diff:.3e} > 1e-11");
+            worst_u_diff = worst_u_diff.max(u_diff);
+            worst_p_diff = worst_p_diff.max(p_diff);
         }
 
-        assert!(u_diff <= 1e-11, "uniform velocity parity diff {u_diff:.3e} > 1e-11");
-        assert!(p_diff <= 1e-11, "uniform pressure parity diff {p_diff:.3e} > 1e-11");
+        // Control 1: Skipping projection breaks MacGrid parity >> 1e-6.
+        let mut mac_ctrl = FluidGridF64::new(dims, params, SolidMask::sealed_box(dims)).unwrap();
+        mac_ctrl.add_thermal_blob(Vec3::new(0.2, 0.1, 0.9), 0.7, 3.0);
+        let mut oct_bad = OctreeFluidState::from_uniform_mac(
+            &mac_ctrl,
+            BalanceRule::Face,
+            solver,
+            OctreeProjectionControl::SkipProjectionControl,
+        )
+        .unwrap();
+        let _ = mac_ctrl.step(dt).unwrap();
+        let _ = oct_bad.step(dt).unwrap();
+        let (bu, bv, bw) = oct_bad.to_uniform_mac_velocities().unwrap();
+        let bad_u_diff = bu
+            .iter()
+            .zip(mac_ctrl.u.iter())
+            .chain(bv.iter().zip(mac_ctrl.v.iter()))
+            .chain(bw.iter().zip(mac_ctrl.w.iter()))
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0_f64, f64::max);
+        assert!(bad_u_diff > 1e-4, "unprojected control must break parity >> 1e-6, got {bad_u_diff:.3e}");
 
-        // Control: coarsening a sub-region breaks uniform MAC parity.
-        let coarsened = oct.op.grid.coarsen_where(&oct.theta, None, |l, d| l.centre(d).x < 0.0).unwrap().grid;
-        let coarse_state = OctreeFluidState::new(coarsened, None, oct.params).unwrap();
+        // Control 2: Coarsening a sub-region breaks 1-to-1 uniform MAC conversion.
+        let coarsened =
+            oct_bad.op.grid.coarsen_where(&oct_bad.theta, None, |l, d| l.centre(d).x < 0.0).unwrap().grid;
+        let coarse_state = OctreeFluidState::new(coarsened, None, oct_bad.params).unwrap();
         assert!(coarse_state.to_uniform_mac_velocities().is_err());
 
-        eprintln!("OB4: uniform_vel_diff={u_diff:.3e}, uniform_p_diff={p_diff:.3e}");
+        eprintln!(
+            "OB4: uniform_vel_diff={worst_u_diff:.3e}, uniform_p_diff={worst_p_diff:.3e}, bad_ctrl_diff={bad_u_diff:.3e}"
+        );
     }
 
     #[test]
@@ -2610,6 +2872,34 @@ mod tests {
             let rest_u = rest.max_speed();
             let rest_div = rest.max_divergence();
 
+            // Uniform MacGrid parity check.
+            let udims = FluidDims::new(8, 8, 8, 0.25, Vec3::ZERO).unwrap();
+            let uparams = FluidParams { nu: 0.0, kappa: 0.0, ..FluidParams::default() };
+            let mut mac = FluidGridF64::new(udims, uparams, SolidMask::sealed_box(udims)).unwrap();
+            mac.add_thermal_blob(Vec3::new(1.0, 1.0, 1.0), 0.5, 2.0);
+            let mut oct_u = OctreeFluidState::from_uniform_mac(
+                &mac,
+                BalanceRule::Face,
+                OctreeSolverKind::default(),
+                OctreeProjectionControl::None,
+            )
+            .unwrap();
+            let _ = mac.step(0.05).unwrap();
+            let _ = oct_u.step(0.05).unwrap();
+            let (ou, ov, ow) = oct_u.to_uniform_mac_velocities().unwrap();
+            let parity_u = ou
+                .iter()
+                .zip(mac.u.iter())
+                .chain(ov.iter().zip(mac.v.iter()))
+                .chain(ow.iter().zip(mac.w.iter()))
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0_f64, f64::max);
+            let mut parity_p = 0.0_f64;
+            for (idx, &leaf) in oct_u.op.grid.leaves().iter().enumerate() {
+                let [i, j, k] = leaf.coords();
+                parity_p = parity_p.max((oct_u.p[idx] - mac.p[udims.cell_idx(i as usize, j as usize, k as usize)]).abs());
+            }
+
             // Paired failing control must fail hydrostatic rest.
             let mut bad = OctreeFluidState::new(
                 grid,
@@ -2624,7 +2914,7 @@ mod tests {
             let _ = bad.step(0.05).unwrap();
             assert!(bad.max_speed() > 1e-5);
 
-            cav_validate::Measured::Error(rest_u.max(rest_div))
+            cav_validate::Measured::Error(rest_u.max(rest_div).max(parity_u).max(parity_p))
         },
     }
 }
