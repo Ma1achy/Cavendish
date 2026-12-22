@@ -59,6 +59,17 @@ pub trait CoarseSource {
 /// Bricks already made, by level and key, so a pyramid is built once.
 pub type CoarseCache = BTreeMap<(u8, ChunkKey), Option<Arc<CoarseBrick>>>;
 
+/// Result of [`build_status`] / [`build_with_seed_status`]: the coarse brick (if non-empty) and
+/// whether the build remained exact (`false` if the chunk budget ran out and [`CoarseSource::sample`]
+/// was used, including when the coarse sample found no occupied sample points under a mixed node).
+#[derive(Clone, Debug)]
+pub struct BuildOutcome {
+    /// Built brick, or `None` when empty or missed by a coarse sample.
+    pub brick: Option<Arc<CoarseBrick>>,
+    /// `true` when proven exact down to chunks/probes; `false` when [`CoarseSource::sample`] ran.
+    pub exact: bool,
+}
+
 /// Brick `key` of `level` from `source`, using and filling `cache`. `budget` is how many chunks it
 /// may still make: a block under it that would pass the budget is estimated by
 /// [`CoarseSource::sample`] instead (its brick has `exact` false, and so has every brick above it).
@@ -72,8 +83,23 @@ pub fn build(
     cache: &mut CoarseCache,
     budget: &mut u64,
 ) -> Result<Option<Arc<CoarseBrick>>, String> {
+    Ok(build_status(source, level, key, cache, budget)?.brick)
+}
+
+/// As [`build`], returning [`BuildOutcome`] so callers distinguish a proven-empty `None` from an
+/// over-budget [`CoarseSource::sample`] miss on a `Probe::Mixed` subtree.
+///
+/// # Errors
+/// When a chunk cannot be made.
+pub fn build_status(
+    source: &dyn CoarseSource,
+    level: u8,
+    key: ChunkKey,
+    cache: &mut CoarseCache,
+    budget: &mut u64,
+) -> Result<BuildOutcome, String> {
     static EMPTY: CoarseCache = CoarseCache::new();
-    build_with_seed(source, level, key, &EMPTY, cache, budget)
+    build_with_seed_status(source, level, key, &EMPTY, cache, budget)
 }
 
 /// Variant of [`build`] that checks an immutable `seed` snapshot before inserting newly built bricks
@@ -89,12 +115,86 @@ pub fn build_with_seed(
     delta: &mut CoarseCache,
     budget: &mut u64,
 ) -> Result<Option<Arc<CoarseBrick>>, String> {
+    Ok(build_with_seed_status(source, level, key, seed, delta, budget)?.brick)
+}
+
+/// As [`build_with_seed`], returning [`BuildOutcome`] and skipping caching `None` when a sampled
+/// fallback missed under a `Probe::Mixed` subtree (`exact == false`).
+///
+/// # Errors
+/// When a chunk cannot be made.
+pub fn build_with_seed_status(
+    source: &dyn CoarseSource,
+    level: u8,
+    key: ChunkKey,
+    seed: &CoarseCache,
+    delta: &mut CoarseCache,
+    budget: &mut u64,
+) -> Result<BuildOutcome, String> {
     if let Some(hit) = seed.get(&(level, key)).or_else(|| delta.get(&(level, key))) {
-        return Ok(hit.clone());
+        let exact = hit.as_ref().is_none_or(|b| b.exact);
+        return Ok(BuildOutcome { brick: hit.clone(), exact });
     }
     let made = build_uncached(source, level, key, seed, delta, budget)?;
-    delta.insert((level, key), made.clone());
+    if made.brick.is_some() || made.exact {
+        delta.insert((level, key), made.brick.clone());
+    }
     Ok(made)
+}
+
+/// Returns `true` when building `(level, key)`'s already-known `Probe::Mixed` children would visit
+/// more than `limit` uncached `Probe::Mixed` level-0 chunks, avoiding voxelising `limit` full
+/// chunks before falling back to [`CoarseSource::sample`].
+fn exceeds_chunk_budget_children(
+    source: &dyn CoarseSource,
+    level: u8,
+    key: ChunkKey,
+    seed: &CoarseCache,
+    delta: &CoarseCache,
+    limit: u64,
+) -> bool {
+    if limit == 0 {
+        return true;
+    }
+    debug_assert!(level > 0);
+    let mut count = 0u64;
+    let mut stack = Vec::with_capacity(64);
+    for octant in 0..8i64 {
+        stack.push((
+            level - 1,
+            ChunkKey::new(
+                2 * key.x + (octant & 1),
+                2 * key.y + ((octant >> 1) & 1),
+                2 * key.z + ((octant >> 2) & 1),
+            ),
+        ));
+    }
+    while let Some((lvl, k)) = stack.pop() {
+        if seed.contains_key(&(lvl, k)) || delta.contains_key(&(lvl, k)) {
+            continue;
+        }
+        if source.probe(lvl, k) != Probe::Mixed {
+            continue;
+        }
+        if lvl == 0 {
+            count += 1;
+            if count > limit {
+                return true;
+            }
+        } else {
+            for octant in 0..8i64 {
+                stack.push((
+                    lvl - 1,
+                    ChunkKey::new(
+                        2 * k.x + (octant & 1),
+                        2 * k.y + ((octant >> 1) & 1),
+                        2 * k.z + ((octant >> 2) & 1),
+                    ),
+                ));
+            }
+        }
+    }
+    false
 }
 
 fn build_uncached(
@@ -104,31 +204,41 @@ fn build_uncached(
     seed: &CoarseCache,
     delta: &mut CoarseCache,
     budget: &mut u64,
-) -> Result<Option<Arc<CoarseBrick>>, String> {
+) -> Result<BuildOutcome, String> {
     let grid = source.grid();
     match source.probe(level, key) {
-        Probe::Empty => return Ok(None),
+        Probe::Empty => return Ok(BuildOutcome { brick: None, exact: true }),
         Probe::Full(m) => {
             let density = source.densities().get(usize::from(m)).copied().unwrap_or(0.0);
-            return Ok(Some(Arc::new(CoarseBrick::uniform(level, key, grid, m, density))));
+            return Ok(BuildOutcome {
+                brick: Some(Arc::new(CoarseBrick::uniform(level, key, grid, m, density))),
+                exact: true,
+            });
         }
         Probe::Mixed => {}
     }
     if level == 0 {
         if *budget == 0 {
-            return Ok(source.sample(0, key).map(Arc::new));
+            return Ok(BuildOutcome { brick: source.sample(0, key).map(Arc::new), exact: false });
         }
         *budget -= 1;
-        return Ok(source.chunk(key)?.map(Arc::new));
+        return Ok(BuildOutcome { brick: source.chunk(key)?.map(Arc::new), exact: true });
     }
     // The chunks under a block are at most 8^level; the surface's share is far fewer, but only
     // making them says. A budget that runs out part-way leaves the rest to the sample.
-    if *budget == 0 {
-        return Ok(source.sample(level, key).map(Arc::new));
+    let max_chunks = 1u64.checked_shl(3 * u32::from(level)).unwrap_or(u64::MAX);
+    if *budget == 0
+        || (level >= 3
+            && *budget < max_chunks
+            && exceeds_chunk_budget_children(source, level, key, seed, delta, *budget))
+    {
+        *budget = 0;
+        return Ok(BuildOutcome { brick: source.sample(level, key).map(Arc::new), exact: false });
     }
     if level == 1 {
         let mut children: [Option<Arc<CoarseBrick>>; 8] = Default::default();
         let mut mixed_octants: Vec<(usize, ChunkKey)> = Vec::with_capacity(8);
+        let mut all_exact = true;
         for (octant, child) in children.iter_mut().enumerate() {
             let ck = ChunkKey::new(
                 2 * key.x + (octant as i64 & 1),
@@ -136,6 +246,7 @@ fn build_uncached(
                 2 * key.z + ((octant as i64 >> 2) & 1),
             );
             if let Some(hit) = seed.get(&(0, ck)).or_else(|| delta.get(&(0, ck))) {
+                all_exact &= hit.as_ref().is_none_or(|b| b.exact);
                 *child = hit.clone();
             } else {
                 match source.probe(0, ck) {
@@ -163,30 +274,44 @@ fn build_uncached(
             }
         } else {
             for (octant, ck) in mixed_octants {
-                let made = if *budget == 0 {
-                    source.sample(0, ck).map(Arc::new)
+                let (made, exact) = if *budget == 0 {
+                    (source.sample(0, ck).map(Arc::new), false)
                 } else {
                     *budget -= 1;
-                    source.chunk(ck)?.map(Arc::new)
+                    (source.chunk(ck)?.map(Arc::new), true)
                 };
-                delta.insert((0, ck), made.clone());
+                all_exact &= exact;
+                if made.is_some() || exact {
+                    delta.insert((0, ck), made.clone());
+                }
                 children[octant] = made;
             }
         }
         let refs: [Option<&CoarseBrick>; 8] = std::array::from_fn(|o| children[o].as_deref());
-        return Ok(CoarseBrick::of_children(level, key, &refs, grid, source.colours()).map(Arc::new));
+        let brick = CoarseBrick::of_children(level, key, &refs, grid, source.colours()).map(|mut b| {
+            b.exact &= all_exact;
+            Arc::new(b)
+        });
+        return Ok(BuildOutcome { brick, exact: all_exact });
     }
     let mut children: Vec<Option<Arc<CoarseBrick>>> = Vec::with_capacity(8);
+    let mut all_exact = true;
     for octant in 0..8i64 {
         let ck = ChunkKey::new(
             2 * key.x + (octant & 1),
             2 * key.y + (octant >> 1 & 1),
             2 * key.z + (octant >> 2 & 1),
         );
-        children.push(build_with_seed(source, level - 1, ck, seed, delta, budget)?);
+        let child_out = build_with_seed_status(source, level - 1, ck, seed, delta, budget)?;
+        all_exact &= child_out.exact;
+        children.push(child_out.brick);
     }
     let refs: [Option<&CoarseBrick>; 8] = std::array::from_fn(|o| children[o].as_deref());
-    Ok(CoarseBrick::of_children(level, key, &refs, grid, source.colours()).map(Arc::new))
+    let brick = CoarseBrick::of_children(level, key, &refs, grid, source.colours()).map(|mut b| {
+        b.exact &= all_exact;
+        Arc::new(b)
+    });
+    Ok(BuildOutcome { brick, exact: all_exact })
 }
 
 /// The pieces of a plain world as a source: no recipe, base or edits.

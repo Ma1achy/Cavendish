@@ -719,6 +719,15 @@ impl SharedCoarseMemo {
         level: u8,
         key: ChunkKey,
     ) -> Result<Option<Arc<cav_core::voxel::coarse::CoarseBrick>>, String> {
+        Ok(self.get_brick_inner(world, level, key, true)?.brick)
+    }
+
+    fn get_brick_outcome(
+        &self,
+        world: &World,
+        level: u8,
+        key: ChunkKey,
+    ) -> Result<cav_core::voxel::coarse::BuildOutcome, String> {
         self.get_brick_inner(world, level, key, true)
     }
 
@@ -728,19 +737,20 @@ impl SharedCoarseMemo {
         level: u8,
         key: ChunkKey,
         dedupe_in_flight: bool,
-    ) -> Result<Option<Arc<cav_core::voxel::coarse::CoarseBrick>>, String> {
+    ) -> Result<cav_core::voxel::coarse::BuildOutcome, String> {
         if !world.reaches_brick(level, key) {
-            return Ok(None);
+            return Ok(cav_core::voxel::coarse::BuildOutcome { brick: None, exact: true });
         }
         let mut local_cache = cav_core::voxel::coarse::CoarseCache::new();
         if dedupe_in_flight {
             let mut guard = self.inner.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
             loop {
                 if guard.empty_bricks.contains(&(level, key)) {
-                    return Ok(None);
+                    return Ok(cav_core::voxel::coarse::BuildOutcome { brick: None, exact: true });
                 }
                 if let Some(found) = guard.touch_brick((level, key)) {
-                    return Ok(Some(found));
+                    let exact = found.exact;
+                    return Ok(cav_core::voxel::coarse::BuildOutcome { brick: Some(found), exact });
                 }
                 if !guard.in_flight_bricks.contains(&(level, key)) {
                     guard.in_flight_bricks.insert((level, key));
@@ -813,11 +823,11 @@ impl SharedCoarseMemo {
                 inner: cav_sim::world::coarse::CoarseWorld::new(world),
                 memo: self,
             };
-            world.coarse_brick_with_source(&source, level, key, &mut local_cache)
+            world.coarse_brick_with_source_status(&source, level, key, &mut local_cache)
         } else {
-            world.coarse_brick(level, key, &mut local_cache)
+            world.coarse_brick_status(level, key, &mut local_cache)
         };
-        if let Ok(ref val) = built {
+        if let Ok(ref outcome) = built {
             let total = self.max_bytes.load(std::sync::atomic::Ordering::Relaxed);
             let mut guard = self.inner.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
             // Only forward `L1` children built for `level == 2` (`seed_l2_children`), preventing
@@ -830,7 +840,9 @@ impl SharedCoarseMemo {
                     }
                 }
             }
-            guard.store_brick((level, key), val.clone(), total);
+            if outcome.brick.is_some() || outcome.exact {
+                guard.store_brick((level, key), outcome.brick.clone(), total);
+            }
         }
         built
     }
@@ -1583,7 +1595,7 @@ impl Streaming {
         }
 
         if self.use_cut {
-            self.sync_cut_wants(&world, true, false, true);
+            self.sync_cut_wants(&world, true, false, true, true);
         } else {
             let mut wanted = self.non_cut_wants.clone();
             let most = self.caps.resident;
@@ -1673,6 +1685,20 @@ impl Streaming {
         check_gpu: bool,
         keep_settled_ancestors: bool,
         emit_cap_note: bool,
+        allow_defer_provisional: bool,
+    ) {
+        let skip_provisional =
+            allow_defer_provisional && self.background && maker::available() && !maker::can_wait();
+        self.sync_cut_wants_inner(world, check_gpu, keep_settled_ancestors, emit_cap_note, skip_provisional);
+    }
+
+    fn sync_cut_wants_inner(
+        &mut self,
+        world: &World,
+        check_gpu: bool,
+        keep_settled_ancestors: bool,
+        emit_cap_note: bool,
+        skip_provisional: bool,
     ) {
         self.cut_wants_dirty = false;
         self.seen_gpu_readiness = self.cuts.gpu_readiness_stamp();
@@ -1836,6 +1862,11 @@ impl Streaming {
             return;
         }
         let in_flight = self.in_flight();
+        let non_cut_set: HashSet<Want> = if skip_provisional && !self.non_cut_wants.is_empty() {
+            self.non_cut_wants.iter().map(|&(w, _)| w).collect()
+        } else {
+            HashSet::new()
+        };
         self.queue = wanted
             .iter()
             .map(|(w, _)| *w)
@@ -1844,6 +1875,7 @@ impl Streaming {
                     && !self.frame.empty.contains(w)
                     && !self.refused.contains(w)
                     && !in_flight.contains(w)
+                    && !(skip_provisional && w.0 > 0 && !self.cuts.is_known(*w) && !non_cut_set.contains(w))
             })
             .collect();
         self.keep = keep;
@@ -1914,16 +1946,24 @@ impl Streaming {
         }
     }
 
-    fn step_cut_errors_bg(&mut self, hash: u64, world: &Arc<World>) -> bool {
+    fn step_cut_errors_bg(
+        &mut self,
+        hash: u64,
+        world: &Arc<World>,
+    ) -> (bool, Vec<(Want, cav_core::voxel::world::Brick)>) {
         self.ensure_maker(hash, world);
         let answers = self.maker.as_mut().map(maker::Maker::take_cut_errors).unwrap_or_default();
+        let mut bricks = Vec::new();
         let changed = if !answers.is_empty() {
             let mut delta = CutMemory::default();
             let mut built_count = 0u64;
             for (want, res) in answers {
                 match res {
-                    Ok((info, geom, app)) => {
+                    Ok((info, geom, app, opt_brick)) => {
                         delta.insert(want, info, geom, app);
+                        if let Some(brick) = opt_brick {
+                            bricks.push((want, brick));
+                        }
                         built_count += 1;
                     }
                     Err(why) => {
@@ -1948,7 +1988,10 @@ impl Streaming {
         if let Some(maker) = self.maker.as_mut()
             && self.cuts.provisional() > 0
         {
-            let max_in_flight = (2 * maker.threads).max(2);
+            // Keep cut-error concurrency bounded when `KIND_MAKE_ONE` chunks are already waiting so
+            // near-camera terrain chunks interleave promptly instead of starving behind distant cut nodes.
+            let max_in_flight =
+                if self.queue.is_empty() { (2 * maker.threads).max(2) } else { maker.threads.max(2) };
             let room = max_in_flight.saturating_sub(maker.cut_in_flight.len());
             if room > 0 {
                 let candidates =
@@ -1965,7 +2008,7 @@ impl Streaming {
                 }
             }
         }
-        changed
+        (changed, bricks)
     }
 
     fn step_inner(&mut self, most: usize, milliseconds: f64, deadline: Option<web_time::Instant>) -> bool {
@@ -1982,11 +2025,12 @@ impl Streaming {
         self.cuts.set_resident_bytes(self.resident_world_bytes_estimate());
         let use_bg = self.background && maker::available() && (!infinite || maker::can_wait());
         let use_bg_cuts = self.use_cut && use_bg && !maker::can_wait() && !infinite;
-        let cut_step_changed = if use_bg_cuts {
+        let (cut_step_changed, cut_bricks) = if use_bg_cuts {
             self.step_cut_errors_bg(hash, &world)
         } else {
             let timed_ms = milliseconds.min(STEP_MILLISECONDS);
-            if infinite { self.cuts.complete_until(deadline) } else { self.cuts.step(timed_ms) }
+            let ch = if infinite { self.cuts.complete_until(deadline) } else { self.cuts.step(timed_ms) };
+            (ch, Vec::new())
         };
         self.cut_dirty |= cut_step_changed;
         self.cut_wants_dirty |= cut_step_changed;
@@ -1996,27 +2040,43 @@ impl Streaming {
         if self.use_cut
             && (self.needs_sync_cut_wants(check_gpu, keep_ancestors) || self.cuts.any_fast_forwarding())
         {
-            self.sync_cut_wants(&world, check_gpu, keep_ancestors, false);
+            self.sync_cut_wants(&world, check_gpu, keep_ancestors, false, !infinite);
         }
-        let changed = if use_bg {
-            self.hand_out(hash, &world, most, milliseconds, check_gpu, keep_ancestors)
-        } else {
-            // Subtract cut time from the caller's budget so tight UI ticks (`<= 6 ms`) share one
-            // frame slice cleanly while large finite caller budgets keep their remaining allowance.
-            let make_ms = if infinite {
-                milliseconds
+        let mut took_cut_bricks = false;
+        for (want, brick) in cut_bricks {
+            if self.keep.contains(&want)
+                && !self.is_resident(&want)
+                && !self.refused.contains(&want)
+                && self.take(hash, &world.grid, want, Made::Brick(Some(brick)))
+            {
+                took_cut_bricks = true;
+                self.queue.retain(|w| *w != want);
+                self.frame.waiting.remove(&want);
+            }
+        }
+        if took_cut_bricks && self.use_cut && self.needs_sync_cut_wants(check_gpu, keep_ancestors) {
+            self.sync_cut_wants(&world, check_gpu, keep_ancestors, false, !infinite);
+        }
+        let changed = took_cut_bricks
+            | if use_bg {
+                self.hand_out(hash, &world, most, milliseconds, check_gpu, keep_ancestors)
             } else {
-                (milliseconds - started.elapsed().as_secs_f64() * 1e3).max(0.0)
+                // Subtract cut time from the caller's budget so tight UI ticks (`<= 6 ms`) share one
+                // frame slice cleanly while large finite caller budgets keep their remaining allowance.
+                let make_ms = if infinite {
+                    milliseconds
+                } else {
+                    (milliseconds - started.elapsed().as_secs_f64() * 1e3).max(0.0)
+                };
+                self.make(hash, &world, most, make_ms, deadline, check_gpu, keep_ancestors)
             };
-            self.make(hash, &world, most, make_ms, deadline, check_gpu, keep_ancestors)
-        };
         if self.use_cut {
             self.cuts.set_resident_bytes(self.resident_world_bytes_estimate());
             if self.cuts.enforce_byte_budget() {
                 self.cut_dirty = true;
                 self.cut_wants_dirty = true;
                 self.refused.clear();
-                self.sync_cut_wants(&world, check_gpu, keep_ancestors, false);
+                self.sync_cut_wants(&world, check_gpu, keep_ancestors, false, !infinite);
             }
         }
         self.update_memo_budget();
@@ -2054,7 +2114,7 @@ impl Streaming {
         }
         if self.use_cut && took_any && self.needs_sync_cut_wants(check_gpu, keep_ancestors) {
             let before_bytes = self.bytes;
-            self.sync_cut_wants(world, check_gpu, keep_ancestors, false);
+            self.sync_cut_wants(world, check_gpu, keep_ancestors, false, !wait);
             changed |= self.bytes != before_bytes;
         }
         // The cache's notes, when no thread holds it (the frame never waits for a file).
@@ -2268,7 +2328,7 @@ impl Streaming {
                 && self.needs_sync_cut_wants(check_gpu, keep_ancestors)
             {
                 let before_bytes = self.bytes;
-                self.sync_cut_wants(world, check_gpu, keep_ancestors, false);
+                self.sync_cut_wants(world, check_gpu, keep_ancestors, false, !infinite);
                 changed |= self.bytes != before_bytes;
             }
             longest = longest.max(batch_started.elapsed().as_secs_f64() * 1e3);
@@ -2276,7 +2336,7 @@ impl Streaming {
         if self.use_cut {
             if self.needs_sync_cut_wants(check_gpu, keep_ancestors) {
                 let before_bytes = self.bytes;
-                self.sync_cut_wants(world, check_gpu, keep_ancestors, false);
+                self.sync_cut_wants(world, check_gpu, keep_ancestors, false, !infinite);
                 changed |= self.bytes != before_bytes;
             }
         } else {
@@ -3233,7 +3293,7 @@ pub(crate) mod tests {
         assert!(!s.take(hash, &grid, bad_want, Made::Refused("poisoned brick".to_owned())));
         assert!(s.take_notes().is_empty(), "duplicate refusal must not leak notes");
 
-        s.sync_cut_wants(&world_arc, true, false, false);
+        s.sync_cut_wants(&world_arc, true, false, false, false);
         assert!(
             !s.queue.contains(&bad_want),
             "refused want {bad_want:?} must never be re-queued on steady frames"
@@ -3354,7 +3414,7 @@ pub(crate) mod tests {
                 let mut count = 0u64;
                 for (w, res) in answers {
                     match res {
-                        Ok((info, geom, app)) => {
+                        Ok((info, geom, app, _)) => {
                             delta.insert(w, info, geom, app);
                             count += 1;
                         }
@@ -3505,6 +3565,523 @@ pub(crate) mod tests {
              World::new={world_new_ms:.2} ms | spec_cache_key={spec_key_ms:.2} ms | \
              initial_provisional={initial_prov} | sync_cuts_step={sync_cut_step_ms:.2} ms | \
              bg_dispatch={ui_dispatch_us:.1} us | bg_recall_refresh={ui_recall_refresh_us:.1} us"
+        );
+    }
+
+    #[test]
+    #[ignore = "paired Wave 8D release CPU microbenchmark (simulated 6-worker web world load)"]
+    fn opt_wave8d_bench_web_world_load() {
+        use std::cell::RefCell;
+        use std::rc::Rc;
+        use std::sync::mpsc;
+
+        use super::maker_web_test as web_maker;
+
+        struct WorkerPoolRemote {
+            txs: Vec<mpsc::Sender<(u64, Vec<u8>)>>,
+            rx: mpsc::Receiver<(u64, Vec<u8>)>,
+            ready: RefCell<HashMap<u64, Vec<u8>>>,
+            next_ticket: std::cell::Cell<u64>,
+            next_worker: std::cell::Cell<usize>,
+            sent_world: RefCell<Vec<HashSet<u64>>>,
+            joins: Vec<std::thread::JoinHandle<()>>,
+        }
+
+        impl WorkerPoolRemote {
+            fn new(workers: usize) -> Self {
+                let (ans_tx, rx) = mpsc::channel();
+                let mut txs = Vec::with_capacity(workers);
+                let mut joins = Vec::with_capacity(workers);
+                for _ in 0..workers {
+                    let (job_tx, job_rx) = mpsc::channel::<(u64, Vec<u8>)>();
+                    let ans_tx = ans_tx.clone();
+                    joins.push(std::thread::spawn(move || {
+                        while let Ok((ticket, req)) = job_rx.recv() {
+                            let ans = wire::serve(&req);
+                            if ans_tx.send((ticket, ans)).is_err() {
+                                break;
+                            }
+                        }
+                    }));
+                    txs.push(job_tx);
+                }
+                Self {
+                    txs,
+                    rx,
+                    ready: RefCell::new(HashMap::new()),
+                    next_ticket: std::cell::Cell::new(1),
+                    next_worker: std::cell::Cell::new(0),
+                    sent_world: RefCell::new(vec![HashSet::new(); workers]),
+                    joins,
+                }
+            }
+            fn drain_ready(&self) {
+                while let Ok((ticket, ans)) = self.rx.try_recv() {
+                    self.ready.borrow_mut().insert(ticket, ans);
+                }
+            }
+            fn wait_one(&self) {
+                self.drain_ready();
+                if self.ready.borrow().is_empty()
+                    && let Ok((ticket, ans)) = self.rx.recv()
+                {
+                    self.ready.borrow_mut().insert(ticket, ans);
+                }
+                self.drain_ready();
+            }
+        }
+
+        impl Drop for WorkerPoolRemote {
+            fn drop(&mut self) {
+                self.txs.clear();
+                for j in self.joins.drain(..) {
+                    let _ = j.join();
+                }
+            }
+        }
+
+        impl wire::Remote for WorkerPoolRemote {
+            fn send(&self, request: Vec<u8>) -> u64 {
+                let ticket = self.next_ticket.get();
+                self.next_ticket.set(ticket + 1);
+                let slot = if let Some(aff) = wire::request_affinity(&request) {
+                    (aff as usize) % self.txs.len()
+                } else {
+                    let s = self.next_worker.get() % self.txs.len();
+                    self.next_worker.set(s + 1);
+                    s
+                };
+                let wire_req = if let Some(h) = wire::needs_world(&request)
+                    && self.sent_world.borrow_mut()[slot].insert(h)
+                    && let Some(spec_json) = wire::world_bytes(h)
+                {
+                    wire::with_world(&request, h, &spec_json)
+                } else {
+                    request
+                };
+                self.txs[slot].send((ticket, wire_req)).expect("worker alive");
+                ticket
+            }
+            fn flush(&self) {
+                self.drain_ready();
+            }
+            fn take(&self, ticket: u64) -> Option<Vec<u8>> {
+                self.drain_ready();
+                self.ready.borrow_mut().remove(&ticket)
+            }
+            fn workers(&self) -> usize {
+                self.txs.len()
+            }
+        }
+
+        for (scene_name, eye_pos, target_pos) in [
+            ("alpine-valley", [10.0, -92.0, 18.0], [-6.0, 14.0, 20.0]),
+            ("aegean-village", [44.0, -76.0, 20.0], [0.0, 10.0, 14.0]),
+        ] {
+            let spec = cav_sim::load(scene_name).expect(scene_name);
+            let world_spec = spec.world.as_ref().expect("world");
+            let world_arc = Arc::new(World::new(world_spec));
+            let wire_key = wire::spec_cache_key(world_spec);
+            wire::hold_world(wire_key, world_spec);
+
+            // 1. Per-level single-node `KIND_CUT_ERROR` latency on a fresh worker thread.
+            let spec_json = serde_json::to_vec(world_spec).unwrap();
+            let top = cav_sim::world::cut::WorldCut::new(&world_arc)
+                .map_or(4, |c| cav_sim::world::cut::CutSource::top_level(&c));
+            let eye_v = Vec3::from_array(eye_pos);
+            let mut level_reqs = Vec::new();
+            for lvl in (1..=top).rev() {
+                let (lo, hi) = world_arc.grid.bricks_of(lvl, &world_arc.extent().unwrap());
+                let mut best = None;
+                let mut best_d = f64::INFINITY;
+                for z in lo.z..=hi.z {
+                    for y in lo.y..=hi.y {
+                        for x in lo.x..=hi.x {
+                            let k = ChunkKey::new(x, y, z);
+                            if world_arc.reaches_brick(lvl, k) {
+                                let d = (world_arc.grid.brick_box(lvl, k).centre() - eye_v).length();
+                                if d < best_d {
+                                    best_d = d;
+                                    best = Some(k);
+                                }
+                            }
+                        }
+                    }
+                }
+                if let Some(k) = best {
+                    level_reqs.push((lvl, wire::cut_error_request(wire_key, (lvl, k))));
+                }
+            }
+            let level_ms = std::thread::spawn(move || {
+                let init_req =
+                    wire::cut_error_request(wire_key, (0, ChunkKey::new(999_999, 999_999, 999_999)));
+                let _ = wire::serve(&wire::with_world(&init_req, wire_key, &spec_json));
+                let mut out = Vec::new();
+                for (lvl, req) in level_reqs {
+                    let t0 = web_time::Instant::now();
+                    let ans = wire::serve(&req);
+                    let ms = t0.elapsed().as_secs_f64() * 1e3;
+                    let _ = wire::decode_cut_error_answer(&ans).unwrap().unwrap();
+                    out.push((lvl, ms));
+                }
+                out
+            })
+            .join()
+            .unwrap();
+            let level_str: Vec<String> = level_ms.iter().map(|(l, ms)| format!("L{l}={ms:.2}ms")).collect();
+
+            // 2. Simulated 6-worker web load until `PaneCuts` settles + first 32 visible items made.
+            let pool = Rc::new(WorkerPoolRemote::new(6));
+            wire::install(pool.clone() as Rc<dyn wire::Remote>);
+            let mut view =
+                ViewSpec::framing(&spec, NamedView::Top, Projection::Perspective, DrawStyle::Shaded);
+            let dir = Vec3::from_array(target_pos) - eye_v;
+            view.target = target_pos;
+            view.distance = dir.length();
+            let horiz = dir.x.hypot(dir.y);
+            view.yaw = (-dir.x).atan2(-dir.y).to_degrees();
+            view.pitch = (-dir.z).atan2(horiz).to_degrees();
+            let views = [view];
+            let contents = [PaneContent::Scene];
+
+            let t_load = web_time::Instant::now();
+            let mut bg_cuts = cuts::PaneCuts::default();
+            bg_cuts.refresh(&world_arc, world_spec.lod.cut_tau_px(), &views, &contents, |_| true);
+            let memo = Arc::new(SharedCoarseMemo::default());
+            let mut maker = web_maker::Maker::new(
+                world_spec.hash(),
+                wire_key,
+                true,
+                DEFAULT_SURFACE_MIN_LEVEL,
+                Arc::clone(&world_arc),
+                None,
+                memo,
+                6,
+            );
+            let mut resident: HashSet<Want> = HashSet::new();
+            let mut refused: HashSet<Want> = HashSet::new();
+            let mut empty_set: HashSet<Want> = HashSet::new();
+            let mut cut_settled_ms = None;
+            let mut first_visible_ms = None;
+            let mut thirty_two_ms = None;
+            let mut cut_jobs = 0usize;
+            let mut make_jobs = 0usize;
+
+            loop {
+                if t_load.elapsed().as_secs_f64() > 60.0 {
+                    break;
+                }
+                let cut_answers = maker.take_cut_errors();
+                if !cut_answers.is_empty() {
+                    let mut delta = CutMemory::default();
+                    let mut count = 0u64;
+                    let mut piggybacked = Vec::new();
+                    for (w, res) in cut_answers {
+                        match res {
+                            Ok((info, geom, app, opt_brick)) => {
+                                delta.insert(w, info, geom, app);
+                                if let Some(b) = opt_brick {
+                                    piggybacked.push((w, b));
+                                }
+                                count += 1;
+                            }
+                            Err(_) => {
+                                refused.insert(w);
+                                delta.insert(
+                                    w,
+                                    cav_sim::world::cut::NodeInfo { empty: false, error: 0, cost: 1 },
+                                    0,
+                                    0,
+                                );
+                            }
+                        }
+                    }
+                    bg_cuts.recall(&delta);
+                    bg_cuts.record_external_builds(count);
+                    let _ = bg_cuts.refresh_known();
+                    let cut_set: HashSet<Want> = bg_cuts.list(0).unwrap_or(&[]).iter().copied().collect();
+                    for (w, _) in piggybacked {
+                        if cut_set.contains(&w) {
+                            resident.insert(w);
+                        }
+                    }
+                }
+                for (w, made) in maker.done(false) {
+                    match made {
+                        Made::Chunk(Some(_)) | Made::Brick(Some(_)) | Made::Coarse(Some(_)) => {
+                            resident.insert(w);
+                        }
+                        Made::Chunk(None) | Made::Brick(None) | Made::Coarse(None) => {
+                            empty_set.insert(w);
+                        }
+                        Made::Refused(_) => {
+                            refused.insert(w);
+                        }
+                        _ => {}
+                    }
+                }
+                let visible_ready = {
+                    let cut_list = bg_cuts.list(0).unwrap_or(&[]);
+                    cut_list.iter().filter(|w| resident.contains(w)).count()
+                };
+                if first_visible_ms.is_none() && visible_ready >= 1 {
+                    first_visible_ms = Some(t_load.elapsed().as_secs_f64() * 1e3);
+                }
+                if thirty_two_ms.is_none() && visible_ready >= 32 {
+                    thirty_two_ms = Some(t_load.elapsed().as_secs_f64() * 1e3);
+                }
+                if bg_cuts.provisional() == 0 && cut_settled_ms.is_none() {
+                    cut_settled_ms = Some(t_load.elapsed().as_secs_f64() * 1e3);
+                }
+                if cut_settled_ms.is_some() && thirty_two_ms.is_some() {
+                    break;
+                }
+                let cut_list = bg_cuts.list(0).unwrap_or(&[]);
+                let mut wants: Vec<(Want, f64)> = cut_list
+                    .iter()
+                    .copied()
+                    .filter(|w| {
+                        !resident.contains(w)
+                            && !empty_set.contains(w)
+                            && !refused.contains(w)
+                            && !maker.in_flight.contains(w)
+                            && !(w.0 > 0 && !bg_cuts.is_known(*w))
+                    })
+                    .map(|w| {
+                        let d = (world_arc.grid.brick_box(w.0, w.1).centre() - eye_v).length()
+                            / world_arc.grid.brick_side(w.0);
+                        (w, d)
+                    })
+                    .collect();
+                wants.sort_by(|a, b| a.1.total_cmp(&b.1).then(a.0.cmp(&b.0)));
+                let cut_cap = if wants.is_empty() { 12usize } else { 6usize };
+                let room = cut_cap.saturating_sub(maker.cut_in_flight.len());
+                if room > 0 && bg_cuts.provisional() > 0 {
+                    for w in bg_cuts.provisional_nodes(room + maker.cut_in_flight.len() + refused.len()) {
+                        if maker.cut_in_flight.len() >= cut_cap {
+                            break;
+                        }
+                        if !maker.cut_in_flight.contains(&w) && !refused.contains(&w) {
+                            maker.send_cut_error(w);
+                            cut_jobs += 1;
+                        }
+                    }
+                }
+                for (w, _) in wants {
+                    if maker.in_flight.len() >= 12 {
+                        break;
+                    }
+                    maker.send(w, cav_prof::context());
+                    make_jobs += 1;
+                }
+                pool.wait_one();
+            }
+            eprintln!(
+                "OPT_WAVE8D_BENCH scene={scene_name} cut_levels=[{}] cut_settled_ms={:.1} \
+                 first_visible_ms={:.1} visible_32_ms={:.1} cut_jobs={cut_jobs} make_jobs={make_jobs} \
+                 cut_nodes={}",
+                level_str.join(", "),
+                cut_settled_ms.unwrap_or(-1.0),
+                first_visible_ms.unwrap_or(-1.0),
+                thirty_two_ms.unwrap_or(-1.0),
+                bg_cuts.list(0).map_or(0, |l| l.len()),
+            );
+        }
+    }
+
+    #[test]
+    fn alpine_valley_web_worker_cut_prioritizes_near_camera_and_piggybacks_bricks() {
+        use std::cell::RefCell;
+        use std::rc::Rc;
+
+        use super::maker_web_test as web_maker;
+
+        struct DirectWireRemote {
+            queue: RefCell<VecDeque<(u64, Vec<u8>)>>,
+            ready: RefCell<HashMap<u64, Vec<u8>>>,
+            next_ticket: std::cell::Cell<u64>,
+        }
+
+        impl DirectWireRemote {
+            fn new() -> Self {
+                Self {
+                    queue: RefCell::new(VecDeque::new()),
+                    ready: RefCell::new(HashMap::new()),
+                    next_ticket: std::cell::Cell::new(1),
+                }
+            }
+            fn serve_all(&self) -> usize {
+                let mut count = 0;
+                while let Some((ticket, req)) = self.queue.borrow_mut().pop_front() {
+                    let wire_req = if let Some(h) = wire::needs_world(&req)
+                        && let Some(spec) = wire::world_bytes(h)
+                    {
+                        wire::with_world(&req, h, &spec)
+                    } else {
+                        req
+                    };
+                    self.ready.borrow_mut().insert(ticket, wire::serve(&wire_req));
+                    count += 1;
+                }
+                count
+            }
+        }
+
+        impl wire::Remote for DirectWireRemote {
+            fn send(&self, request: Vec<u8>) -> u64 {
+                let t = self.next_ticket.get();
+                self.next_ticket.set(t + 1);
+                self.queue.borrow_mut().push_back((t, request));
+                t
+            }
+            fn take(&self, ticket: u64) -> Option<Vec<u8>> {
+                self.ready.borrow_mut().remove(&ticket)
+            }
+            fn workers(&self) -> usize {
+                6
+            }
+        }
+
+        let spec = cav_sim::load("alpine-valley").expect("alpine-valley");
+        let world_spec = spec.world.as_ref().expect("world");
+        let world_arc = Arc::new(World::new(world_spec));
+        let wire_key = wire::spec_cache_key(world_spec);
+        wire::hold_world(wire_key, world_spec);
+        let remote = Rc::new(DirectWireRemote::new());
+        wire::install(remote.clone() as Rc<dyn wire::Remote>);
+
+        let eye_pos = [10.0, -92.0, 18.0];
+        let target_pos = [-6.0, 14.0, 20.0];
+        let to_eye = Vec3::from_array(eye_pos) - Vec3::from_array(target_pos);
+        let mut view = ViewSpec::framing(&spec, NamedView::Top, Projection::Perspective, DrawStyle::Shaded);
+        view.target = target_pos;
+        view.distance = to_eye.length();
+        view.yaw = to_eye.y.atan2(to_eye.x).to_degrees();
+        view.pitch = to_eye.z.atan2(to_eye.x.hypot(to_eye.y)).to_degrees();
+        let eye_v = cav_sim::world::clipmap::lod_centre(&view);
+
+        let mut cuts = cuts::PaneCuts::default();
+        cuts.refresh(&world_arc, world_spec.lod.cut_tau_px(), &[view], &[PaneContent::Scene], |_| true);
+        let mut maker = web_maker::Maker::new(
+            world_spec.hash(),
+            wire_key,
+            true,
+            DEFAULT_SURFACE_MIN_LEVEL,
+            Arc::clone(&world_arc),
+            None,
+            Arc::new(SharedCoarseMemo::default()),
+            6,
+        );
+
+        // Provisional nodes must be ordered nearest-to-camera (normalized by brick side) first.
+        let prov = cuts.provisional_nodes(64);
+        assert!(!prov.is_empty());
+        let norms: Vec<f64> = prov
+            .iter()
+            .map(|&(lvl, k)| {
+                let b = world_arc.grid.brick_box(lvl, k);
+                let dx = (b.lo.x - eye_v.x).max(eye_v.x - b.hi.x).max(0.0);
+                let dy = (b.lo.y - eye_v.y).max(eye_v.y - b.hi.y).max(0.0);
+                let dz = (b.lo.z - eye_v.z).max(eye_v.z - b.hi.z).max(0.0);
+                (dx * dx + dy * dy + dz * dz).sqrt() / world_arc.grid.brick_side(lvl)
+            })
+            .collect();
+        for w in norms.windows(2) {
+            assert!(w[0] <= w[1] + 1e-12, "provisional nodes must be sorted nearest-first: {norms:?}");
+        }
+
+        // Run a few fast cut-error waves until L0..L3 nodes near the camera appear, verifying
+        // `L4+` evaluates rapidly via `sample_pieces`, `L1..L3` piggybacks `Brick`s, and `L0`
+        // chunks around the hero camera return valid occupied matter.
+        let mut piggybacked_bricks = 0usize;
+        let mut l0_built = 0usize;
+        for _wave in 0..8 {
+            for w in cuts.provisional_nodes(12) {
+                if !maker.cut_in_flight.contains(&w) {
+                    maker.send_cut_error(w);
+                }
+            }
+            assert!(remote.serve_all() > 0);
+            let mut delta = CutMemory::default();
+            let mut count = 0u64;
+            for (w, res) in maker.take_cut_errors() {
+                let (info, geom, app, opt_brick) = res.expect("cut-error valid");
+                if opt_brick.is_some() {
+                    piggybacked_bricks += 1;
+                }
+                delta.insert(w, info, geom, app);
+                count += 1;
+            }
+            cuts.recall(&delta);
+            cuts.record_external_builds(count);
+            let _ = cuts.refresh_known();
+            let list = cuts.list(0).unwrap_or(&[]);
+            if list.iter().any(|&(l, _)| l == 0) {
+                for &(l, k) in list.iter().filter(|&&(l, _)| l == 0).take(4) {
+                    maker.send((l, k), cav_prof::context());
+                }
+                remote.serve_all();
+                for (_w, made) in maker.done(false) {
+                    if let Made::Chunk(Some(cells)) = made
+                        && !cells.leaves.is_empty()
+                    {
+                        l0_built += 1;
+                    }
+                }
+                if l0_built > 0 && piggybacked_bricks > 0 {
+                    break;
+                }
+            }
+        }
+        assert!(piggybacked_bricks > 0, "L1..L3 cut-error jobs must piggyback visual Bricks");
+        assert!(l0_built > 0, "near-camera alpine-valley L0 terrain/forest chunks must load rapidly");
+    }
+
+    #[test]
+    fn non_cut_wants_are_not_starved_when_skip_provisional_is_active() {
+        let mut spec = cut_spec();
+        if let Some(world) = spec.world.as_mut() {
+            world.pieces.push(cav_sim::world::PieceSpec {
+                label: "distant_beacon".into(),
+                material: 0,
+                kind: cav_sim::world::PieceKind::Box { centre: [100.0, 100.0, 0.0], size: [6.0, 6.0, 6.0] },
+            });
+        }
+        let view = view_above([5.0, 5.0, 0.0], 80.0);
+        let views = [view];
+        let contents = [PaneContent::Scene];
+        let non_cut_l1: Want = (1, ChunkKey::new(1, 1, 0));
+        let non_cut_list = [non_cut_l1];
+        let lists = [Some(non_cut_list.as_slice())];
+
+        let mut s = Streaming { use_cut: true, ..Streaming::default() };
+        s.refresh_with(&spec, &views, &contents, &lists);
+        let (_, world) = s.world().expect("world loaded");
+        let world_arc = Arc::clone(world);
+        let prov_cut =
+            s.cuts.provisional_nodes(16).into_iter().find(|w| w.0 > 0).expect("provisional cut node");
+        assert_ne!(prov_cut, non_cut_l1);
+        assert!(!s.cuts.is_known(prov_cut));
+
+        // When `skip_provisional` is true (interactive web frames), provisional cut nodes `w.0 > 0`
+        // wait for background `KIND_CUT_ERROR`, while `non_cut_wants` `level > 0` entries must stay
+        // queued so tower `LodView` / non-cut panes are never starved.
+        s.sync_cut_wants_inner(&world_arc, true, false, false, true);
+        assert!(
+            s.queue.contains(&non_cut_l1),
+            "level > 0 entry in non_cut_wants must NOT be skipped when skip_provisional is true"
+        );
+        assert!(
+            !s.queue.contains(&prov_cut),
+            "provisional cut node must be deferred when skip_provisional is true"
+        );
+
+        // Control (`skip_provisional == false`, matching `settle_step` where `infinite == true`):
+        // provisional cut nodes are NOT deferred.
+        s.sync_cut_wants_inner(&world_arc, true, false, false, false);
+        assert!(
+            s.queue.contains(&prov_cut) && s.queue.contains(&non_cut_l1),
+            "when skip_provisional is false, both provisional cut nodes and non_cut_wants must be queued"
         );
     }
 }

@@ -94,16 +94,29 @@ impl CutSource for WorldCut<'_> {
         let entry = if !self.world.reaches_brick(level, key) {
             empty
         } else {
-            match self.world.coarse_brick(level, key, &mut self.cache.borrow_mut()) {
-                Ok(None) => empty,
-                Ok(Some(brick)) => MemoEntry {
-                    info: NodeInfo {
-                        empty: false,
-                        error: to_error_units(&self.world.grid, f64::from(brick.error.total())),
-                        cost: (brick.quadric.len() as u64).max(1),
+            match self.world.coarse_brick_status(level, key, &mut self.cache.borrow_mut()) {
+                Ok(out) => match out.brick {
+                    None if out.exact => empty,
+                    None => {
+                        let cell_err = to_error_units(
+                            &self.world.grid,
+                            self.world.grid.pitch * f64::from(1u32 << level),
+                        );
+                        MemoEntry {
+                            info: NodeInfo { empty: false, error: cell_err, cost: 1 },
+                            geom_error: cell_err,
+                            app_error: cell_err,
+                        }
+                    }
+                    Some(brick) => MemoEntry {
+                        info: NodeInfo {
+                            empty: false,
+                            error: to_error_units(&self.world.grid, f64::from(brick.error.total())),
+                            cost: (brick.quadric.len() as u64).max(1),
+                        },
+                        geom_error: to_error_units(&self.world.grid, f64::from(brick.error.geom_total())),
+                        app_error: to_error_units(&self.world.grid, f64::from(brick.error.app_total())),
                     },
-                    geom_error: to_error_units(&self.world.grid, f64::from(brick.error.geom_total())),
-                    app_error: to_error_units(&self.world.grid, f64::from(brick.error.app_total())),
                 },
                 Err(_) => {
                     self.failed.set(self.failed.get() + 1);
