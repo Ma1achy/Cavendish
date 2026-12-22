@@ -22,7 +22,8 @@ use cav_core::voxel::Aabb;
 use cav_core::voxel::Cover;
 use cav_core::voxel::coarse::mesh::{Mesher, Neighbourhood, SurfaceMesh};
 use cav_core::voxel::coarse::{
-    CoarseBrick, CoarseCache, CoarseSource, Probe, build, build_with_seed, sample_pieces,
+    BuildOutcome, CoarseBrick, CoarseCache, CoarseSource, Probe, build_status, build_with_seed_status,
+    sample_pieces,
 };
 use cav_core::voxel::world::{ChunkKey, Piece, Solid, WorldGrid};
 
@@ -282,6 +283,12 @@ impl CoarseSource for CoarseWorld<'_> {
 
     fn probe(&self, level: u8, key: ChunkKey) -> Probe {
         let boxed = self.world.grid.brick_box(level, key);
+        // Every voxel sample point inside `boxed` lies at least `0.5 * subcell` inside each face,
+        // so shrinking the probe box by `0.45 * subcell` safely proves air without missing any
+        // real occupied sample (`LT-5`/`cut_tree` phantom-box invariance).
+        let margin = 0.45 * self.world.grid.pitch / f64::from(self.world.grid.supersample.max(1));
+        let inset = cav_core::Vec3::new(margin, margin, margin);
+        let sample_box = Aabb::new(boxed.lo + inset, boxed.hi - inset);
         self.world.record_reach();
         // A base changes what any block holds. An edit changes only the blocks that hold an edited
         // chunk: elsewhere the pieces alone say (so a far block keeps its shortcut and spends no
@@ -292,26 +299,26 @@ impl CoarseSource for CoarseWorld<'_> {
         }
         let no_shortcut = self.world.base.is_some() || has_override;
         for (solid, material) in &self.world.solids {
-            if !solid.bounds().overlaps(&boxed) {
+            if !solid.bounds().overlaps(&sample_box) {
                 continue;
             }
-            match solid.cover(&boxed) {
+            match solid.cover(&sample_box) {
                 Cover::Outside => {}
                 Cover::Inside if !no_shortcut => return Probe::Full(*material),
                 _ => return Probe::Mixed,
             }
         }
         if let Some(prefab_index) = &self.world.prefab_index
-            && prefab_index.any_overlapping(&boxed, None)
+            && prefab_index.any_overlapping(&sample_box, None)
         {
             return Probe::Mixed;
         }
         if let Some(generator) = &self.world.generator {
             for solid in generator.solids() {
-                if !solid.bounds().overlaps(&boxed) {
+                if !solid.bounds().overlaps(&sample_box) {
                     continue;
                 }
-                match solid.probe_cover(&boxed) {
+                match solid.probe_cover(&sample_box) {
                     Cover::Outside => {}
                     Cover::Inside if !no_shortcut => return Probe::Full(solid.material()),
                     _ => return Probe::Mixed,
@@ -351,8 +358,7 @@ impl CoarseSource for CoarseWorld<'_> {
 
     fn sample(&self, level: u8, key: ChunkKey) -> Option<CoarseBrick> {
         let world = self.world;
-        let cell = world.grid.pitch * f64::from(1u32 << level);
-        let query = world.grid.brick_box(level, key).grown(cell * 2.0);
+        let query = world.grid.brick_box(level, key);
         let local_prefabs =
             world.prefab_index.as_ref().map(|idx| idx.local_slices(&query)).unwrap_or_default();
         let mut pieces: Vec<Piece<'_>> = Vec::with_capacity(
@@ -446,6 +452,33 @@ impl World {
         self
     }
 
+    /// Chunk budget for [`Self::coarse_brick`] at `level`: `L1`..`L3` use [`COARSE_CHUNK_BUDGET`]
+    /// (preserving 100% of `LT-5`/`LT-6`/`LT-12` exactness), while `L4+` uses a small exact
+    /// budget (`16` chunks) when `base.is_none()` so sparse/thin features build accurately in `< 2 ms`
+    /// while dense rolling terrain or forests fast-path immediately to [`sample_pieces`].
+    #[must_use]
+    fn coarse_chunk_budget(&self, level: u8) -> u64 {
+        if self.base.is_none() && level >= 4 {
+            return 16;
+        }
+        COARSE_CHUNK_BUDGET
+    }
+
+    /// As [`Self::coarse_brick`], returning [`BuildOutcome`] so cut evaluators distinguish a
+    /// proven-empty `None` from an over-budget `sample_pieces` miss on a non-empty subtree.
+    ///
+    /// # Errors
+    /// When a chunk cannot be made (its caps).
+    pub fn coarse_brick_status(
+        &self,
+        level: u8,
+        key: ChunkKey,
+        cache: &mut CoarseCache,
+    ) -> Result<BuildOutcome, String> {
+        let mut budget = self.coarse_chunk_budget(level);
+        build_status(&CoarseWorld::new(self), level, key, cache, &mut budget)
+    }
+
     /// The coarse brick of `level` and `key` ([`CoarseBrick`]: fractions, masses, materials,
     /// normals, quadrics and error), using and filling `cache` so a pyramid is built once, or
     /// `None` when it holds nothing. At most [`COARSE_CHUNK_BUDGET`] chunks are made for it.
@@ -458,8 +491,22 @@ impl World {
         key: ChunkKey,
         cache: &mut CoarseCache,
     ) -> Result<Option<Arc<CoarseBrick>>, String> {
-        let mut budget = COARSE_CHUNK_BUDGET;
-        build(&CoarseWorld::new(self), level, key, cache, &mut budget)
+        Ok(self.coarse_brick_status(level, key, cache)?.brick)
+    }
+
+    /// As [`Self::coarse_brick_with_seed`], returning [`BuildOutcome`].
+    ///
+    /// # Errors
+    /// When a chunk cannot be made (its caps).
+    pub fn coarse_brick_with_seed_status(
+        &self,
+        level: u8,
+        key: ChunkKey,
+        seed: &CoarseCache,
+        delta: &mut CoarseCache,
+    ) -> Result<BuildOutcome, String> {
+        let mut budget = self.coarse_chunk_budget(level);
+        build_with_seed_status(&CoarseWorld::new(self), level, key, seed, delta, &mut budget)
     }
 
     /// Variant of [`Self::coarse_brick`] that consults a read-only `seed` cache without cloning it
@@ -474,8 +521,22 @@ impl World {
         seed: &CoarseCache,
         delta: &mut CoarseCache,
     ) -> Result<Option<Arc<CoarseBrick>>, String> {
-        let mut budget = COARSE_CHUNK_BUDGET;
-        build_with_seed(&CoarseWorld::new(self), level, key, seed, delta, &mut budget)
+        Ok(self.coarse_brick_with_seed_status(level, key, seed, delta)?.brick)
+    }
+
+    /// As [`Self::coarse_brick_status`], reading through a caller-supplied [`CoarseSource`].
+    ///
+    /// # Errors
+    /// When a chunk cannot be made (its caps).
+    pub fn coarse_brick_with_source_status(
+        &self,
+        source: &dyn CoarseSource,
+        level: u8,
+        key: ChunkKey,
+        cache: &mut CoarseCache,
+    ) -> Result<BuildOutcome, String> {
+        let mut budget = self.coarse_chunk_budget(level);
+        build_status(source, level, key, cache, &mut budget)
     }
 
     /// As [`Self::coarse_brick`], reading through a caller-supplied [`CoarseSource`].
@@ -489,8 +550,23 @@ impl World {
         key: ChunkKey,
         cache: &mut CoarseCache,
     ) -> Result<Option<Arc<CoarseBrick>>, String> {
-        let mut budget = COARSE_CHUNK_BUDGET;
-        build(source, level, key, cache, &mut budget)
+        Ok(self.coarse_brick_with_source_status(source, level, key, cache)?.brick)
+    }
+
+    /// As [`Self::coarse_brick_with_seed_status`], reading through a caller-supplied [`CoarseSource`].
+    ///
+    /// # Errors
+    /// When a chunk cannot be made (its caps).
+    pub fn coarse_brick_with_seed_and_source_status(
+        &self,
+        source: &dyn CoarseSource,
+        level: u8,
+        key: ChunkKey,
+        seed: &CoarseCache,
+        delta: &mut CoarseCache,
+    ) -> Result<BuildOutcome, String> {
+        let mut budget = self.coarse_chunk_budget(level);
+        build_with_seed_status(source, level, key, seed, delta, &mut budget)
     }
 
     /// As [`Self::coarse_brick_with_seed`], reading through a caller-supplied [`CoarseSource`].
@@ -505,8 +581,7 @@ impl World {
         seed: &CoarseCache,
         delta: &mut CoarseCache,
     ) -> Result<Option<Arc<CoarseBrick>>, String> {
-        let mut budget = COARSE_CHUNK_BUDGET;
-        build_with_seed(source, level, key, seed, delta, &mut budget)
+        Ok(self.coarse_brick_with_seed_and_source_status(source, level, key, seed, delta)?.brick)
     }
 
     /// The smooth surface of the coarse brick of `level` and `key` ([`SurfaceMesh`], `TASK-S25-57`): its

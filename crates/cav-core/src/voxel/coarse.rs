@@ -1496,7 +1496,8 @@ fn edt_line_into(f: &[f64], out: &mut [f64], v: &mut [usize], z: &mut [f64]) {
 pub mod mesh;
 mod source;
 pub use source::{
-    CoarseCache, CoarseSource, PieceSource, Probe, build, build_with_seed, probe_pieces, sample_pieces,
+    BuildOutcome, CoarseCache, CoarseSource, PieceSource, Probe, build, build_status, build_with_seed,
+    build_with_seed_status, probe_pieces, sample_pieces,
 };
 
 #[cfg(test)]

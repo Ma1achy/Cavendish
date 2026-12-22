@@ -80,17 +80,17 @@ impl Maker {
         self.in_flight.insert(want);
     }
 
-    /// Hands an unknown cut-error node `want` (`KIND_CUT_ERROR`) to the browser Web Worker pool.
+    /// Hands an unknown cut-error node `want` (`KIND_CUT_ERROR_WITH_BRICK`) to the browser Web Worker pool.
     pub fn send_cut_error(&mut self, want: Want) {
         let Some(remote) = &self.remote else { return };
-        let req = wire::cut_error_request(self.wire_key, want);
+        let req = wire::cut_error_with_brick_request(self.wire_key, self.surface_min_level, want);
         let ticket = remote.send(req);
         self.cut_tickets.push((ticket, want));
         self.cut_in_flight.insert(want);
     }
 
     /// Collects completed cut-error worker answers non-blockingly.
-    pub fn take_cut_errors(&mut self) -> Vec<(Want, wire::CutErrorAnswer)> {
+    pub fn take_cut_errors(&mut self) -> Vec<(Want, wire::CutErrorWithBrickAnswer)> {
         let Some(remote) = &self.remote else {
             self.cut_in_flight.clear();
             self.cut_tickets.clear();
@@ -107,7 +107,7 @@ impl Maker {
                 let res = if bytes.is_empty() {
                     Err(format!("cut error {:?} could not be evaluated: web worker returned no data", want))
                 } else {
-                    wire::decode_cut_error_answer(&bytes).unwrap_or_else(Err)
+                    wire::decode_cut_error_with_brick_answer(&bytes).unwrap_or_else(Err)
                 };
                 out.push((want, res));
             } else {
