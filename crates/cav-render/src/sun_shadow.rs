@@ -44,8 +44,13 @@ pub const MAX_LEVEL_STEPS: u32 = 64;
 pub const EDGE_FADE_BLOCKS: f32 = 16.0;
 /// `u32` words per `256^3` occupancy window (`SUN_OCC_WORDS_PER_LEVEL` in `sun_shadow.wgsl`).
 pub const SUN_OCC_WORDS_PER_LEVEL: u32 = WINDOW_WORDS as u32;
-/// Total GPU occupancy buffer size across all 3 levels (`6.00 MiB`).
-pub const SUN_SHADOW_BUFFER_BYTES: u64 = (SUN_SHADOW_LEVELS * WINDOW_WORDS * size_of::<u32>()) as u64;
+/// `u32` words per `32^3` empty-macroblock summary (`8×8×8` blocks per bit = `4 KiB` per level).
+pub const SUN_MACRO_WORDS_PER_LEVEL: u32 = 1024;
+/// Word offset of the `32^3` macroblock summary inside `sun_occ` (`3 × 524 288`).
+pub const SUN_MACRO_WORD_OFFSET: u32 = (SUN_SHADOW_LEVELS as u32) * SUN_OCC_WORDS_PER_LEVEL;
+/// Total GPU occupancy + macroblock summary buffer size across all 3 levels (`6.00 MiB + 12 KiB`).
+pub const SUN_SHADOW_BUFFER_BYTES: u64 =
+    (SUN_SHADOW_LEVELS * (WINDOW_WORDS + SUN_MACRO_WORDS_PER_LEVEL as usize) * size_of::<u32>()) as u64;
 /// Default per-frame shadow ray budget (`1920 * 1080` = 1080p at 1 ray/pixel).
 pub const DEFAULT_MAX_FRAME_SHADOW_RAYS: u64 = 1920 * 1080;
 /// Default per-frame shadow step budget (`1920 * 1080 * 128`).
@@ -237,6 +242,7 @@ pub struct SunShadowWindows {
     stamp_cache: FastHashMap<(usize, u32), ChunkBitStamp>,
     entering_boxes: [Vec<Box3>; SUN_SHADOW_LEVELS],
     pure_entering_only: [bool; SUN_SHADOW_LEVELS],
+    macro_occ: [[u32; SUN_MACRO_WORDS_PER_LEVEL as usize]; SUN_SHADOW_LEVELS],
 }
 
 impl Default for SunShadowWindows {
@@ -264,6 +270,7 @@ impl SunShadowWindows {
             stamp_cache: FastHashMap::default(),
             entering_boxes: Default::default(),
             pure_entering_only: [false; SUN_SHADOW_LEVELS],
+            macro_occ: [[0; SUN_MACRO_WORDS_PER_LEVEL as usize]; SUN_SHADOW_LEVELS],
         }
     }
 
@@ -271,6 +278,12 @@ impl SunShadowWindows {
     #[must_use]
     pub fn windows(&self) -> &ShadowWindows {
         &self.windows
+    }
+
+    /// `32^3` empty-macroblock summary words (`4 KiB` per level) for `level`.
+    #[must_use]
+    pub fn macro_words(&self, level: usize) -> &[u32; SUN_MACRO_WORDS_PER_LEVEL as usize] {
+        &self.macro_occ[level]
     }
 
     /// Current occupancy shifts `[s0, s1, s2]` (`2^s_k` voxels per block).
@@ -306,6 +319,7 @@ impl SunShadowWindows {
             self.last_world_rev = None;
             self.last_omit_coarse = omit_coarse_bricks;
             self.last_occ_fp = None;
+            self.macro_occ = [[0; SUN_MACRO_WORDS_PER_LEVEL as usize]; SUN_SHADOW_LEVELS];
         }
         let occ_changed = if !reset && frame.revision != 0 && self.last_world_rev == Some(frame.revision) {
             false
@@ -405,6 +419,9 @@ impl SunShadowWindows {
                     }
                 }
             }
+            if windows.is_dirty(k) {
+                rebuild_dirty_macro_slabs(windows.words(k), windows.dirty_z(k), &mut self.macro_occ[k]);
+            }
         }
 
         if occ_changed {
@@ -489,18 +506,45 @@ impl SunShadowWindows {
         cell_m: f32,
         eye: [f32; 3],
     ) -> f32 {
+        self.trace_cpu_impl(uniform, pos, normal, cell_m, eye, true).0
+    }
+
+    /// Evaluates [`Self::trace_cpu`] and also returns the DDA loop iteration count (for Wave 8B
+    /// macroblock skip parity & step-reduction benchmarks).
+    #[must_use]
+    pub fn trace_cpu_with_steps(
+        &self,
+        uniform: &SunShadowUniform,
+        pos: [f32; 3],
+        normal: [f32; 3],
+        cell_m: f32,
+        eye: [f32; 3],
+        use_macro_skip: bool,
+    ) -> (f32, u32) {
+        self.trace_cpu_impl(uniform, pos, normal, cell_m, eye, use_macro_skip)
+    }
+
+    fn trace_cpu_impl(
+        &self,
+        uniform: &SunShadowUniform,
+        pos: [f32; 3],
+        normal: [f32; 3],
+        cell_m: f32,
+        eye: [f32; 3],
+        use_macro_skip: bool,
+    ) -> (f32, u32) {
         if uniform.params[0] == 0 || uniform.params[1] == 0 {
-            return 1.0;
+            return (1.0, 0);
         }
         let dir = [uniform.sun_dir[0], uniform.sun_dir[1], uniform.sun_dir[2]];
         if normal[0] * dir[0] + normal[1] * dir[1] + normal[2] * dir[2] <= 0.0 {
-            return 1.0;
+            return (1.0, 0);
         }
         let max_dist = uniform.sun_dir[3];
         if max_dist > 0.0 {
             let d = [pos[0] - eye[0], pos[1] - eye[1], pos[2] - eye[2]];
             if (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt() >= max_dist {
-                return 1.0;
+                return (1.0, 0);
             }
         }
         let ctrl = uniform.params[3];
@@ -530,7 +574,7 @@ impl SunShadowWindows {
             }
         }
         if start_k >= SUN_SHADOW_LEVELS {
-            return 1.0;
+            return (1.0, 0);
         }
 
         let pb2 = block_pos(2, pos);
@@ -541,7 +585,7 @@ impl SunShadowWindows {
             ((128.0 - edge_dist) / EDGE_FADE_BLOCKS).clamp(0.0, 1.0)
         };
         if edge_fade <= 0.0 {
-            return 1.0;
+            return (1.0, 0);
         }
 
         let step_dir = dir.map(|d| if d > 0.0 { 1i32 } else { -1i32 });
@@ -553,6 +597,12 @@ impl SunShadowWindows {
             let bit = (m[0] + 256 * (m[1] + 256 * m[2])) as usize;
             let words = self.windows.words(level);
             ((words[bit >> 5] >> (bit & 31)) & 1) == 1
+        };
+        let macro_is_nonempty = |level: usize, idx: [i32; 3], toroid: [i32; 3]| -> bool {
+            let m = [0, 1, 2].map(|a| ((idx[a] + toroid[a]) & 255) as u32);
+            let mm = m.map(|v| v >> 3);
+            let word = (mm[1] + 32 * mm[2]) as usize;
+            ((self.macro_occ[level][word] >> mm[0]) & 1) != 0
         };
 
         let mut k = start_k;
@@ -584,24 +634,101 @@ impl SunShadowWindows {
         let (mut idx, mut self_block, mut t_max) = init_dda(k, p_cur);
         let mut t_blocks = 0.0f32;
         let mut level_steps = 0u32;
+        let mut logical_steps = 0u32;
+        let mut loop_iters = 0u32;
         let max_steps = uniform.params[1].min(MAX_SUN_SHADOW_STEPS);
         let max_level_steps = uniform.params[2];
 
-        for _ in 0..max_steps {
+        for _ in 0..MAX_SUN_SHADOW_STEPS {
+            if logical_steps >= max_steps {
+                break;
+            }
+            loop_iters += 1;
             let out_of_bounds = idx.iter().any(|&v| !(0..256).contains(&v));
+            let mut skipped_macro = false;
             if !out_of_bounds {
-                let along_normal = (idx[0] - self_block[0]) as f32 * normal[0]
-                    + (idx[1] - self_block[1]) as f32 * normal[1]
-                    + (idx[2] - self_block[2]) as f32 * normal[2];
-                let skip_self = !zero_offset && along_normal <= 0.5;
-                if !skip_self && occ_get(k, idx, toroid) {
-                    return 1.0 - edge_fade;
+                if use_macro_skip && !macro_is_nonempty(k, idx, toroid) {
+                    let local = [0, 1, 2].map(|a| (idx[a] + toroid[a]) & 7);
+                    let rem = [0, 1, 2].map(|a| {
+                        let m_rem = if step_dir[a] > 0 { 8 - local[a] } else { local[a] + 1 };
+                        let b_rem = if step_dir[a] > 0 { 256 - idx[a] } else { idx[a] + 1 };
+                        m_rem.min(b_rem)
+                    });
+                    let tx_exit =
+                        if active_axes[0] { t_max[0] + ((rem[0] - 1) as f32) * inv_dir[0] } else { 1.0e30 };
+                    let ty_exit =
+                        if active_axes[1] { t_max[1] + ((rem[1] - 1) as f32) * inv_dir[1] } else { 1.0e30 };
+                    let tz_exit =
+                        if active_axes[2] { t_max[2] + ((rem[2] - 1) as f32) * inv_dir[2] } else { 1.0e30 };
+                    let t_exit = tx_exit.min(ty_exit.min(tz_exit));
+                    let tie_eps = 1.0e-5;
+                    let sx = macro_axis_steps(
+                        active_axes[0],
+                        rem[0],
+                        t_max[0],
+                        inv_dir[0],
+                        dir[0].abs(),
+                        t_exit,
+                        tie_eps,
+                    );
+                    let sy = macro_axis_steps(
+                        active_axes[1],
+                        rem[1],
+                        t_max[1],
+                        inv_dir[1],
+                        dir[1].abs(),
+                        t_exit,
+                        tie_eps,
+                    );
+                    let sz = macro_axis_steps(
+                        active_axes[2],
+                        rem[2],
+                        t_max[2],
+                        inv_dir[2],
+                        dir[2].abs(),
+                        t_exit,
+                        tie_eps,
+                    );
+                    let dda_steps = macro_dda_steps([sx, sy, sz], t_max, inv_dir, tie_eps);
+                    if dda_steps > 0
+                        && (logical_steps + dda_steps <= max_steps)
+                        && (k == 2 || level_steps + dda_steps <= max_level_steps)
+                    {
+                        if sx > 0 {
+                            idx[0] += step_dir[0] * sx;
+                            t_max[0] += (sx as f32) * inv_dir[0];
+                        }
+                        if sy > 0 {
+                            idx[1] += step_dir[1] * sy;
+                            t_max[1] += (sy as f32) * inv_dir[1];
+                        }
+                        if sz > 0 {
+                            idx[2] += step_dir[2] * sz;
+                            t_max[2] += (sz as f32) * inv_dir[2];
+                        }
+                        t_blocks = t_exit;
+                        level_steps += dda_steps;
+                        logical_steps += dda_steps;
+                        skipped_macro = true;
+                    }
                 }
+                if !skipped_macro {
+                    let along_normal = (idx[0] - self_block[0]) as f32 * normal[0]
+                        + (idx[1] - self_block[1]) as f32 * normal[1]
+                        + (idx[2] - self_block[2]) as f32 * normal[2];
+                    let skip_self = !zero_offset && along_normal <= 0.5;
+                    if !skip_self && occ_get(k, idx, toroid) {
+                        return (1.0 - edge_fade, loop_iters);
+                    }
+                }
+            }
+            if skipped_macro {
+                continue;
             }
             if out_of_bounds || (k < 2 && level_steps >= max_level_steps) {
                 k += 1;
                 if k >= SUN_SHADOW_LEVELS {
-                    return 1.0;
+                    return (1.0, loop_iters);
                 }
                 let adv = t_blocks * block_m + 0.02 * block_m;
                 p_cur = [p_cur[0] + dir[0] * adv, p_cur[1] + dir[1] * adv, p_cur[2] + dir[2] * adv];
@@ -610,6 +737,7 @@ impl SunShadowWindows {
                 (idx, self_block, t_max) = init_dda(k, p_cur);
                 t_blocks = 0.0;
                 level_steps = 0;
+                logical_steps += 1;
                 continue;
             }
             let t_next = t_max[0].min(t_max[1]).min(t_max[2]);
@@ -622,8 +750,138 @@ impl SunShadowWindows {
             }
             t_blocks = t_next;
             level_steps += 1;
+            logical_steps += 1;
         }
-        1.0
+        (1.0, loop_iters)
+    }
+}
+
+fn macro_pair_ties(sa: i32, ta: f32, da: f32, sb: i32, tb: f32, db: f32, tie_eps: f32) -> i32 {
+    if sa <= 0 || sb <= 0 {
+        return 0;
+    }
+    if (ta - tb).abs() <= tie_eps && (da - db).abs() * (sa.max(sb) as f32) <= tie_eps {
+        return sa.min(sb);
+    }
+    let mut ties = 0;
+    for i in 0..sa {
+        let t = ta + (i as f32) * da;
+        let j = ((t - tb) / db).round() as i32;
+        if j >= 0 && j < sb && (t - (tb + (j as f32) * db)).abs() <= tie_eps {
+            ties += 1;
+        }
+    }
+    ties
+}
+
+fn macro_yz_extra_ties(s: [i32; 3], t_max: [f32; 3], inv_dir: [f32; 3], tie_eps: f32) -> i32 {
+    let [sx, sy, sz] = s;
+    if sy <= 0 || sz <= 0 {
+        return 0;
+    }
+    if sx > 0
+        && (t_max[0] - t_max[1]).abs() <= tie_eps
+        && (inv_dir[0] - inv_dir[1]).abs() * (sx.max(sy) as f32) <= tie_eps
+    {
+        return 0;
+    }
+    if (t_max[1] - t_max[2]).abs() <= tie_eps
+        && (inv_dir[1] - inv_dir[2]).abs() * (sy.max(sz) as f32) <= tie_eps
+        && sx == 0
+    {
+        return sy.min(sz);
+    }
+    let mut ties = 0;
+    for i in 0..sy {
+        let t = t_max[1] + (i as f32) * inv_dir[1];
+        let jz = ((t - t_max[2]) / inv_dir[2]).round() as i32;
+        if jz >= 0 && jz < sz && (t - (t_max[2] + (jz as f32) * inv_dir[2])).abs() <= tie_eps {
+            let tied_x = if sx > 0 {
+                let jx = ((t - t_max[0]) / inv_dir[0]).round() as i32;
+                jx >= 0 && jx < sx && (t - (t_max[0] + (jx as f32) * inv_dir[0])).abs() <= tie_eps
+            } else {
+                false
+            };
+            if !tied_x {
+                ties += 1;
+            }
+        }
+    }
+    ties
+}
+
+fn macro_dda_steps(s: [i32; 3], t_max: [f32; 3], inv_dir: [f32; 3], tie_eps: f32) -> u32 {
+    let raw = s[0] + s[1] + s[2];
+    let active_cnt = usize::from(s[0] > 0) + usize::from(s[1] > 0) + usize::from(s[2] > 0);
+    if active_cnt <= 1 {
+        return raw.max(0) as u32;
+    }
+    let t_xy = macro_pair_ties(s[0], t_max[0], inv_dir[0], s[1], t_max[1], inv_dir[1], tie_eps);
+    let t_xz = macro_pair_ties(s[0], t_max[0], inv_dir[0], s[2], t_max[2], inv_dir[2], tie_eps);
+    let t_yz = macro_yz_extra_ties(s, t_max, inv_dir, tie_eps);
+    (raw - t_xy - t_xz - t_yz).max(1) as u32
+}
+
+fn macro_axis_steps(
+    active: bool,
+    rem: i32,
+    tmax: f32,
+    inv_d: f32,
+    abs_d: f32,
+    t_exit: f32,
+    tie_eps: f32,
+) -> i32 {
+    if !active || tmax > t_exit + tie_eps {
+        return 0;
+    }
+    let mut s = (((t_exit + tie_eps - tmax) * abs_d).floor() as i32 + 1).min(rem);
+    if s < rem && (tmax + (s as f32) * inv_d) <= t_exit + tie_eps {
+        s += 1;
+    }
+    if s > 0 && (tmax + ((s - 1) as f32) * inv_d) > t_exit + tie_eps {
+        s -= 1;
+    }
+    s
+}
+
+fn rebuild_dirty_macro_slabs(
+    words: &[u32],
+    dirty_z: [u64; 4],
+    macro_words: &mut [u32; SUN_MACRO_WORDS_PER_LEVEL as usize],
+) {
+    const WORDS_PER_ROW: usize = WINDOW as usize / 32;
+    const Z_SLICE_WORDS: usize = (WINDOW as usize) * WORDS_PER_ROW;
+    for mz in 0..32usize {
+        let z_mask = (dirty_z[mz >> 3] >> ((mz & 7) * 8)) & 0xFF;
+        if z_mask == 0 {
+            continue;
+        }
+        let z0 = mz * 8;
+        let m_base = mz * 32;
+        for my in 0..32usize {
+            let y0 = my * 8;
+            let mut acc = [0u32; WORDS_PER_ROW];
+            for dz in 0..8usize {
+                let z_off = (z0 + dz) * Z_SLICE_WORDS;
+                for dy in 0..8usize {
+                    let row_off = z_off + (y0 + dy) * WORDS_PER_ROW;
+                    for wx in 0..WORDS_PER_ROW {
+                        acc[wx] |= words[row_off + wx];
+                    }
+                }
+            }
+            let mut m_word = 0u32;
+            for (wx, &w) in acc.iter().enumerate() {
+                if w != 0 {
+                    for lane in 0..4usize {
+                        if ((w >> (lane * 8)) & 0xFF) != 0 {
+                            m_word |= 1u32 << (wx * 4 + lane);
+                        }
+                    }
+                }
+            }
+            macro_words[m_base + my] = m_word;
+        }
     }
 }
 
@@ -1828,6 +2086,7 @@ pub struct SunShadowGpu {
     bind_group: wgpu::BindGroup,
     last_uniform: SunShadowUniform,
     uploaded_words: Vec<u32>,
+    uploaded_macro_words: Vec<u32>,
     patch_layout: wgpu::BindGroupLayout,
     patch_pipeline: wgpu::ComputePipeline,
     patch_count_buf: TrackedBuffer,
@@ -1929,6 +2188,7 @@ impl SunShadowGpu {
             bind_group,
             last_uniform: SunShadowUniform::off(),
             uploaded_words: vec![0u32; SUN_SHADOW_LEVELS * WINDOW_WORDS],
+            uploaded_macro_words: vec![0u32; SUN_SHADOW_LEVELS * SUN_MACRO_WORDS_PER_LEVEL as usize],
             patch_layout,
             patch_pipeline,
             patch_count_buf,
@@ -1971,6 +2231,9 @@ impl SunShadowGpu {
         self.windows.sync_world_frame(frame, target, view_distance, omit_coarse);
         let mut uploaded = 0u64;
         let level_bytes = (WINDOW_WORDS * size_of::<u32>()) as u64;
+        const MACRO_WORDS_PER_LVL: usize = SUN_MACRO_WORDS_PER_LEVEL as usize;
+        let macro_level_bytes = (MACRO_WORDS_PER_LVL * size_of::<u32>()) as u64;
+        let macro_byte_base = u64::from(SUN_MACRO_WORD_OFFSET) * (size_of::<u32>() as u64);
         const Z_SLICE_WORDS: usize = (WINDOW as usize) * (WINDOW as usize / 32);
         const Z_SLICE_BYTES: u64 = (Z_SLICE_WORDS * size_of::<u32>()) as u64;
         if self.pending_patch_count != 0 {
@@ -1983,14 +2246,27 @@ impl SunShadowGpu {
 
         for k in 0..SUN_SHADOW_LEVELS {
             if self.windows.windows.is_dirty(k) || self.windows.force_full_upload[k] {
-                let words = self.windows.windows.words(k);
-                let level_base = k * WINDOW_WORDS;
                 let full = std::mem::take(&mut self.windows.force_full_upload[k]);
+                let words = self.windows.windows.words(k);
+                let macro_words = self.windows.macro_words(k);
+                let level_base = k * WINDOW_WORDS;
+                let macro_base = k * MACRO_WORDS_PER_LVL;
                 if full {
                     let bytes: &[u8] = bytemuck::cast_slice(words);
                     tracked::write_buffer(gpu, &self.occ_buf, k as u64 * level_bytes, bytes);
                     self.uploaded_words[level_base..level_base + WINDOW_WORDS].copy_from_slice(words);
                     uploaded += level_bytes;
+
+                    let m_bytes: &[u8] = bytemuck::cast_slice(macro_words);
+                    tracked::write_buffer(
+                        gpu,
+                        &self.occ_buf,
+                        macro_byte_base + k as u64 * macro_level_bytes,
+                        m_bytes,
+                    );
+                    self.uploaded_macro_words[macro_base..macro_base + MACRO_WORDS_PER_LVL]
+                        .copy_from_slice(macro_words);
+                    uploaded += macro_level_bytes;
                 } else {
                     let dirty_z = self.windows.windows.dirty_z(k);
                     let level_patch_start = self.pending_patches.len();
@@ -2131,6 +2407,46 @@ impl SunShadowGpu {
                         );
                         self.uploaded_words[level_base + w0..level_base + w1].copy_from_slice(slice);
                         uploaded += bytes.len() as u64;
+                    }
+                    let m_dst = &mut self.uploaded_macro_words[macro_base..macro_base + MACRO_WORDS_PER_LVL];
+                    if overflowed {
+                        if m_dst != macro_words.as_slice() {
+                            let m_bytes: &[u8] = bytemuck::cast_slice(macro_words);
+                            tracked::write_buffer(
+                                gpu,
+                                &self.occ_buf,
+                                macro_byte_base + k as u64 * macro_level_bytes,
+                                m_bytes,
+                            );
+                            m_dst.copy_from_slice(macro_words);
+                            uploaded += macro_level_bytes;
+                        }
+                    } else {
+                        let macro_patch_start = self.pending_patches.len();
+                        let mut macro_overflow = false;
+                        for (mi, (&ms, md)) in macro_words.iter().zip(m_dst.iter_mut()).enumerate() {
+                            if ms != *md {
+                                if (self.pending_patches.len() / 2) >= MAX_DELTA_PATCH_PAIRS {
+                                    macro_overflow = true;
+                                    break;
+                                }
+                                *md = ms;
+                                self.pending_patches.push(SUN_MACRO_WORD_OFFSET + (macro_base + mi) as u32);
+                                self.pending_patches.push(ms);
+                            }
+                        }
+                        if macro_overflow {
+                            self.pending_patches.truncate(macro_patch_start);
+                            let m_bytes: &[u8] = bytemuck::cast_slice(macro_words);
+                            tracked::write_buffer(
+                                gpu,
+                                &self.occ_buf,
+                                macro_byte_base + k as u64 * macro_level_bytes,
+                                m_bytes,
+                            );
+                            m_dst.copy_from_slice(macro_words);
+                            uploaded += macro_level_bytes;
+                        }
                     }
                 }
                 self.windows.windows.clean(k);
@@ -2536,6 +2852,8 @@ mod tests {
             && wgsl.contains(&format!("const MAX_LEVEL_STEPS: u32 = {MAX_LEVEL_STEPS}u;"))
             && wgsl.contains(&format!("const EDGE_FADE_BLOCKS: f32 = {EDGE_FADE_BLOCKS:.1};"))
             && wgsl.contains(&format!("const SUN_OCC_WORDS_PER_LEVEL: u32 = {SUN_OCC_WORDS_PER_LEVEL}u;"))
+            && wgsl.contains(&format!("const SUN_MACRO_WORDS_PER_LEVEL: u32 = {SUN_MACRO_WORDS_PER_LEVEL}u;"))
+            && wgsl.contains(&format!("const SUN_MACRO_WORD_OFFSET: u32 = {SUN_MACRO_WORD_OFFSET}u;"))
     }
 
     #[test]
@@ -2739,6 +3057,354 @@ mod tests {
         full.sync_world_frame(&unversioned, [1.5, 0.0, 0.0], 60.0, false);
         for lvl in 0..SUN_SHADOW_LEVELS {
             assert_eq!(fast.windows.words(lvl), full.windows.words(lvl), "post-bump level {lvl} mismatch");
+        }
+    }
+
+    #[test]
+    fn sun_shadow_macroblock_skip_matches_voxel_dda_bit_for_bit_across_rays_and_patches() {
+        let mut voxels = Vec::new();
+        for y in 0..32 {
+            for x in 0..32 {
+                voxels.push([x, y, 0]);
+            }
+        }
+        // Wall + narrow pillar + overhanging ledge to create grazing, solid, and empty rays.
+        for z in 1..=14 {
+            for y in 6..20 {
+                for x in 14..=15 {
+                    voxels.push([x, y, z]);
+                }
+            }
+        }
+        for z in 1..=20 {
+            voxels.push([24, 24, z]);
+        }
+        for z in 12..=13 {
+            for y in 8..16 {
+                for x in 16..=22 {
+                    voxels.push([x, y, z]);
+                }
+            }
+        }
+        let pitch = 0.25;
+        let (mut frame, _) = build_frame_from_voxels(
+            pitch,
+            &voxels,
+            &[ChunkKey::new(0, 0, 0)],
+            &[(1, ChunkKey::new(1, 0, 0))],
+        );
+        frame.revision = 1;
+
+        let mut windows = SunShadowWindows::new();
+        let target = [2.0, 2.0, 0.25];
+        windows.sync_world_frame(&frame, target, 40.0, false);
+
+        // Verify macro_occ bitset matches exhaustive 8×8×8 scan on every level.
+        for lvl in 0..SUN_SHADOW_LEVELS {
+            let words = windows.windows().words(lvl);
+            let macro_w = windows.macro_words(lvl);
+            for mz in 0..32usize {
+                for my in 0..32usize {
+                    let mut expected = 0u32;
+                    for mx in 0..32usize {
+                        let mut any_solid = false;
+                        for dz in 0..8usize {
+                            for dy in 0..8usize {
+                                let w = words[(mz * 8 + dz) * 256 * 8 + (my * 8 + dy) * 8 + (mx >> 2)];
+                                if ((w >> ((mx & 3) * 8)) & 0xFF) != 0 {
+                                    any_solid = true;
+                                }
+                            }
+                        }
+                        if any_solid {
+                            expected |= 1u32 << mx;
+                        }
+                    }
+                    assert_eq!(
+                        macro_w[mz * 32 + my],
+                        expected,
+                        "macro_occ mismatch at lvl={lvl} my={my} mz={mz}"
+                    );
+                }
+            }
+        }
+
+        let plan = SunShadowBudget::default().plan([1280, 720]);
+        let dirs = [
+            [1.0f32, 0.0, 1.0],  // exact 45-degree diagonal
+            [1.0, 0.0, 0.2],     // grazing low sun
+            [-0.7, 0.4, 0.8],    // arbitrary oblique
+            [0.0, 1.0, 0.001],   // nearly horizontal
+            [0.35, -0.85, 0.42], // negative y
+        ];
+        let normals = [[0.0f32, 0.0, 1.0], [-1.0, 0.0, 0.0], [0.0, -1.0, 0.0]];
+
+        let check_parity = |win: &SunShadowWindows, tgt: [f64; 3], label: &str| {
+            let uni =
+                win.lower_uniform(frame.grid.as_ref().unwrap(), tgt, dirs[0], &plan, SunShadowControl::None);
+            let _ = uni;
+            let mut total_voxel_steps = 0u64;
+            let mut total_macro_steps = 0u64;
+            for &dir in &dirs {
+                let u =
+                    win.lower_uniform(frame.grid.as_ref().unwrap(), tgt, dir, &plan, SunShadowControl::None);
+                for &n in &normals {
+                    for ix in -6..=10 {
+                        for iy in -6..=10 {
+                            let pos = [ix as f32 * 0.5, iy as f32 * 0.5, 0.25];
+                            let (vis_m, steps_m) =
+                                win.trace_cpu_with_steps(&u, pos, n, 0.25, [0.0, 0.0, 10.0], true);
+                            let (vis_v, steps_v) =
+                                win.trace_cpu_with_steps(&u, pos, n, 0.25, [0.0, 0.0, 10.0], false);
+                            assert_eq!(
+                                vis_m.to_bits(),
+                                vis_v.to_bits(),
+                                "{label}: macro vs voxel bit mismatch at pos={pos:?} dir={dir:?} n={n:?}: {vis_m} vs {vis_v}"
+                            );
+                            total_macro_steps += u64::from(steps_m);
+                            total_voxel_steps += u64::from(steps_v);
+                        }
+                    }
+                }
+            }
+            assert!(
+                total_macro_steps < total_voxel_steps,
+                "{label}: macroblock skip must reduce DDA steps ({total_macro_steps} vs {total_voxel_steps})"
+            );
+        };
+
+        check_parity(&windows, target, "initial");
+
+        // Incremental patch 1: add a distant chunk + pan target by > 1 block (incremental window shift).
+        let k_new = ChunkKey::new(1, 1, 0);
+        let leaves = (0..16u32)
+            .map(|z| Leaf { key: morton::encode([4, 4, z]), level: 0, count: 1, material: 0 })
+            .collect();
+        frame.chunks.insert(k_new, Arc::new(ChunkCells { key: k_new, leaves, palette: vec![1] }));
+        frame.revision = 2;
+        let target2 = [3.25, 2.75, 0.25];
+        windows.sync_world_frame(&frame, target2, 40.0, false);
+        check_parity(&windows, target2, "post-patch-add");
+
+        // Incremental patch 2: remove `k_new` chunk (`(1, 1, 0)`) and pan across empty space; verify macro bits clear.
+        frame.chunks.remove(&k_new);
+        frame.revision = 3;
+        let target3 = [6.5, 6.0, 0.25];
+        windows.sync_world_frame(&frame, target3, 40.0, false);
+        check_parity(&windows, target3, "post-patch-clear");
+    }
+
+    #[test]
+    fn sun_shadow_clear_box_partial_and_final_voxel_updates_macro_occ() {
+        let mut grid = BlockGrid::new(0);
+        let mut macro_occ = [0u32; SUN_MACRO_WORDS_PER_LEVEL as usize];
+        // Both blocks reside inside macroblock (mx=1, my=2, mz=3) spanning [8..16, 16..24, 24..32].
+        let b0 = [9i64, 17, 25];
+        let b1 = [14i64, 22, 30];
+        grid.set(b0, true);
+        grid.set(b1, true);
+        rebuild_dirty_macro_slabs(grid.words(), grid.dirty_z(), &mut macro_occ);
+        grid.clear_dirty_z();
+        let bit_set = |occ: &[u32; SUN_MACRO_WORDS_PER_LEVEL as usize]| ((occ[3 * 32 + 2] >> 1) & 1) == 1;
+        assert!(bit_set(&macro_occ), "macroblock bit must be set when b0 & b1 are solid");
+
+        // Partial clear: remove b0 only; b1 remains inside the same macroblock -> bit MUST stay 1.
+        grid.clear_box(b0, [b0[0] + 1, b0[1] + 1, b0[2] + 1]);
+        rebuild_dirty_macro_slabs(grid.words(), grid.dirty_z(), &mut macro_occ);
+        grid.clear_dirty_z();
+        assert!(bit_set(&macro_occ), "partial clear leaving b1 must keep macroblock bit = 1");
+
+        // Final clear: remove last remaining voxel b1 -> macroblock bit MUST drop to 0.
+        grid.clear_box(b1, [b1[0] + 1, b1[1] + 1, b1[2] + 1]);
+        rebuild_dirty_macro_slabs(grid.words(), grid.dirty_z(), &mut macro_occ);
+        grid.clear_dirty_z();
+        assert!(!bit_set(&macro_occ), "clearing final voxel must drop macroblock bit to 0");
+    }
+
+    #[test]
+    fn sun_shadow_macroblock_skip_preserves_step_caps_and_diagonal_ties() {
+        // 1. Exact step cap test (`max_steps = 10`, empty x=128..139, solid x=140):
+        //    In world block coords around target [0.5, 0.5, 0.5] (pitch=1.0), idx[0]=128 sits at target block 0.
+        //    Place a solid wall at world voxel x = 12 (idx[0] = 140), leaving 128..139 empty air.
+        let mut voxels = Vec::new();
+        for z in -4..=12 {
+            for y in -4..=12 {
+                voxels.push([12, y, z]);
+            }
+        }
+        // Also place an obstacle reachable under production caps crossing k=0 -> k=1 -> k=2 (at x=76, z=76).
+        for z in -4..=80 {
+            for y in -8..=8 {
+                voxels.push([76, y, z]);
+            }
+        }
+        // Build across affected chunks: x=0 (0..31) and x=2 (64..95), with L1 brick for coarse coverage.
+        let (frame, _) = build_frame_from_voxels(
+            1.0,
+            &voxels,
+            &[
+                ChunkKey::new(0, 0, 0),
+                ChunkKey::new(0, -1, 0),
+                ChunkKey::new(0, 0, -1),
+                ChunkKey::new(2, 0, 0),
+                ChunkKey::new(2, 0, 2),
+            ],
+            &[(1, ChunkKey::new(1, 0, 0))],
+        );
+        let mut windows = SunShadowWindows::new();
+        let target = [0.5, 0.5, 0.5];
+        windows.sync_world_frame(&frame, target, 180.0, false);
+
+        // Case A: max_steps=10 with solid wall at +12 blocks (idx 140, empty 128..139).
+        let cap10 = SunShadowPlan {
+            max_steps: 10,
+            level_steps: MAX_LEVEL_STEPS,
+            max_distance_m: 0.0,
+            capped: true,
+            note: None,
+        };
+        let u10_zero = windows.lower_uniform(
+            frame.grid.as_ref().unwrap(),
+            target,
+            [1.0, 0.0, 0.0],
+            &cap10,
+            SunShadowControl::ZeroOffset,
+        );
+        let (vm10, sm10) =
+            windows.trace_cpu_with_steps(&u10_zero, [0.0, 0.0, 0.0], [1.0, 0.0, 0.0], 1.0, [0.0; 3], true);
+        let (vv10, sv10) =
+            windows.trace_cpu_with_steps(&u10_zero, [0.0, 0.0, 0.0], [1.0, 0.0, 0.0], 1.0, [0.0; 3], false);
+        assert_eq!(vm10.to_bits(), vv10.to_bits(), "max_steps=10 cap parity failed");
+        assert_eq!(vm10, 1.0, "10-step cap must not reach solid wall at +12 blocks");
+        assert!(
+            sm10 < sv10,
+            "macro skip must still save iterations before hitting cap=10 ({sm10} vs {sv10})"
+        );
+
+        // Case B: production caps (128, 64) crossing k=0 -> k=1 -> k=2 & diagonal tie rays.
+        let prod = SunShadowBudget::default().plan([1280, 720]);
+        assert_eq!(prod.max_steps, MAX_SUN_SHADOW_STEPS);
+        assert_eq!(prod.level_steps, MAX_LEVEL_STEPS);
+        for dir in [
+            [1.0_f32, 0.0, 0.0],
+            [1.0, 1.0, 0.0],   // exact 45-degree XY tie
+            [1.0, 1.0, 1.0],   // exact 3-axis XYZ tie
+            [2.0, 1.0, 0.0],   // rational 2:1 interior tie
+            [1.0, 0.12, 0.05], // shallow grazing crossing level boundary k=0 -> 1 -> 2
+        ] {
+            for ctrl in [SunShadowControl::ZeroOffset, SunShadowControl::None] {
+                let u = windows.lower_uniform(frame.grid.as_ref().unwrap(), target, dir, &prod, ctrl);
+                for &n in &[[1.0_f32, 0.0, 0.0], [0.0, 0.0, 1.0]] {
+                    for &pos in
+                        &[[0.0_f32, 0.0, 0.0], [-4.0, -3.5, 0.0], [-10.0, 0.0, 1.0], [-52.0, 0.0, 0.0]]
+                    {
+                        let (vm, _) = windows.trace_cpu_with_steps(&u, pos, n, 1.0, [0.0; 3], true);
+                        let (vv, _) = windows.trace_cpu_with_steps(&u, pos, n, 1.0, [0.0; 3], false);
+                        assert_eq!(
+                            vm.to_bits(),
+                            vv.to_bits(),
+                            "dir={dir:?} ctrl={ctrl:?} pos={pos:?}: {vm} vs {vv}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn sun_shadow_scene_macroblock_step_reduction_parity() {
+        let plan = SunShadowBudget::default().plan([1280, 720]);
+        for (scene_name, target, sun_dir) in [
+            ("alpine-valley", [-6.0_f64, 14.0, 20.0], [0.55_f32, -0.45, 0.70]),
+            ("aegean-village", [0.0_f64, 10.0, 14.0], [0.60_f32, -0.35, 0.72]),
+        ] {
+            let spec = cav_sim::load(scene_name).expect("load library scene");
+            let world_spec = spec.world.as_ref().expect("world scene");
+            let world = cav_sim::world::World::new(world_spec);
+            let cell = world.grid.pitch * 32.0;
+            let cx0 = (target[0] / cell).floor() as i64;
+            let cy0 = (target[1] / cell).floor() as i64;
+            let cz0 = (target[2] / cell).floor() as i64;
+            let mut chunks = BTreeMap::new();
+            let mut bricks = BTreeMap::new();
+            for z in (cz0 - 1)..=(cz0 + 1) {
+                for y in (cy0 - 1)..=(cy0 + 1) {
+                    for x in (cx0 - 1)..=(cx0 + 1) {
+                        let key = ChunkKey::new(x, y, z);
+                        if let Some(chunk) = world.chunk(key).expect("voxelise chunk") {
+                            let cells = Arc::new(ChunkCells::of(&chunk));
+                            if let Some(b) = world.brick(1, key.parent()) {
+                                bricks.insert((1, key.parent()), Arc::new(b));
+                            } else {
+                                bricks.insert((1, key.parent()), Arc::new(Brick::of_cells(&cells)));
+                            }
+                            chunks.insert(key, cells);
+                        }
+                    }
+                }
+            }
+            let frame = WorldFrame {
+                grid: Some(world.grid),
+                ring: cav_sim::world::clipmap::ring(world_spec.lod.error_px),
+                levels: 2,
+                chunks,
+                bricks,
+                world: world_spec.hash(),
+                revision: 1,
+                ..WorldFrame::default()
+            };
+            let mut windows = SunShadowWindows::new();
+            windows.sync_world_frame(&frame, target, 120.0, false);
+            let uni = windows.lower_uniform(
+                frame.grid.as_ref().unwrap(),
+                target,
+                sun_dir,
+                &plan,
+                SunShadowControl::None,
+            );
+            let pitch = world.grid.pitch as f32;
+            let mut macro_steps = 0u64;
+            let mut voxel_steps = 0u64;
+            let mut rays = 0u64;
+            for ix in -6..=6 {
+                for iy in -6..=6 {
+                    for iz in [-4, 0, 4] {
+                        let pos = [ix as f32 * 2.5, iy as f32 * 2.5, iz as f32 * 1.5];
+                        let (vm, sm) = windows.trace_cpu_with_steps(
+                            &uni,
+                            pos,
+                            [0.0, 0.0, 1.0],
+                            pitch,
+                            [0.0, 0.0, 40.0],
+                            true,
+                        );
+                        let (vv, sv) = windows.trace_cpu_with_steps(
+                            &uni,
+                            pos,
+                            [0.0, 0.0, 1.0],
+                            pitch,
+                            [0.0, 0.0, 40.0],
+                            false,
+                        );
+                        assert_eq!(
+                            vm.to_bits(),
+                            vv.to_bits(),
+                            "{scene_name}: macro vs voxel mismatch at pos={pos:?}"
+                        );
+                        macro_steps += u64::from(sm);
+                        voxel_steps += u64::from(sv);
+                        rays += 1;
+                    }
+                }
+            }
+            let pct = 100.0 * (1.0 - (macro_steps as f64 / voxel_steps.max(1) as f64));
+            eprintln!(
+                "SUN_SHADOW_PERF scene={scene_name} rays={rays} macro_steps={macro_steps} voxel_steps={voxel_steps} reduction={pct:.2}%"
+            );
+            assert!(
+                macro_steps < voxel_steps,
+                "{scene_name}: expected macro_steps ({macro_steps}) < voxel_steps ({voxel_steps})"
+            );
         }
     }
 }

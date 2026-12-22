@@ -93,6 +93,32 @@ impl Default for CloudDispatchMode {
     }
 }
 
+/// Resolves a scene's [`cav_sim::CloudRungSpec`] into `(CloudRung, CloudDispatchMode)`, requesting
+/// all `16` slices (`512 × 256`, `step_size = 1`) for `Dome` when `complete` is `true`
+/// (`draw_complete` / `cav render` / figures) and `1` progressive slice per frame interactively.
+#[must_use]
+pub(crate) fn sky_cloud_rung_override(
+    spec: cav_sim::CloudRungSpec,
+    complete: bool,
+) -> (CloudRung, CloudDispatchMode) {
+    match spec {
+        cav_sim::CloudRungSpec::Off => (CloudRung::Off, CloudDispatchMode::HalfResScreen),
+        cav_sim::CloudRungSpec::C1 => (CloudRung::ShellC1, CloudDispatchMode::HalfResScreen),
+        cav_sim::CloudRungSpec::C2 => (CloudRung::VolumetricC2, CloudDispatchMode::HalfResScreen),
+        cav_sim::CloudRungSpec::Dome => (
+            CloudRung::VolumetricC2,
+            CloudDispatchMode::CloudDome { slices: if complete { CLOUD_DOME_SLICES_MAX } else { 1 } },
+        ),
+    }
+}
+
+fn dome_time_jumped(prev_s: Option<f64>, curr_s: f64, wind_speed_mps: f32) -> bool {
+    prev_s.is_none_or(|prev| {
+        let dt = curr_s - prev;
+        !dt.is_finite() || dt < 0.0 || f64::from(wind_speed_mps) * dt > 40.0
+    })
+}
+
 /// WGSL source for C1 sky-shell rendering (`clouds_c1.wgsl`).
 #[must_use]
 pub fn sky_source() -> &'static str {
@@ -412,7 +438,7 @@ impl CloudsSkyDummy {
     }
 }
 
-#[derive(Clone, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 struct TileKey {
     cloud_type: cav_core::clouds::CloudType,
     coverage_bits: u64,
@@ -735,6 +761,54 @@ impl ShadowMapCacheKey {
     }
 }
 
+#[derive(Clone, Debug, PartialEq)]
+struct DomeHardKey {
+    weather_key: TileKey,
+    slices: u32,
+    lat_horiz_bits: u32,
+    anchor_bits: [u64; 2],
+    obs_h_bits: u32,
+    shell_bits: [u32; 4],
+    pitch_dom_bits: [u32; 4],
+    basis_u_bits: [u32; 2],
+    shear_ext_bits: [u32; 4],
+    sun_albedo_bits: [u32; 4],
+    sun_irrad_bits: [u32; 4],
+    sky_top_bits: [u32; 4],
+    sky_bot_bits: [u32; 4],
+    phase_wren_bits: [u32; 4],
+    counts: [u32; 4],
+}
+
+impl DomeHardKey {
+    fn of(
+        weather_key: TileKey,
+        slices: u32,
+        lat_horiz: f32,
+        anchor_xy: [f64; 2],
+        obs_h: f32,
+        u: &CloudC2Uniform,
+    ) -> Self {
+        Self {
+            weather_key,
+            slices,
+            lat_horiz_bits: lat_horiz.to_bits(),
+            anchor_bits: anchor_xy.map(f64::to_bits),
+            obs_h_bits: obs_h.to_bits(),
+            shell_bits: u.shell.map(f32::to_bits),
+            pitch_dom_bits: u.pitch_dom.map(f32::to_bits),
+            basis_u_bits: [u.basis_orig[0].to_bits(), u.basis_orig[1].to_bits()],
+            shear_ext_bits: u.shear_ext.map(f32::to_bits),
+            sun_albedo_bits: u.sun_albedo.map(f32::to_bits),
+            sun_irrad_bits: u.sun_irrad.map(f32::to_bits),
+            sky_top_bits: u.sky_top.map(f32::to_bits),
+            sky_bot_bits: u.sky_bot.map(f32::to_bits),
+            phase_wren_bits: u.phase_wren.map(f32::to_bits),
+            counts: [u.counts[0], u.counts[1] & !4, u.counts[2], u.counts[3]],
+        }
+    }
+}
+
 #[derive(Clone, PartialEq)]
 struct DomeCacheKey {
     weather_key: TileKey,
@@ -789,6 +863,10 @@ struct CloudsDomeState {
     last_march_params: Option<(u32, u32)>,
     last_comp_uniform: Option<CloudDomeCompositeUniform>,
     last_dome_key: Option<DomeCacheKey>,
+    last_hard_key: Option<DomeHardKey>,
+    last_time_s: Option<f64>,
+    completed_slices: u32,
+    next_slice: u32,
 }
 
 impl CloudsDomeState {
@@ -1000,6 +1078,10 @@ impl CloudsDomeState {
             last_march_params: None,
             last_comp_uniform: None,
             last_dome_key: None,
+            last_hard_key: None,
+            last_time_s: None,
+            completed_slices: 0,
+            next_slice: 0,
         }
     }
 
@@ -1203,6 +1285,9 @@ struct CloudsC2Resources {
     last_shadow_map_key: Option<ShadowMapCacheKey>,
     last_comp_uniform: Option<CloudCompositeUniform>,
     pending_dome_key: Option<DomeCacheKey>,
+    pending_hard_key: Option<DomeHardKey>,
+    pending_time_s: f64,
+    pending_wind_speed_mps: f32,
     pending_dome_slices: u32,
     pending_lat_horiz: f32,
     pending_base_altitude_m: f32,
@@ -1632,6 +1717,9 @@ impl CloudsC2Resources {
             last_shadow_map_key: None,
             last_comp_uniform: None,
             pending_dome_key: None,
+            pending_hard_key: None,
+            pending_time_s: 0.0,
+            pending_wind_speed_mps: 0.0,
             pending_dome_slices: 1,
             pending_lat_horiz: 0.0,
             pending_base_altitude_m: 1_200.0,
@@ -2006,10 +2094,7 @@ impl CloudsGpu {
             }
 
             let (fast_dome_slice, max_fine_steps) = match effective_dispatch {
-                CloudDispatchMode::CloudDome { slices } => {
-                    let s = slices.max(1);
-                    if s < 4 { (true, 14) } else { (false, CLOUD_MAX_FINE_STEPS) }
-                }
+                CloudDispatchMode::CloudDome { .. } => (false, CLOUD_MAX_FINE_STEPS),
                 CloudDispatchMode::HalfResScreen | CloudDispatchMode::QuarterResReproject => {
                     (false, CLOUD_MAX_FINE_STEPS)
                 }
@@ -2038,15 +2123,26 @@ impl CloudsGpu {
             c2.pending_observer_height_m = observer_height_m;
             if let CloudDispatchMode::CloudDome { slices } = effective_dispatch {
                 let slices_norm = slices.max(1);
+                let wk = c2.last_weather_key.clone().expect("set above");
+                let mid_alt = f64::from(cpu_c2.base_altitude_m + 0.5 * cpu_c2.thickness_m);
+                let vel = wind.velocity_at_altitude_m(mid_alt);
+                let scaled_vel = [vel[0] * spec.wind_scale, vel[1] * spec.wind_scale];
                 c2.pending_dome_slices = slices_norm;
-                c2.pending_dome_key = Some(DomeCacheKey::of(
-                    c2.last_weather_key.clone().expect("set above"),
+                c2.pending_time_s = time.seconds();
+                c2.pending_wind_speed_mps =
+                    (scaled_vel[0] * scaled_vel[0] + scaled_vel[1] * scaled_vel[1]).sqrt() as f32;
+                c2.pending_hard_key = Some(DomeHardKey::of(
+                    wk.clone(),
                     slices_norm,
                     lat_horiz,
+                    c2_world_xy,
+                    c2_obs_h,
                     &march_u,
                 ));
+                c2.pending_dome_key = Some(DomeCacheKey::of(wk, slices_norm, lat_horiz, &march_u));
             } else {
                 c2.pending_dome_key = None;
+                c2.pending_hard_key = None;
             }
             if c2.last_shadow_uniform != Some(shadow_u) {
                 tracked::write_buffer(gpu, &c2.shadow_uniform, 0, bytemuck::bytes_of(&shadow_u));
@@ -2247,14 +2343,23 @@ impl CloudsGpu {
         }
         let dome = c2.dome.as_mut().expect("allocated above");
         let slices = c2.pending_dome_slices.max(1);
-        let active_slices = slices.min(CLOUD_DOME_SLICES_MAX);
         let sub_samples =
             if slices >= CLOUD_DOME_SLICES_MAX { slices.div_ceil(CLOUD_DOME_SLICES_MAX).max(4) } else { 1 };
         let mut uploaded = 0u64;
         let mut passes = 0u64;
         let mut draws = 0u64;
 
-        let need_march = dome.last_dome_key.as_ref() != c2.pending_dome_key.as_ref();
+        let hard_reset = dome.last_hard_key.as_ref() != c2.pending_hard_key.as_ref()
+            || dome_time_jumped(dome.last_time_s, c2.pending_time_s, c2.pending_wind_speed_mps);
+        if hard_reset {
+            dome.completed_slices = 0;
+            dome.next_slice = 0;
+            dome.last_dome_key = None;
+        }
+
+        let need_march = hard_reset
+            || dome.completed_slices < CLOUD_DOME_SLICES_MAX
+            || dome.last_dome_key.as_ref() != c2.pending_dome_key.as_ref();
         if need_march {
             let params_key = (sub_samples, c2.pending_lat_horiz.to_bits());
             if dome.last_march_params != Some(params_key) {
@@ -2274,6 +2379,23 @@ impl CloudsGpu {
                 uploaded += u64::from(CLOUD_DOME_SLICES_MAX) * size_of::<CloudDomeMarchUniform>() as u64;
             }
 
+            let (start_slice, batch) = if slices >= CLOUD_DOME_SLICES_MAX {
+                dome.completed_slices = CLOUD_DOME_SLICES_MAX;
+                dome.next_slice = 0;
+                (0u32, CLOUD_DOME_SLICES_MAX)
+            } else if dome.completed_slices < CLOUD_DOME_SLICES_MAX {
+                let start = dome.next_slice;
+                let batch = slices.min(CLOUD_DOME_SLICES_MAX - dome.completed_slices);
+                dome.completed_slices += batch;
+                dome.next_slice = (start + batch) & (CLOUD_DOME_SLICES_MAX - 1);
+                (start, batch)
+            } else {
+                let start = dome.next_slice;
+                let batch = slices;
+                dome.next_slice = (start + batch) & (CLOUD_DOME_SLICES_MAX - 1);
+                (start, batch)
+            };
+
             let wg_x = (CLOUD_DOME_WIDTH / 4).div_ceil(8);
             let wg_y = (CLOUD_DOME_HEIGHT / 4).div_ceil(8);
             {
@@ -2283,14 +2405,17 @@ impl CloudsGpu {
                 });
                 cpass.set_pipeline(&dome.march_pipeline);
                 cpass.set_bind_group(0, &c2.march_bg_0, &[]);
-                for s in 0..active_slices {
+                for i in 0..batch {
+                    let s = (start_slice + i) & (CLOUD_DOME_SLICES_MAX - 1);
                     cpass.set_bind_group(1, &dome.march_bg_1, &[(u64::from(s) * DOME_UNIFORM_STRIDE) as u32]);
                     cpass.dispatch_workgroups(wg_x, wg_y, 1);
                 }
             }
+            dome.last_hard_key = c2.pending_hard_key.clone();
+            dome.last_time_s = Some(c2.pending_time_s);
             dome.last_dome_key = c2.pending_dome_key.clone();
             passes += 1;
-            draws += u64::from(active_slices);
+            draws += u64::from(batch);
         }
         (passes, draws, uploaded)
     }
@@ -2326,7 +2451,7 @@ impl CloudsGpu {
                 let (passes_m, draws_m, up_m) = self.encode_dome_march(gpu, encoder, aerial_layout, timing);
                 let c2 = self.c2_resources.as_mut().expect("allocated above");
                 let dome = c2.dome.as_mut().expect("allocated above");
-                let slices = c2.pending_dome_slices.max(1);
+                let completed_slices = dome.completed_slices.max(1);
                 let mut uploaded = up_m;
                 let mut passes = passes_m;
                 let mut draws = draws_m;
@@ -2337,7 +2462,7 @@ impl CloudsGpu {
                     c2.pending_observer_height_m,
                     c2.pending_lat_horiz,
                     c2.pending_base_altitude_m,
-                    slices,
+                    completed_slices,
                     tone_in_comp,
                     self.control,
                 );
@@ -2797,5 +2922,88 @@ mod tests {
         // Paired failing control: removing `clouds_common.wgsl` leaves `c2_sample_cheap_mode` unresolved.
         let without_common = shadow_map_src.replace(common_only, "");
         assert!(validate_wgsl(&without_common).is_err());
+    }
+
+    #[test]
+    fn cloud_dome_composite_step_size_and_hard_key_invariance() {
+        let view = cav_sim::ViewSpec::framing(
+            &cav_sim::SceneSpec::room(),
+            cav_sim::NamedView::Iso,
+            cav_sim::Projection::Perspective,
+            cav_sim::DrawStyle::Shaded,
+        );
+        let cam = Camera::new(&view, 16.0 / 9.0);
+        for (completed, expected_step) in [(1, 4), (2, 4), (3, 4), (4, 2), (12, 2), (15, 2), (16, 1)] {
+            let u = CloudDomeCompositeUniform::of(
+                &cam,
+                [1280, 720],
+                4.0,
+                0.0,
+                1200.0,
+                completed,
+                false,
+                CloudControl::None,
+            );
+            assert_eq!(u.grid[2], expected_step, "completed={completed} must use step_size={expected_step}");
+        }
+
+        let spec = CloudSpec::fair_weather_cumulus();
+        let tile = TileKey::of(&spec, None);
+        let mut base = CloudC2Uniform {
+            cam_forward: [0.0; 4],
+            cam_right: [0.0; 4],
+            cam_up: [0.0; 4],
+            eye_far: [0.0; 4],
+            ortho_right: [0.0; 4],
+            ortho_up: [0.0; 4],
+            shell: [1200.0, 600.0, 6_371_000.0, 4.0],
+            pitch_dom: [80.0, 80.0, 30.0, 4096.0],
+            basis_orig: [1.0, 0.0, 0.125, 0.25],
+            shear_ext: [0.01, 0.02, 1600.0, 0.04],
+            boil: [0.1, 0.2, 0.3, 0.4],
+            sun_albedo: [0.0, 0.6, 0.8, 0.9],
+            sun_irrad: [20.0, 19.0, 17.0, 0.5],
+            sky_top: [1.0, 1.5, 2.5, 0.6],
+            sky_bot: [0.6, 0.7, 0.9, 0.7],
+            phase_wren: [0.6, -0.2, 0.7, 0.8],
+            dims: [1280, 720, 640, 360],
+            counts: [0, 1, CLOUD_MAX_FINE_STEPS, 4],
+        };
+        let hk_a = DomeHardKey::of(tile.clone(), 1, 0.0, [0.0, 0.0], 4.0, &base);
+        // Wind drift & boil modulation advance cleanly across frames without forcing a hard dome reset.
+        base.basis_orig[2] = 0.375;
+        base.basis_orig[3] = 0.875;
+        base.boil = [0.5, 0.6, 0.7, 0.8];
+        let hk_b = DomeHardKey::of(tile.clone(), 1, 0.0, [0.0, 0.0], 4.0, &base);
+        assert_eq!(hk_a, hk_b, "DomeHardKey must ignore steady wind/boil evolution");
+
+        // Changing quantized anchor, sun direction, or counts[2..4] must trigger a hard reset.
+        let hk_c = DomeHardKey::of(tile.clone(), 1, 0.0, [50.0, 0.0], 4.0, &base);
+        assert_ne!(hk_a, hk_c);
+        base.sun_albedo[2] = 0.5;
+        let hk_d = DomeHardKey::of(tile.clone(), 1, 0.0, [0.0, 0.0], 4.0, &base);
+        assert_ne!(hk_b, hk_d);
+        base.counts[2] = 32;
+        let hk_e = DomeHardKey::of(tile.clone(), 1, 0.0, [0.0, 0.0], 4.0, &base);
+        assert_ne!(hk_d, hk_e);
+        base.counts[3] = 2;
+        let hk_f = DomeHardKey::of(tile, 1, 0.0, [0.0, 0.0], 4.0, &base);
+        assert_ne!(hk_e, hk_f);
+
+        // Slow frames (> 0.5 s at modest wind) keep accumulating slices; backward/non-finite/wind-jump seeks reset.
+        assert!(!dome_time_jumped(Some(10.0), 11.5, 5.0));
+        assert!(dome_time_jumped(Some(10.0), 9.9, 5.0));
+        assert!(dome_time_jumped(Some(10.0), f64::NAN, 5.0));
+        assert!(dome_time_jumped(Some(10.0), 20.0, 10.0));
+
+        // Single-shot/complete draws (draw_complete / cav render) must render full 16 slices (512 x 256).
+        assert_eq!(
+            sky_cloud_rung_override(cav_sim::CloudRungSpec::Dome, true),
+            (CloudRung::VolumetricC2, CloudDispatchMode::CloudDome { slices: CLOUD_DOME_SLICES_MAX })
+        );
+        assert_eq!(
+            sky_cloud_rung_override(cav_sim::CloudRungSpec::Dome, false),
+            (CloudRung::VolumetricC2, CloudDispatchMode::CloudDome { slices: 1 })
+        );
     }
 }

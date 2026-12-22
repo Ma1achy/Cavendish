@@ -112,12 +112,12 @@ fn haze_cube_level(level: u32, pos: vec3<f32>) -> vec3<f32> {
     let t = at - f;
     let c0 = light.base[level].xyz + vec3<i32>(f);
 
-    var m0 = vec3<f32>(0.0);
-    var m1 = vec3<f32>(0.0);
-    var m2 = vec3<f32>(0.0);
-    var m3 = vec3<f32>(0.0);
-    var m4 = vec3<f32>(0.0);
-    var m5 = vec3<f32>(0.0);
+    var mx = vec3<f32>(0.0);
+    var my = vec3<f32>(0.0);
+    var mz = vec3<f32>(0.0);
+    var px = vec3<f32>(0.0);
+    var py = vec3<f32>(0.0);
+    var pz = vec3<f32>(0.0);
     var kept = 0.0;
 
     for (var i = 0u; i < 8u; i = i + 1u) {
@@ -127,54 +127,30 @@ fn haze_cube_level(level: u32, pos: vec3<f32>) -> vec3<f32> {
         let m = (c0 + o) & vec3<i32>(63);
 
         let v0 = light_texel(level, vec3<i32>(m.x, m.y, m.z));
+        let v1 = light_texel(level, vec3<i32>(m.x, m.y, 64 + m.z));
+        let v2 = light_texel(level, vec3<i32>(m.x, m.y, 128 + m.z));
+        let v3 = light_texel(level, vec3<i32>(m.x, m.y, 192 + m.z));
+        let v4 = light_texel(level, vec3<i32>(m.x, m.y, 256 + m.z));
+        let v5 = light_texel(level, vec3<i32>(m.x, m.y, 320 + m.z));
+        let dx = v0.rgb + v1.rgb;
+        let dy = v2.rgb + v3.rgb;
+        let dz = v4.rgb + v5.rgb;
+        px = px + w * dx;
+        py = py + w * dy;
+        pz = pz + w * dz;
         if v0.a < 0.5 {
-            let v1 = light_texel(level, vec3<i32>(m.x, m.y, 64 + m.z));
-            let v2 = light_texel(level, vec3<i32>(m.x, m.y, 128 + m.z));
-            let v3 = light_texel(level, vec3<i32>(m.x, m.y, 192 + m.z));
-            let v4 = light_texel(level, vec3<i32>(m.x, m.y, 256 + m.z));
-            let v5 = light_texel(level, vec3<i32>(m.x, m.y, 320 + m.z));
-            m0 = m0 + w * v0.rgb;
-            m1 = m1 + w * v1.rgb;
-            m2 = m2 + w * v2.rgb;
-            m3 = m3 + w * v3.rgb;
-            m4 = m4 + w * v4.rgb;
-            m5 = m5 + w * v5.rgb;
+            mx = mx + w * dx;
+            my = my + w * dy;
+            mz = mz + w * dz;
             kept = kept + w;
         }
     }
 
-    var f0 = vec3<f32>(0.0);
-    var f1 = vec3<f32>(0.0);
-    var f2 = vec3<f32>(0.0);
-    var f3 = vec3<f32>(0.0);
-    var f4 = vec3<f32>(0.0);
-    var f5 = vec3<f32>(0.0);
-    if kept > 1.0e-4 {
-        let inv_kept = 1.0 / kept;
-        f0 = m0 * inv_kept;
-        f1 = m1 * inv_kept;
-        f2 = m2 * inv_kept;
-        f3 = m3 * inv_kept;
-        f4 = m4 * inv_kept;
-        f5 = m5 * inv_kept;
-    } else {
-        for (var i = 0u; i < 8u; i = i + 1u) {
-            let o = vec3<i32>(i32(i & 1u), i32((i >> 1u) & 1u), i32((i >> 2u) & 1u));
-            let w3 = mix(vec3<f32>(1.0) - t, t, vec3<f32>(o));
-            let w = w3.x * w3.y * w3.z;
-            let m = (c0 + o) & vec3<i32>(63);
-            f0 = f0 + w * light_texel(level, vec3<i32>(m.x, m.y, m.z)).rgb;
-            f1 = f1 + w * light_texel(level, vec3<i32>(m.x, m.y, 64 + m.z)).rgb;
-            f2 = f2 + w * light_texel(level, vec3<i32>(m.x, m.y, 128 + m.z)).rgb;
-            f3 = f3 + w * light_texel(level, vec3<i32>(m.x, m.y, 192 + m.z)).rgb;
-            f4 = f4 + w * light_texel(level, vec3<i32>(m.x, m.y, 256 + m.z)).rgb;
-            f5 = f5 + w * light_texel(level, vec3<i32>(m.x, m.y, 320 + m.z)).rgb;
-        }
-    }
-
-    let ax = max(f0 + f1, vec3<f32>(0.0));
-    let ay = max(f2 + f3, vec3<f32>(0.0));
-    let az = max(f4 + f5, vec3<f32>(0.0));
+    let use_mask = kept > 1.0e-4;
+    let inv_kept = select(1.0, 1.0 / max(kept, 1.0e-4), use_mask);
+    let ax = max(select(px, mx, use_mask) * inv_kept, vec3<f32>(0.0));
+    let ay = max(select(py, my, use_mask) * inv_kept, vec3<f32>(0.0));
+    let az = max(select(pz, mz, use_mask) * inv_kept, vec3<f32>(0.0));
     return sqrt(ax * ax + ay * ay + az * az);
 }
 

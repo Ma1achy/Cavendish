@@ -1073,6 +1073,7 @@ pub struct HdrPipelines {
     final_pipeline: wgpu::RenderPipeline,
     bloom: BloomPipelines,
     uniform: TrackedBuffer,
+    last_uniform: Mutex<Option<HdrFinalUniform>>,
     auto_exposure_out: TrackedBuffer,
     _zero_bloom: TrackedTexture,
     zero_bloom_view: wgpu::TextureView,
@@ -1245,6 +1246,7 @@ impl HdrPipelines {
             final_pipeline,
             bloom,
             uniform,
+            last_uniform: Mutex::new(None),
             auto_exposure_out,
             _zero_bloom: zero_bloom,
             zero_bloom_view,
@@ -1289,7 +1291,16 @@ impl HdrPipelines {
         timing: &mut crate::gpu_time::FrameTiming<'_>,
     ) -> (u64, u64, u64, u64, u64) {
         let u = HdrFinalUniform::of(post);
-        tracked::write_buffer(gpu, &self.uniform, 0, bytemuck::bytes_of(&u));
+        let uniform_bytes = {
+            let mut last = self.last_uniform.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            if *last == Some(u) {
+                0
+            } else {
+                tracked::write_buffer(gpu, &self.uniform, 0, bytemuck::bytes_of(&u));
+                *last = Some(u);
+                size_of::<HdrFinalUniform>() as u64
+            }
+        };
 
         if post.bloom_strength <= 0.0 && post.auto_exposure == AutoExposureSpec::Off && sky_stars.is_none() {
             if post.control != HdrControl::ChainPerPane {
@@ -1314,7 +1325,7 @@ impl HdrPipelines {
             final_pass.set_pipeline(&self.final_pipeline);
             final_pass.set_bind_group(0, &targets.final_zero_bind_group, &[]);
             final_pass.draw(0..3, 0..1);
-            return (1, 1, 0, 0, size_of::<HdrFinalUniform>() as u64);
+            return (1, 1, 0, 0, uniform_bytes);
         }
 
         let mut encode_chain =
@@ -1494,12 +1505,7 @@ impl HdrPipelines {
                     2 + splat_draws + sky_draws + star_draws + bloom_draws,
                     ae_dispatches + splat_dispatches + sky_dispatches + star_dispatches,
                     splat_indirect + sky_indirect + star_indirect,
-                    (size_of::<HdrFinalUniform>() as u64)
-                        + ae_bytes
-                        + splat_bytes
-                        + sky_bytes
-                        + star_bytes
-                        + bloom_bytes,
+                    uniform_bytes + ae_bytes + splat_bytes + sky_bytes + star_bytes + bloom_bytes,
                 )
             };
 

@@ -2177,6 +2177,7 @@ impl Renderer {
                     &frame.view.overlay.fluid,
                     sun_direction,
                     frame.time,
+                    complete,
                     &mut world,
                     draw.as_ref(),
                     rig_draw.as_ref(),
@@ -2618,6 +2619,7 @@ impl Renderer {
         fluid_spec: &cav_sim::fluid_vis::FluidVisSpec,
         sun_direction: [f32; 3],
         time: cav_core::time::Time,
+        complete: bool,
         world_gpu: &mut crate::world::WorldGpu,
         world_draw: Option<&crate::world::WorldDraw>,
         rig_draw: Option<&crate::rig::RigDraw<'_>>,
@@ -2640,21 +2642,8 @@ impl Renderer {
         let ground = things.ground;
         let bg_override = *self.background_colour.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let draw_sky = look.sky && bg_override.is_none();
-        let sky_cloud_rung = look.sky_spec.map(|s| match s.cloud_rung {
-            cav_sim::CloudRungSpec::Off => {
-                (crate::clouds::CloudRung::Off, crate::clouds::CloudDispatchMode::HalfResScreen)
-            }
-            cav_sim::CloudRungSpec::C1 => {
-                (crate::clouds::CloudRung::ShellC1, crate::clouds::CloudDispatchMode::HalfResScreen)
-            }
-            cav_sim::CloudRungSpec::C2 => {
-                (crate::clouds::CloudRung::VolumetricC2, crate::clouds::CloudDispatchMode::HalfResScreen)
-            }
-            cav_sim::CloudRungSpec::Dome => (
-                crate::clouds::CloudRung::VolumetricC2,
-                crate::clouds::CloudDispatchMode::CloudDome { slices: 1 },
-            ),
-        });
+        let sky_cloud_rung =
+            look.sky_spec.map(|s| crate::clouds::sky_cloud_rung_override(s.cloud_rung, complete));
         let clouds_c2_will_run = {
             let clouds_guard = self.clouds_gpu.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
             let weather_cloud_spec = look.weather.and_then(|w| {
