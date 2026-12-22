@@ -126,6 +126,24 @@ fn shade(base: vec3<f32>, normal: vec3<f32>) -> vec3<f32> {
     return shade_shadowed(base, normal, 1.0);
 }
 
+fn sun_shadow_visibility(pos: vec3<f32>, normal: vec3<f32>, cell_m: f32) -> f32 {
+    return sun_shadow_visibility_from_eye(pos, normal, cell_m, w.eye.xyz);
+}
+
+fn shade_ao_shadowed(base: vec3<f32>, normal: vec3<f32>, occlusion: f32, sun_vis: f32) -> vec3<f32> {
+    if !sun_shadow_is_on() && !cloud_shadow_is_on() && !piece_shadow_is_on() {
+        return shade_ao(base, normal, occlusion);
+    }
+    if w.look.x > 0.0 && w.params.z > 0.5 {
+        let f = ao_factor(clamp(occlusion, 0.0, 3.0));
+        if w.daylight[0].x > 0.5 {
+            return base * daylight_light_shadowed(normal, f, sun_vis);
+        }
+        return base * (0.38 * f + 0.62 * key_light(normal) * sun_vis);
+    }
+    return shade_shadowed(base, normal, sun_vis);
+}
+
 const WET_WATER_F0: f32 = 0.020408;
 
 fn wet_schlick_fresnel(cos_theta: f32) -> f32 {

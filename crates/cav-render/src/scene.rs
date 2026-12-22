@@ -289,9 +289,10 @@ pub(crate) struct BodyQuad {
     pub(crate) v1: u16,
     /// `0..6` in face order `-X, +X, -Y, +Y, -Z, +Z`.
     pub(crate) face: u8,
-    /// Packed visual-sway sidecar byte (`crate::sway::pack_sway_byte`; `0` = rigid). Fills the
-    /// alignment hole before `colour` so `size_of::<BodyQuad>()` remains `28` bytes.
+    /// Packed visual-sway sidecar byte (`crate::sway::pack_sway_byte`; `0` = rigid).
     pub(crate) sway: u8,
+    /// Baked 4-corner voxel ambient occlusion byte (`crate::ao::pack`, `0` = open everywhere).
+    pub(crate) ao: u8,
     pub(crate) colour: [f32; 4],
 }
 
@@ -381,6 +382,9 @@ struct BodyMesherScratch {
     plane_entries: Vec<(u32, u32)>,
     occ_bits: Vec<u64>,
     mat_bits: Vec<u64>,
+    dense_occ: Vec<u64>,
+    ao_slice: Vec<u8>,
+    coarse_cells: Vec<([u16; 3], u8, u32)>,
 }
 
 std::thread_local! {
@@ -420,7 +424,9 @@ pub fn body_mesh_cache_resident_bytes() -> usize {
                 + s.ends_head.capacity())
                 * size_of::<u32>()
             + s.plane_entries.capacity() * size_of::<(u32, u32)>()
-            + (s.occ_bits.capacity() + s.mat_bits.capacity()) * size_of::<u64>()
+            + (s.occ_bits.capacity() + s.mat_bits.capacity() + s.dense_occ.capacity()) * size_of::<u64>()
+            + s.ao_slice.capacity() * size_of::<u8>()
+            + s.coarse_cells.capacity() * size_of::<([u16; 3], u8, u32)>()
     });
     cache_bytes + scratch_bytes
 }
@@ -552,9 +558,11 @@ fn compute_rig_bone_mesh_key(
     sway_palette: &[u8],
     fallback_rgb: [u8; 3],
     key_salt: u8,
+    lod_shift: u8,
 ) -> BodyMeshKey {
     let mut hash_a = 0xcbf2_9ce4_8422_2325u64;
     let mut hash_b = 0x9e37_79b9_7f4a_7c15u64;
+    hash_packed_leaf(&mut hash_a, &mut hash_b, u64::from(lod_shift));
     for leaf in &tree.leaves {
         let rgb = palette.get(usize::from(leaf.material)).copied().unwrap_or(fallback_rgb);
         let sway = sway_palette.get(usize::from(leaf.material)).copied().unwrap_or(0);
@@ -567,7 +575,7 @@ fn compute_rig_bone_mesh_key(
     BodyMeshKey {
         grid_origin: tree.grid.origin.to_array().map(f64::to_bits),
         grid_pitch: tree.grid.pitch.to_bits(),
-        cut: key_salt,
+        cut: key_salt ^ (lod_shift.wrapping_mul(37)),
         len: tree.leaves.len() as u32,
         hash_a,
         hash_b,
@@ -575,14 +583,16 @@ fn compute_rig_bone_mesh_key(
 }
 
 /// Looks up or greedy-meshes one bone's [`cav_core::voxel::VoxTree`] through the thread-local
-/// `BODY_MESH_CACHE` (`TASK-S6-32`, `sway.md` §9), tinting each leaf by its material colour and
-/// packing any per-material visual sway sidecar byte (`TASK-S6-34`).
+/// `BODY_MESH_CACHE` (`TASK-S6-32`, `sway.md` §9), tinting each leaf by its material colour,
+/// baking 4-corner voxel AO (`ao.rs`), and packing any per-material visual sway sidecar byte
+/// (`TASK-S6-34`). `lod_shift` coarsens the lattice by `2^lod_shift` (`0` = full-res `L0`).
 pub(crate) fn get_or_build_rig_bone_mesh(
     tree: &cav_core::voxel::VoxTree,
     palette: &[[u8; 3]],
     sway_palette: &[u8],
     fallback_rgb: [u8; 3],
     key_salt: u8,
+    lod_shift: u8,
 ) -> std::sync::Arc<BodyLocalMesh> {
     if tree.leaves.is_empty() {
         return std::sync::Arc::new(BodyLocalMesh {
@@ -591,12 +601,18 @@ pub(crate) fn get_or_build_rig_bone_mesh(
             quads: Vec::new(),
         });
     }
-    let key = compute_rig_bone_mesh_key(tree, palette, sway_palette, fallback_rgb, key_salt);
+    let key = compute_rig_bone_mesh_key(tree, palette, sway_palette, fallback_rgb, key_salt, lod_shift);
     BODY_MESH_CACHE.with(|cache| {
         if let Some(hit) = cache.borrow_mut().get(&key) {
             return hit;
         }
-        let built = std::sync::Arc::new(build_rig_bone_local_mesh(tree, palette, sway_palette, fallback_rgb));
+        let built = std::sync::Arc::new(build_rig_bone_local_mesh(
+            tree,
+            palette,
+            sway_palette,
+            fallback_rgb,
+            lod_shift,
+        ));
         cache.borrow_mut().insert(key, std::sync::Arc::clone(&built));
         built
     })
@@ -607,32 +623,92 @@ fn build_rig_bone_local_mesh(
     palette: &[[u8; 3]],
     sway_palette: &[u8],
     fallback_rgb: [u8; 3],
+    lod_shift: u8,
 ) -> BodyLocalMesh {
     BODY_MESHER_SCRATCH.with(|cell| {
         let mut scratch = cell.borrow_mut();
         let min_level = tree.leaves.iter().map(|l| l.level).min().unwrap_or(0).min(10);
+        let target_level = min_level.saturating_add(lod_shift).min(10);
         let mut min_c = [u16::MAX; 3];
         let mut max_c = [0u16; 3];
         scratch.blocks.clear();
-        scratch.blocks.reserve(tree.leaves.len());
-        for leaf in &tree.leaves {
-            let [rx, ry, rz] = cav_core::voxel::morton::decode(leaf.key);
-            let lo = [(rx >> min_level) as u16, (ry >> min_level) as u16, (rz >> min_level) as u16];
-            let span = 1u16 << (leaf.level.saturating_sub(min_level));
-            let hi = [lo[0] + span, lo[1] + span, lo[2] + span];
-            for k in 0..3 {
-                min_c[k] = min_c[k].min(lo[k]);
-                max_c[k] = max_c[k].max(hi[k]);
+        let pack_hex = |mat: u8| -> u32 {
+            let rgb = palette.get(usize::from(mat)).copied().unwrap_or(fallback_rgb);
+            let sway = sway_palette.get(usize::from(mat)).copied().unwrap_or(0);
+            (u32::from(sway) << 24) | (u32::from(rgb[0]) << 16) | (u32::from(rgb[1]) << 8) | u32::from(rgb[2])
+        };
+
+        if target_level == min_level {
+            scratch.blocks.reserve(tree.leaves.len());
+            for leaf in &tree.leaves {
+                let [rx, ry, rz] = cav_core::voxel::morton::decode(leaf.key);
+                let lo = [(rx >> min_level) as u16, (ry >> min_level) as u16, (rz >> min_level) as u16];
+                let span = 1u16 << (leaf.level.saturating_sub(min_level));
+                let hi = [lo[0] + span, lo[1] + span, lo[2] + span];
+                for k in 0..3 {
+                    min_c[k] = min_c[k].min(lo[k]);
+                    max_c[k] = max_c[k].max(hi[k]);
+                }
+                scratch.blocks.push(BodyBlock { lo, hi, hex: pack_hex(leaf.material) });
             }
-            let rgb = palette.get(usize::from(leaf.material)).copied().unwrap_or(fallback_rgb);
-            let sway = sway_palette.get(usize::from(leaf.material)).copied().unwrap_or(0);
-            let hex = (u32::from(sway) << 24)
-                | (u32::from(rgb[0]) << 16)
-                | (u32::from(rgb[1]) << 8)
-                | u32::from(rgb[2]);
-            scratch.blocks.push(BodyBlock { lo, hi, hex });
+        } else {
+            // Coarsen onto `target_level`: aggregate fine leaf weights per coarse cell so the
+            // dominant material wins deterministically with zero interior holes.
+            scratch.coarse_cells.clear();
+            scratch.coarse_cells.reserve(tree.leaves.len());
+            for leaf in &tree.leaves {
+                let [rx, ry, rz] = cav_core::voxel::morton::decode(leaf.key);
+                let cx = (rx >> target_level) as u16;
+                let cy = (ry >> target_level) as u16;
+                let cz = (rz >> target_level) as u16;
+                let span = 1u16 << (leaf.level.saturating_sub(target_level));
+                let weight = 1u32 << (3 * u32::from(leaf.level.saturating_sub(min_level).min(9)));
+                if span == 1 {
+                    scratch.coarse_cells.push(([cx, cy, cz], leaf.material, weight));
+                } else {
+                    for dz in 0..span {
+                        for dy in 0..span {
+                            for dx in 0..span {
+                                scratch.coarse_cells.push((
+                                    [cx + dx, cy + dy, cz + dz],
+                                    leaf.material,
+                                    weight,
+                                ));
+                            }
+                        }
+                    }
+                }
+            }
+            scratch.coarse_cells.sort_unstable_by_key(|&(c, mat, _)| (c[2], c[1], c[0], mat));
+            let mut i = 0usize;
+            while i < scratch.coarse_cells.len() {
+                let cell_c = scratch.coarse_cells[i].0;
+                let mut best_mat = scratch.coarse_cells[i].1;
+                let mut best_w = 0u32;
+                while i < scratch.coarse_cells.len() && scratch.coarse_cells[i].0 == cell_c {
+                    let mat = scratch.coarse_cells[i].1;
+                    let mut sum_w = 0u32;
+                    while i < scratch.coarse_cells.len()
+                        && scratch.coarse_cells[i].0 == cell_c
+                        && scratch.coarse_cells[i].1 == mat
+                    {
+                        sum_w = sum_w.saturating_add(scratch.coarse_cells[i].2);
+                        i += 1;
+                    }
+                    if sum_w > best_w {
+                        best_w = sum_w;
+                        best_mat = mat;
+                    }
+                }
+                let hi = [cell_c[0] + 1, cell_c[1] + 1, cell_c[2] + 1];
+                for k in 0..3 {
+                    min_c[k] = min_c[k].min(cell_c[k]);
+                    max_c[k] = max_c[k].max(hi[k]);
+                }
+                scratch.blocks.push(BodyBlock { lo: cell_c, hi, hex: pack_hex(best_mat) });
+            }
         }
-        greedy_mesh_blocks(&mut scratch, tree.grid, min_level, min_c, max_c)
+        greedy_mesh_blocks(&mut scratch, tree.grid, target_level, min_c, max_c, true)
     })
 }
 
@@ -669,7 +745,7 @@ fn build_body_local_mesh(
             let hex = (u32::from(rgb[0]) << 16) | (u32::from(rgb[1]) << 8) | u32::from(rgb[2]);
             scratch.blocks.push(BodyBlock { lo, hi, hex });
         }
-        greedy_mesh_blocks(&mut scratch, cubes.grid, min_level, min_c, max_c)
+        greedy_mesh_blocks(&mut scratch, cubes.grid, min_level, min_c, max_c, false)
     })
 }
 
@@ -679,6 +755,7 @@ fn greedy_mesh_blocks(
     min_level: u8,
     min_c: [u16; 3],
     max_c: [u16; 3],
+    compute_ao: bool,
 ) -> BodyLocalMesh {
     let unit_pitch = grid.pitch * f64::from(1u32 << min_level);
     let BodyMesherScratch {
@@ -690,6 +767,9 @@ fn greedy_mesh_blocks(
         plane_entries,
         occ_bits,
         mat_bits,
+        dense_occ,
+        ao_slice,
+        coarse_cells: _,
     } = scratch;
     for blk in blocks.iter_mut() {
         for k in 0..3 {
@@ -704,6 +784,38 @@ fn greedy_mesh_blocks(
     ];
     let origin =
         grid.origin + Vec3::new(f64::from(min_c[0]), f64::from(min_c[1]), f64::from(min_c[2])) * unit_pitch;
+
+    let total_cells = dim[0].saturating_mul(dim[1]).saturating_mul(dim[2]);
+    let have_dense_ao = compute_ao && total_cells > 0 && total_cells <= 8_000_000;
+    if have_dense_ao {
+        let words = total_cells.div_ceil(64);
+        if dense_occ.len() < words {
+            dense_occ.resize(words, 0);
+        }
+        dense_occ[..words].fill(0);
+        for blk in blocks.iter() {
+            for z in usize::from(blk.lo[2])..usize::from(blk.hi[2]) {
+                for y in usize::from(blk.lo[1])..usize::from(blk.hi[1]) {
+                    let row_base = (z * dim[1] + y) * dim[0];
+                    for x in usize::from(blk.lo[0])..usize::from(blk.hi[0]) {
+                        let idx = row_base + x;
+                        dense_occ[idx >> 6] |= 1u64 << (idx & 63);
+                    }
+                }
+            }
+        }
+    }
+    let is_solid_xyz = |dense: &[u64], x: i32, y: i32, z: i32| -> bool {
+        if x < 0 || y < 0 || z < 0 {
+            return false;
+        }
+        let (ux, uy, uz) = (x as usize, y as usize, z as usize);
+        if ux >= dim[0] || uy >= dim[1] || uz >= dim[2] {
+            return false;
+        }
+        let idx = (uz * dim[1] + uy) * dim[0] + ux;
+        ((dense[idx >> 6] >> (idx & 63)) & 1) != 0
+    };
 
     let n = blocks.len();
     starts_next.clear();
@@ -820,7 +932,115 @@ fn greedy_mesh_blocks(
 
                     let sway = (hex >> 24) as u8;
                     let colour = linear(hex & 0x00ff_ffff, 1.0);
-                    if words_per_row == 1 {
+                    let open_p = if dir == 1 { p as i32 } else { p as i32 - 1 };
+                    let mut any_ao = false;
+                    if have_dense_ao && open_p >= 0 && open_p < na as i32 {
+                        let slice_cells = nu * nv;
+                        if ao_slice.len() < slice_cells {
+                            ao_slice.resize(slice_cells, 0);
+                        }
+                        let solid_uv = |pu: i32, pv: i32| -> bool {
+                            let mut q = [0i32; 3];
+                            q[axis] = open_p;
+                            q[u] = pu;
+                            q[v] = pv;
+                            is_solid_xyz(dense_occ, q[0], q[1], q[2])
+                        };
+                        for r in v_min..v_max {
+                            for w_idx in 0..words_per_row {
+                                let mut bits = mat_bits[r * words_per_row + w_idx];
+                                while bits != 0 {
+                                    let bit = bits.trailing_zeros() as usize;
+                                    bits &= bits - 1;
+                                    let a = w_idx * 64 + bit;
+                                    let mut c_ao = [0u8; 4];
+                                    for cv in 0..2i32 {
+                                        for cu in 0..2i32 {
+                                            let (du, dv) = (2 * cu - 1, 2 * cv - 1);
+                                            c_ao[(cu + 2 * cv) as usize] = crate::ao::vertex_occlusion(
+                                                solid_uv(a as i32 + du, r as i32),
+                                                solid_uv(a as i32, r as i32 + dv),
+                                                solid_uv(a as i32 + du, r as i32 + dv),
+                                            );
+                                        }
+                                    }
+                                    let byte = crate::ao::pack(c_ao);
+                                    ao_slice[r * nu + a] = byte;
+                                    any_ao |= byte != 0;
+                                }
+                            }
+                        }
+                    }
+
+                    if any_ao {
+                        for r in v_min..v_max {
+                            let mut w_idx = 0usize;
+                            while w_idx < words_per_row {
+                                let first_word = mat_bits[r * words_per_row + w_idx];
+                                if first_word == 0 {
+                                    w_idx += 1;
+                                    continue;
+                                }
+                                let bit = first_word.trailing_zeros() as usize;
+                                let a = w_idx * 64 + bit;
+                                let byte = ao_slice[r * nu + a];
+                                let mut max_w = (first_word >> bit).trailing_ones() as usize;
+                                if bit + max_w == 64 {
+                                    let mut nw = w_idx + 1;
+                                    while nw < words_per_row {
+                                        let more = mat_bits[r * words_per_row + nw].trailing_ones() as usize;
+                                        max_w += more;
+                                        if more < 64 {
+                                            break;
+                                        }
+                                        nw += 1;
+                                    }
+                                }
+                                let mut width = 1usize;
+                                if crate::ao::constant_along_u(byte) {
+                                    while width < max_w && ao_slice[r * nu + a + width] == byte {
+                                        width += 1;
+                                    }
+                                }
+                                clear_span(
+                                    &mut mat_bits[r * words_per_row..(r + 1) * words_per_row],
+                                    a,
+                                    a + width,
+                                );
+                                let mut height = 1usize;
+                                if crate::ao::constant_along_v(byte) {
+                                    while r + height < v_max
+                                        && has_span(
+                                            &mat_bits[(r + height) * words_per_row
+                                                ..(r + height + 1) * words_per_row],
+                                            a,
+                                            a + width,
+                                        )
+                                        && (a..a + width).all(|x| ao_slice[(r + height) * nu + x] == byte)
+                                    {
+                                        clear_span(
+                                            &mut mat_bits[(r + height) * words_per_row
+                                                ..(r + height + 1) * words_per_row],
+                                            a,
+                                            a + width,
+                                        );
+                                        height += 1;
+                                    }
+                                }
+                                quads.push(BodyQuad {
+                                    plane: p as u16,
+                                    u0: a as u16,
+                                    v0: r as u16,
+                                    u1: (a + width) as u16,
+                                    v1: (r + height) as u16,
+                                    face,
+                                    sway,
+                                    ao: byte,
+                                    colour,
+                                });
+                            }
+                        }
+                    } else if words_per_row == 1 {
                         for r in v_min..v_max {
                             let mut row = mat_bits[r];
                             while row != 0 {
@@ -842,6 +1062,7 @@ fn greedy_mesh_blocks(
                                     v1: (r + height) as u16,
                                     face,
                                     sway,
+                                    ao: 0,
                                     colour,
                                 });
                             }
@@ -899,6 +1120,7 @@ fn greedy_mesh_blocks(
                                     v1: (r + height) as u16,
                                     face,
                                     sway,
+                                    ao: 0,
                                     colour,
                                 });
                             }

@@ -412,7 +412,7 @@ fn vsw_5_wgsl_parses_cleanly_in_naga_and_wgsl_modules() {
     for (name, src) in [
         ("world_render+sway", render_source()),
         ("world_cull", include_str!("../src/world_cull.wgsl").to_string()),
-        ("rig", include_str!("../src/rig.wgsl").to_string()),
+        ("rig", cav_render::rig::render_source()),
     ] {
         let module = naga::front::wgsl::parse_str(&src)
             .unwrap_or_else(|e| panic!("{name} failed naga WGSL parse:\n{e}"));
@@ -729,5 +729,35 @@ fn vsw_7_watertight_corner_pins_canonical_rules_and_chunk_boundary() {
         assert_eq!(d10.map(f32::to_bits), d_untagged.map(f32::to_bits));
         let mag = (d10[0] * d10[0] + d10[1] * d10[1] + d10[2] * d10[2]).sqrt();
         assert!(mag > 1e-4, "free corner for {kind:?} must move, got {mag}");
+    }
+}
+
+#[test]
+fn vsw_7_library_forest_foliage_sway_is_visible_and_lipschitz_safe() {
+    for scene_name in ["alpine-valley", "aegean-village", "tree-arboretum"] {
+        let scene = cav_sim::load(scene_name).unwrap_or_else(|e| panic!("load {scene_name}: {e}"));
+        let world = scene.world.as_ref().expect("world");
+        let wind =
+            WindFrameState::resolve(&scene, Time::from_seconds(1.5), Vec3::ZERO, scene.look.visual_sway, 1.0);
+        let rules =
+            cav_render::world::canonical_sway_rules(&cav_sim::materials::sway_rules(&world.materials));
+        let foliage_idx = world
+            .materials
+            .iter()
+            .position(|m| m.sway.as_ref().is_some_and(|s| s.kind == SwayKind::Foliage))
+            .unwrap_or_else(|| panic!("{scene_name} missing Foliage material"));
+        let rule = SwayRule::of(&rules, foliage_idx);
+        let sb = pack_sway_byte(SwayKind::Foliage, 1.0);
+        let disp_top = sway_displace([10.0, 12.0, 7.5], 1, sb, rule, &wind, [0.0, -40.0, 5.0], [0, 0]);
+        let disp_mag = (disp_top[0] * disp_top[0] + disp_top[1] * disp_top[1]).sqrt();
+        assert!(
+            disp_mag >= 0.08,
+            "{scene_name}: static forest LOD foliage at 7.5 m should visibly sway (>= 8 cm), got {disp_mag:.4} m"
+        );
+        let (_, swap_mult) = cav_render::sway::sway_lipschitz_bound(rule, &wind, 250.0);
+        assert!(
+            swap_mult <= 1.25,
+            "{scene_name}: foliage Lipschitz swap multiplier {swap_mult:.3} exceeded 1.25"
+        );
     }
 }

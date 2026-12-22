@@ -63,7 +63,17 @@ pub fn tier(root: &Path) -> Result<(), String> {
 /// joined by a newline (`cav-render/src/world.rs`, `render_source` and `march_source`).
 const WGSL_MODULES: [(&str, &[&str]); 32] = [
     ("shaders", &["shaders.wgsl"]),
-    ("rig", &["rig.wgsl"]),
+    (
+        "rig",
+        &[
+            "rig.wgsl",
+            "tone.wgsl",
+            "light_fetch.wgsl",
+            "aerial.wgsl",
+            "sun_shadow.wgsl",
+            "clouds_shadow.wgsl",
+        ],
+    ),
     ("depth_resolve", &["depth_resolve.wgsl"]),
     ("world_hiz", &["world_hiz.wgsl"]),
     (

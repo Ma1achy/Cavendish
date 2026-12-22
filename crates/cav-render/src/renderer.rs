@@ -1049,8 +1049,9 @@ impl Renderer {
         let world = crate::world::WorldPipelines::new(gpu, COLOUR_FORMAT, samples, depth);
         let rig = crate::rig::RigPipelines::new(
             gpu,
-            &globals_layout,
+            world.light_layout(),
             world.aerial_layout(),
+            world.sun_shadow_layout(),
             COLOUR_FORMAT,
             samples,
             depth,
@@ -1969,12 +1970,19 @@ impl Renderer {
                 use_hdr_route,
             );
             let cam_fwd = camera.forward.to_f32();
-            let forward_ortho = [
-                cam_fwd[0],
-                cam_fwd[1],
-                cam_fwd[2],
-                if frame.view.projection == cav_sim::Projection::Orthographic { 1.0 } else { 0.0 },
-            ];
+            let is_ortho = frame.view.projection == cav_sim::Projection::Orthographic;
+            let forward_ortho = [cam_fwd[0], cam_fwd[1], cam_fwd[2], if is_ortho { 1.0 } else { 0.0 }];
+            let focal_px = if is_ortho {
+                f64::from(target.size[1].max(1)) / (2.0 * camera.half_height.max(1.0e-9))
+            } else {
+                let eye_dist = camera.eye.length();
+                let slope = if eye_dist > 1.0e-9 {
+                    (camera.half_height / eye_dist).max(1.0e-9)
+                } else {
+                    (0.5 * cav_sim::FOV_Y_DEGREES).to_radians().tan().max(1.0e-9)
+                };
+                f64::from(target.size[1].max(1)) / (2.0 * slope)
+            };
             let rig_draw = rig
                 .prepare(
                     gpu,
@@ -1983,6 +1991,12 @@ impl Renderer {
                     crate::rig::RigViewParams {
                         time: frame.time,
                         origin: camera.origin,
+                        eye_rel: camera.eye.to_f32(),
+                        eye_world: camera.origin + camera.eye,
+                        view_proj: camera.view_proj.to_f32(),
+                        focal_px,
+                        ortho: is_ortho,
+                        allow_lod: !complete,
                         highlight: frame.highlight,
                         style: frame.view.style,
                         hidden: &frame.view.hidden,
@@ -1991,6 +2005,17 @@ impl Renderer {
                         daylight: rig_daylight,
                         forward_ortho,
                         voxel_colour: resolved_look.voxel_colour && frame.view.style == DrawStyle::Shaded,
+                        ao_strength: if resolved_look.ambient_occlusion
+                            && frame.view.style == DrawStyle::Shaded
+                        {
+                            crate::ao::STRENGTH
+                        } else {
+                            0.0
+                        },
+                        emitter_light: resolved_look.emitter_light
+                            && resolved_look.emissive_quality.has_light_volume()
+                            && frame.view.style == DrawStyle::Shaded,
+                        pre_exposure: world.effective_pre_exposure(),
                     },
                 )
                 .map_err(HdrRouteError::Gpu)?;
@@ -2744,7 +2769,7 @@ impl Renderer {
         let mut timing = self.timer.begin_frame(gpu);
         timing.frame_begin(&mut encoder);
         let extra_fog_density = if look.daylight && (look.aerial_perspective || draw_sky) {
-            if world_draw.is_some() || piece_draw.is_some() {
+            if world_draw.is_some() || piece_draw.is_some() || rig_draw.is_some() {
                 world_gpu.daylight.fog_density.max(0.0)
             } else {
                 0.0
@@ -2930,7 +2955,7 @@ impl Renderer {
         };
         {
             let hdr_state = hdr_lock.as_mut().map(|g| g.as_ref().expect("built above"));
-            if world_draw.is_some() || piece_draw.is_some() {
+            if world_draw.is_some() || piece_draw.is_some() || rig_draw.is_some() {
                 let world_pipes = hdr_state.map_or(&self.world, |h| &h.world);
                 let cloud_shadow_res = clouds_prepared.and_then(|cp| clouds_lock.shadow_resources(cp));
                 let sun_shadows_on = world_draw.is_some_and(|d| d.sun_shadows);
@@ -3001,10 +3026,12 @@ impl Renderer {
                 pass.draw(0..things.triangles.len() as u32, 0..1);
             }
             if let Some(rig) = rig_draw {
+                let (bg1, bg3) = world_gpu.rig_bind_groups(&self.world, world_draw);
+                let bg2 = aerial_group.unwrap_or_else(|| self.world.aerial_dummy_group());
                 crate::rig::draw_rig_batches(
                     &self.rig,
                     hdr_state.map(|h| &h.rig),
-                    aerial_group.unwrap_or_else(|| self.world.aerial_dummy_group()),
+                    [bg1, bg2, bg3],
                     &mut pass,
                     rig,
                     xray,

@@ -632,11 +632,11 @@ mod tests {
             .validate(&world_mod)
             .expect("world render_source naga validate");
 
-        let rig_src = include_str!("rig.wgsl");
+        let rig_src = crate::rig::render_source();
         assert!(rig_src.contains("in.vertex_tint"));
         assert!(rig_src.contains("rig_vc_gradient_tint"));
-        let rig_mod = naga::front::wgsl::parse_str(rig_src)
-            .unwrap_or_else(|e| panic!("rig.wgsl parse failed:\n{}", e.emit_to_string(rig_src)));
+        let rig_mod = naga::front::wgsl::parse_str(&rig_src)
+            .unwrap_or_else(|e| panic!("rig.wgsl parse failed:\n{}", e.emit_to_string(&rig_src)));
         naga::valid::Validator::new(naga::valid::ValidationFlags::all(), naga::valid::Capabilities::empty())
             .validate(&rig_mod)
             .expect("rig.wgsl naga validate");

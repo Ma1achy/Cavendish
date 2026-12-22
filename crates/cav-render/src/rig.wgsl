@@ -1,26 +1,19 @@
-// Cavendish S6 / TASK-S6-32: instanced drawing of per-bone greedy-meshed voxel grids stored in
-// the rig quad arena. Every vertex position is relative to the view's target, in metres
-// (`REBUILD §3.4`), with camera subtraction performed in `f64` on the CPU.
-
-struct Globals {
-    view_proj: mat4x4<f32>,
-    // Camera position relative to the target (xyz); w: 1 when surfaces are lit.
-    eye_lit: vec4<f32>,
-    // Viewport size in pixels (xy); ground height (z); the far fade distance (w).
-    viewport_ground: vec4<f32>,
-    // The target's x and y modulo the grid period (xy).
-    phase: vec4<f32>,
-    ground_surface: vec4<f32>,
-    ground_line: vec4<f32>,
-    background: vec4<f32>,
-};
+// Cavendish S6 / TASK-S6-32: single-draw unified instanced drawing of per-bone greedy-meshed
+// voxel grids stored in the rig quad arena, with full beauty lighting parity (baked 4-corner
+// voxel AO, LightVolume 3-lobe emissive irradiance, SunShadow, CloudsShadow, AerialPerspective,
+// and Khronos PBR Neutral tone mapping). Every vertex position is relative to the view's target,
+// in metres (`REBUILD §3.4`), with camera subtraction performed in `f64` on the CPU.
+//
+// Concatenated by `rig::render_source()` with `tone.wgsl`, `light_fetch.wgsl`, `aerial.wgsl`,
+// `sun_shadow.wgsl`, and `clouds_shadow.wgsl`.
 
 struct RigQuad {
     // Packed bone-local lattice coordinates:
     //   x: plane | (u0 << 16)
     //   y: u1 | (v0 << 16)
     //   z: v1 | (face << 16)
-    //   w: low 8 bits = packed visual-sway sidecar byte (`sway_kind | (weight_q << 3)`)
+    //   w: bits 0..7 = visual-sway sidecar byte (`sway_kind | (weight_q << 3)`),
+    //      bits 8..15 = 4-corner voxel AO byte (`ao_00 | (ao_10 << 2) | (ao_01 << 4) | (ao_11 << 6)`).
     coords: vec4<u32>,
     // Linear-space RGBA colour of this greedy quad.
     colour: vec4<f32>,
@@ -33,7 +26,19 @@ struct RigMesh {
     quads: vec4<u32>,
 };
 
+struct RigInstance {
+    // Bone origin relative to the camera's target (`world_bone_origin - camera.origin`, metres).
+    pos: vec3<f32>,
+    // Low 16 bits = `mesh_id`; bits 16..28 = quantised height above root; bits 29..31 = flags.
+    mesh_and_flags: u32,
+    // World orientation quaternion `[x, y, z, w]`.
+    rot: vec4<f32>,
+};
+
 struct RigWind {
+    view_proj: mat4x4<f32>,
+    // Camera position relative to the target (xyz); w: 1 when surfaces are lit.
+    eye_lit: vec4<f32>,
     wind0: vec4<f32>,
     wind1: vec4<f32>,
     wind2: vec4<f32>,
@@ -42,23 +47,15 @@ struct RigWind {
     daylight: array<vec4<f32>, 6>,
     forward_ortho: vec4<f32>,
     origin_mod: vec4<f32>,
+    // [ao_strength, emitter_light (0 | 1), pre_exposure, 0.0]
+    look: vec4<f32>,
 };
 
-struct AerialUniform {
-    viewport: vec4<f32>,
-    depth: vec4<f32>,
-    rayleigh: vec4<f32>,
-    mie_ext: vec4<f32>,
-    ozone: vec4<f32>,
-    extra: vec4<f32>,
-};
-
-@group(0) @binding(0) var<uniform> g: Globals;
-@group(1) @binding(0) var<storage, read> rig_quads: array<RigQuad>;
-@group(1) @binding(1) var<storage, read> rig_meshes: array<RigMesh>;
-@group(1) @binding(2) var<uniform> rig_wind: RigWind;
-@group(2) @binding(0) var<uniform> aerial: AerialUniform;
-@group(2) @binding(1) var aerial_lut: texture_3d<f32>;
+@group(0) @binding(0) var<storage, read> rig_quads: array<RigQuad>;
+@group(0) @binding(1) var<storage, read> rig_meshes: array<RigMesh>;
+@group(0) @binding(2) var<uniform> rig_wind: RigWind;
+@group(0) @binding(3) var<storage, read> rig_instances: array<RigInstance>;
+@group(0) @binding(4) var<storage, read> rig_quad_refs: array<vec2<u32>>;
 
 const FLAG_SELECTED: u32 = 0x80000000u;
 const FLAG_PAPER: u32 = 0x40000000u;
@@ -68,20 +65,15 @@ const ROOT_H_SHIFT: u32 = 16u;
 const ROOT_H_MAX_M: f32 = 128.0;
 const MESH_ID_MASK: u32 = 0x0000FFFFu;
 
-const RIG_TONE_KNEE: f32 = 0.76;
-const RIG_TONE_OFFSET: f32 = 0.04;
-const RIG_TONE_DARK: f32 = 0.08;
-const RIG_TONE_DESATURATION: f32 = 0.15;
-const RIG_TONE_HDR_CAP: f32 = 60000.0;
-const RIG_AERIAL_LUT_SIDE: u32 = 32u;
-const RIG_AERIAL_TRANS_STEPS: u32 = 4u;
-
 struct RigOut {
     @builtin(position) clip: vec4<f32>,
     @location(0) normal: vec3<f32>,
     @location(1) colour: vec4<f32>,
     @location(2) offset: vec3<f32>,
     @location(3) @interpolate(perspective, centroid) vertex_tint: vec3<f32>,
+    @location(4) @interpolate(perspective, centroid) ao: f32,
+    @location(5) rest_pos: vec3<f32>,
+    @location(6) @interpolate(flat) cell_m: f32,
 };
 
 fn axis_normal(face: u32) -> vec3<f32> {
@@ -100,6 +92,15 @@ fn rotate_quat(q: vec4<f32>, v: vec3<f32>) -> vec3<f32> {
 fn rig_smooth_wave(turns: f32) -> f32 {
     let tri = abs(fract(turns + 0.5) * 2.0 - 1.0);
     return (tri * tri * (3.0 - 2.0 * tri)) * 2.0 - 1.0;
+}
+
+fn rig_ao_flips(byte: u32) -> bool {
+    let o = vec4<u32>(byte & 3u, (byte >> 2u) & 3u, (byte >> 4u) & 3u, (byte >> 6u) & 3u);
+    return (o.x + o.w) < (o.y + o.z);
+}
+
+fn rig_ao_corner(byte: u32, c: vec2<u32>) -> f32 {
+    return f32((byte >> (2u * (c.x + 2u * c.y))) & 3u);
 }
 
 // PCG output step matching `voxel_colour.wgsl::vc_pcg`.
@@ -227,15 +228,12 @@ fn rig_sway_displace(pos_rel: vec3<f32>, sway_byte: u32, eye: vec3<f32>, root_z_
 }
 
 @vertex
-fn vs_rig(
-    @builtin(vertex_index) vertex_index: u32,
-    @location(0) inst_pos: vec3<f32>,
-    @location(1) inst_mesh_flags: u32,
-    @location(2) inst_rot: vec4<f32>,
-) -> RigOut {
-    let mesh_id = inst_mesh_flags & MESH_ID_MASK;
+fn vs_rig(@builtin(vertex_index) vertex_index: u32) -> RigOut {
+    let q_ref = rig_quad_refs[vertex_index / 6u];
+    let q = rig_quads[q_ref.x];
+    let inst = rig_instances[q_ref.y];
+    let mesh_id = inst.mesh_and_flags & MESH_ID_MASK;
     let mesh = rig_meshes[mesh_id];
-    let q = rig_quads[mesh.quads.x + vertex_index / 6u];
 
     let plane = q.coords.x & 0xFFFFu;
     let u0 = q.coords.x >> 16u;
@@ -248,9 +246,19 @@ fn vs_rig(
         vec2<u32>(0u, 0u), vec2<u32>(1u, 0u), vec2<u32>(1u, 1u),
         vec2<u32>(0u, 0u), vec2<u32>(1u, 1u), vec2<u32>(0u, 1u),
     );
+    let ao_on = (rig_wind.look.x > 0.0)
+        && (rig_wind.eye_lit.w >= 0.5)
+        && ((inst.mesh_and_flags & FLAG_SELECTED) == 0u);
+    let ao_bits = (q.coords.w >> 8u) & 255u;
+    if ao_on && rig_ao_flips(ao_bits) {
+        corners = array<vec2<u32>, 6>(
+            vec2<u32>(0u, 0u), vec2<u32>(1u, 0u), vec2<u32>(0u, 1u),
+            vec2<u32>(1u, 0u), vec2<u32>(1u, 1u), vec2<u32>(0u, 1u),
+        );
+    }
     let raw_c = corners[vertex_index % 6u];
     // Negative-axis faces (`face & 1 == 0`) swap (u, v) so all six cube faces wind CCW outward.
-    let flip = ((face & 1u) == 0u) && ((inst_mesh_flags & FLAG_TEST_UNFLIPPED) == 0u);
+    let flip = ((face & 1u) == 0u) && ((inst.mesh_and_flags & FLAG_TEST_UNFLIPPED) == 0u);
     let c = select(raw_c, vec2<u32>(raw_c.y, raw_c.x), flip);
 
     let axis = face / 2u;
@@ -260,21 +268,24 @@ fn vs_rig(
     cell[(axis + 2u) % 3u] = select(v0, v1, c.y == 1u);
 
     let local_p = mesh.origin_pitch.xyz + vec3<f32>(cell) * mesh.origin_pitch.w;
-    let rest_rel = inst_pos + rotate_quat(inst_rot, local_p);
-    let bone_h = f32((inst_mesh_flags & ROOT_H_MASK) >> ROOT_H_SHIFT) * (ROOT_H_MAX_M / 8191.0);
-    let root_z_rel = inst_pos.z - bone_h;
-    let world_rel = rest_rel + rig_sway_displace(rest_rel, q.coords.w, g.eye_lit.xyz, root_z_rel);
-    let world_n = rotate_quat(inst_rot, axis_normal(face));
+    let rest_rel = inst.pos + rotate_quat(inst.rot, local_p);
+    let bone_h = f32((inst.mesh_and_flags & ROOT_H_MASK) >> ROOT_H_SHIFT) * (ROOT_H_MAX_M / 8191.0);
+    let root_z_rel = inst.pos.z - bone_h;
+    let world_rel = rest_rel + rig_sway_displace(rest_rel, q.coords.w, rig_wind.eye_lit.xyz, root_z_rel);
+    let world_n = rotate_quat(inst.rot, axis_normal(face));
 
     var col = q.colour;
-    if (inst_mesh_flags & FLAG_SELECTED) != 0u {
+    if (inst.mesh_and_flags & FLAG_SELECTED) != 0u {
         let sel_dark = vec4<f32>(0.10224173, 0.45641103, 1.0, 1.0);
         let sel_paper = vec4<f32>(0.43415365, 0.06847817, 0.02518686, 1.0);
-        col = select(sel_dark, sel_paper, (inst_mesh_flags & FLAG_PAPER) != 0u);
+        col = select(sel_dark, sel_paper, (inst.mesh_and_flags & FLAG_PAPER) != 0u);
     }
 
     var vertex_tint = vec3<f32>(1.0);
-    if (rig_wind.origin_mod.w >= 0.5) && (g.eye_lit.w >= 0.5) && ((inst_mesh_flags & FLAG_SELECTED) == 0u) {
+    if (rig_wind.origin_mod.w >= 0.5)
+        && (rig_wind.eye_lit.w >= 0.5)
+        && ((inst.mesh_and_flags & FLAG_SELECTED) == 0u)
+    {
         let world_pos = rest_rel + rig_wind.origin_mod.xyz;
         let is_foliage = (q.coords.w & 7u) == 1u;
         let crown_xi = select(0.0, clamp((rest_rel.z - root_z_rel) / 9.0, 0.0, 1.0), bone_h > 0.0);
@@ -282,120 +293,28 @@ fn vs_rig(
     }
 
     var out: RigOut;
-    out.clip = g.view_proj * vec4<f32>(world_rel, 1.0);
+    out.clip = rig_wind.view_proj * vec4<f32>(world_rel, 1.0);
     out.normal = world_n;
     out.colour = col;
     out.offset = world_rel;
     out.vertex_tint = vertex_tint;
+    out.ao = select(0.0, rig_ao_corner(ao_bits, c), ao_on);
+    out.rest_pos = rest_rel;
+    out.cell_m = mesh.origin_pitch.w;
     return out;
 }
 
-fn rig_neutral_tone(colour: vec3<f32>) -> vec3<f32> {
-    let darkest = min(colour.r, min(colour.g, colour.b));
-    var offset = RIG_TONE_OFFSET;
-    if darkest < RIG_TONE_DARK {
-        offset = darkest - 6.25 * darkest * darkest;
-    }
-    let c = colour - vec3<f32>(offset);
-    let peak = max(c.r, max(c.g, c.b));
-    if peak < RIG_TONE_KNEE {
-        return c;
-    }
-    let d = 1.0 - RIG_TONE_KNEE;
-    let new_peak = 1.0 - d * d / (peak + d - RIG_TONE_KNEE);
-    let scaled = c * (new_peak / peak);
-    let s = 1.0 - 1.0 / (RIG_TONE_DESATURATION * (peak - new_peak) + 1.0);
-    return mix(scaled, vec3<f32>(new_peak), s);
-}
-
-fn rig_hdr_cap_rgb(colour: vec3<f32>) -> vec3<f32> {
-    let m = max(colour.r, max(colour.g, colour.b));
-    if m > RIG_TONE_HDR_CAP {
-        return colour / m * RIG_TONE_HDR_CAP;
-    }
-    return colour;
-}
-
-fn rig_aerial_is_on() -> bool {
-    return aerial.viewport.z >= 0.5;
-}
-
-fn rig_aerial_transmittance(dir_z: f32, distance_m: f32) -> vec3<f32> {
-    let d = max(distance_m, 0.0);
-    if d <= 0.0 {
-        return vec3<f32>(1.0);
-    }
-    let dt = d / f32(RIG_AERIAL_TRANS_STEPS);
-    let ground_r = aerial.depth.w;
-    let h0 = max(aerial.depth.z, 0.0);
-    let r = ground_r + h0;
-    let dg0 = h0 * (2.0 * ground_r + h0);
-    var tau = vec3<f32>(0.0);
-    for (var s: u32 = 0u; s < RIG_AERIAL_TRANS_STEPS; s = s + 1u) {
-        let t = (f32(s) + 0.5) * dt;
-        let dg = max(0.0, dg0 + t * (2.0 * r * dir_z + t));
-        let h = dg / (sqrt(ground_r * ground_r + dg) + ground_r);
-        let dr = exp(-h * aerial.rayleigh.w);
-        let dm = exp(-h * aerial.mie_ext.w);
-        let doz = max(0.0, 1.0 - abs(h - aerial.ozone.w) * aerial.extra.x);
-        let ext = aerial.rayleigh.xyz * dr + aerial.mie_ext.xyz * dm + aerial.ozone.xyz * doz;
-        tau = tau + ext * dt;
-    }
-    return exp(-tau);
-}
-
-fn rig_aerial_bilerp_slice(i0: u32, j0: u32, fx: f32, fy: f32, iz: u32) -> vec3<f32> {
-    let z = i32(iz);
-    let c00 = textureLoad(aerial_lut, vec3<i32>(i32(i0), i32(j0), z), 0).xyz;
-    let c10 = textureLoad(aerial_lut, vec3<i32>(i32(i0 + 1u), i32(j0), z), 0).xyz;
-    let c01 = textureLoad(aerial_lut, vec3<i32>(i32(i0), i32(j0 + 1u), z), 0).xyz;
-    let c11 = textureLoad(aerial_lut, vec3<i32>(i32(i0 + 1u), i32(j0 + 1u), z), 0).xyz;
-    let top = c00 * (1.0 - fx) + c10 * fx;
-    let bot = c01 * (1.0 - fx) + c11 * fx;
-    return top * (1.0 - fy) + bot * fy;
-}
-
-fn rig_aerial_inscatter(u: f32, v: f32, distance_m: f32) -> vec3<f32> {
-    let d = max(distance_m, 0.0);
-    if d <= 0.0 {
-        return vec3<f32>(0.0);
-    }
-    let side_f = f32(RIG_AERIAL_LUT_SIDE);
-    let max_idx = f32(RIG_AERIAL_LUT_SIDE - 1u);
-    let px = clamp(clamp(u, 0.0, 1.0) * side_f - 0.5, 0.0, max_idx);
-    let py = clamp(clamp(v, 0.0, 1.0) * side_f - 0.5, 0.0, max_idx);
-    let i0 = min(u32(floor(px)), RIG_AERIAL_LUT_SIDE - 2u);
-    let j0 = min(u32(floor(py)), RIG_AERIAL_LUT_SIDE - 2u);
-    let fx = clamp(px - f32(i0), 0.0, 1.0);
-    let fy = clamp(py - f32(j0), 0.0, 1.0);
-
-    let min_d = max(aerial.depth.x, 1.0e-6);
-    var raw = vec3<f32>(0.0);
-    if d <= min_d {
-        let fz = clamp(d / min_d, 0.0, 1.0);
-        raw = rig_aerial_bilerp_slice(i0, j0, fx, fy, 0u) * fz;
-    } else {
-        let pz = clamp(log(d / min_d) * aerial.depth.y * max_idx, 0.0, max_idx);
-        let k0 = min(u32(floor(pz)), RIG_AERIAL_LUT_SIDE - 2u);
-        let fz = clamp(pz - f32(k0), 0.0, 1.0);
-        let a = rig_aerial_bilerp_slice(i0, j0, fx, fy, k0);
-        let b = rig_aerial_bilerp_slice(i0, j0, fx, fy, k0 + 1u);
-        raw = a * (1.0 - fz) + b * fz;
-    }
-    return max(raw, vec3<f32>(0.0)) * aerial.viewport.w;
-}
-
 fn rig_view_distance(pos: vec3<f32>) -> f32 {
-    let to_eye = pos - g.eye_lit.xyz;
+    let to_eye = pos - rig_wind.eye_lit.xyz;
     let ortho = rig_wind.forward_ortho.w > 0.5;
     return max(select(length(to_eye), dot(to_eye, rig_wind.forward_ortho.xyz), ortho), 0.0);
 }
 
 fn rig_aerial_apply(colour: vec3<f32>, pos: vec3<f32>, frag_xy: vec2<f32>) -> vec3<f32> {
-    if !rig_aerial_is_on() {
+    if !aerial_is_on() {
         return colour;
     }
-    let from_eye = pos - g.eye_lit.xyz;
+    let from_eye = pos - rig_wind.eye_lit.xyz;
     let ortho = rig_wind.forward_ortho.w > 0.5;
     let raw_dist = select(length(from_eye), dot(from_eye, rig_wind.forward_ortho.xyz), ortho);
     let distance = max(raw_dist, 0.0);
@@ -408,45 +327,102 @@ fn rig_aerial_apply(colour: vec3<f32>, pos: vec3<f32>, frag_xy: vec2<f32>) -> ve
         u = 1.0 - u;
     }
     let v = frag_xy.y * aerial.viewport.y;
-    let t_rgb = rig_aerial_transmittance(dir_z, distance);
-    let l_in = rig_aerial_inscatter(u, v, distance);
+    let t_rgb = aerial_transmittance(dir_z, distance);
+    let l_in = aerial_inscatter(u, v, distance);
     return colour * t_rgb + l_in;
 }
 
 fn rig_daylight_finish_rgba(colour: vec3<f32>, pos: vec3<f32>) -> vec4<f32> {
     if rig_wind.daylight[0].z >= 0.5 {
-        let capped = rig_hdr_cap_rgb(max(colour, vec3<f32>(0.0)));
-        if rig_aerial_is_on() || rig_wind.daylight[0].y <= 0.0 {
+        let capped = hdr_cap_rgb(max(colour, vec3<f32>(0.0)));
+        if aerial_is_on() || rig_wind.daylight[0].y <= 0.0 {
             return vec4<f32>(capped, 0.0);
         }
         let fog = 1.0 - exp(-rig_wind.daylight[0].y * rig_view_distance(pos));
-        return vec4<f32>(mix(rig_neutral_tone(capped), rig_wind.daylight[5].xyz, fog), 1.0);
+        return vec4<f32>(mix(neutral_tone(capped), rig_wind.daylight[5].xyz, fog), 1.0);
     }
-    let toned = rig_neutral_tone(colour);
-    if rig_aerial_is_on() {
+    let toned = neutral_tone(colour);
+    if aerial_is_on() {
         return vec4<f32>(toned, 1.0);
     }
     let fog = 1.0 - exp(-rig_wind.daylight[0].y * rig_view_distance(pos));
     return vec4<f32>(mix(toned, rig_wind.daylight[5].xyz, fog), 1.0);
 }
 
+// Outward normal-biased `LightVolume` 3-lobe fetch matching `world_render.wgsl::world_light_irradiance_3`.
+fn rig_light_irradiance_3(
+    raw_pos: vec3<f32>,
+    normal: vec3<f32>,
+    lobes: vec3<u32>,
+    weights: vec3<f32>,
+    cell_m: f32,
+) -> vec3<f32> {
+    let cell2 = light.frac[2].w;
+    let lod_push = select(0.5 * cell_m, min(0.5 * cell_m, 0.5 * cell2), cell2 > 0.0);
+    let pos = raw_pos + normal * lod_push;
+    var edge_fade = 1.0;
+    if cell2 > 0.0 {
+        let p2 = pos + normal * (0.5 * cell2);
+        let centre2 = light.lo[2].xyz + vec3<i32>(32);
+        let rel2 = vec3<f32>(light.base[2].xyz - centre2) + light.frac[2].xyz + p2 / cell2;
+        let q2 = max(abs(rel2.x), max(abs(rel2.y), abs(rel2.z)));
+        let r2 = length(rel2);
+        let box_fade = 1.0 - smoothstep(25.0, 30.0, q2);
+        let rad_fade = 1.0 - smoothstep(28.0, 36.0, r2);
+        edge_fade = box_fade * rad_fade;
+    }
+    if edge_fade <= 0.0 {
+        return vec3<f32>(0.0);
+    }
+    return light_irradiance_3(pos, normal, lobes, weights) * edge_fade;
+}
+
 @fragment
 fn fs_rig(in: RigOut) -> @location(0) vec4<f32> {
-    if g.eye_lit.w < 0.5 {
+    if rig_wind.eye_lit.w < 0.5 {
         return in.colour;
     }
     let n = normalize(in.normal);
     let base_rgb = in.colour.rgb * in.vertex_tint;
-    if rig_wind.daylight[0].x >= 0.5 {
-        let cos_sun = max(dot(n, rig_wind.daylight[1].xyz), 0.0);
-        let ambient = mix(rig_wind.daylight[4].xyz, rig_wind.daylight[3].xyz, 0.5 + 0.5 * n.z);
-        let direct = base_rgb * (rig_wind.daylight[2].xyz * cos_sun + ambient);
-        let lit = rig_aerial_apply(direct, in.offset, in.clip.xy);
-        return rig_daylight_finish_rgba(lit, in.offset);
+    var sun_vis = 1.0;
+    if sun_shadow_is_on() {
+        sun_vis = sun_shadow_visibility_from_eye(in.rest_pos, n, in.cell_m, rig_wind.eye_lit.xyz);
     }
-    // Same directional key + camera fill + ambient lighting as `shaders.wgsl::fs_mesh` (data look / unlit fallback).
-    let key = max(dot(n, normalize(vec3<f32>(-0.45, -0.55, 0.70))), 0.0);
-    let fill = max(dot(n, normalize(g.eye_lit.xyz - in.offset)), 0.0);
-    let light = 0.32 + 0.58 * key + 0.22 * fill;
-    return vec4<f32>(base_rgb * light, in.colour.a);
+    if piece_shadow_is_on() {
+        sun_vis = min(sun_vis, piece_shadow_visibility(in.rest_pos, n));
+    }
+    var cloud_vis = 1.0;
+    if cloud_shadow_is_on() {
+        cloud_vis = cloud_shadow_visibility(in.rest_pos);
+        sun_vis = sun_vis * cloud_vis;
+    }
+    let ao_f = 1.0 - rig_wind.look.x * clamp(in.ao, 0.0, 3.0) / 3.0;
+    var lit_rgb = vec3<f32>(0.0);
+    if rig_wind.daylight[0].x >= 0.5 {
+        let cos_sun = max(dot(n, rig_wind.daylight[1].xyz), 0.0) * sun_vis;
+        let ambient = mix(rig_wind.daylight[4].xyz, rig_wind.daylight[3].xyz, 0.5 + 0.5 * n.z);
+        lit_rgb = base_rgb * (rig_wind.daylight[2].xyz * cos_sun + ambient * ao_f);
+    } else {
+        // Same directional key + camera fill + ambient lighting as `shaders.wgsl::fs_mesh`.
+        let key = max(dot(n, normalize(vec3<f32>(-0.45, -0.55, 0.70))), 0.0) * sun_vis;
+        let fill = max(dot(n, normalize(rig_wind.eye_lit.xyz - in.offset)), 0.0);
+        lit_rgb = base_rgb * (0.32 * ao_f + 0.58 * key + 0.22 * fill * ao_f);
+    }
+    if (rig_wind.look.y >= 0.5) && (light.on.x >= 1u) {
+        let lobes = vec3<u32>(
+            select(1u, 0u, n.x >= 0.0),
+            select(3u, 2u, n.y >= 0.0),
+            select(5u, 4u, n.z >= 0.0),
+        );
+        let weights = n * n;
+        let irr = rig_light_irradiance_3(in.rest_pos, n, lobes, weights, in.cell_m);
+        let lamp_scale = select(1.0, cloud_vis, cloud_shadow_on_lamps());
+        let pre_scale = select(1.0, rig_wind.look.z, rig_wind.look.z > 0.0);
+        lit_rgb = lit_rgb + base_rgb * irr * (0.3183099 * lamp_scale * pre_scale);
+    }
+    if rig_wind.daylight[0].x >= 0.5 {
+        let aerial_rgb = rig_aerial_apply(lit_rgb, in.offset, in.clip.xy);
+        return rig_daylight_finish_rgba(aerial_rgb, in.offset);
+    }
+    return vec4<f32>(lit_rgb, in.colour.a);
 }

@@ -3790,6 +3790,12 @@ impl WorldPipelines {
         &self.aerial_dummy.bind_group
     }
 
+    /// The layout of bind group 3, which the direct sun and cloud shadow group must have.
+    #[must_use]
+    pub fn sun_shadow_layout(&self) -> &wgpu::BindGroupLayout {
+        &self.sun_shadow_layout
+    }
+
     /// Compiles the world's shaders for targets of `format`, `samples` samples and depth
     /// `depth`.
     #[must_use]
@@ -10530,12 +10536,11 @@ impl WorldGpu {
         crate::tracked::write_buffer(gpu, buf, 0, bytemuck::bytes_of(&u));
     }
 
-    pub(crate) fn piece_bind_groups<'a>(
+    pub(crate) fn rig_bind_groups<'a>(
         &'a self,
         pipelines: &'a WorldPipelines,
         draw: Option<&WorldDraw>,
-    ) -> (&'a wgpu::BindGroup, &'a wgpu::BindGroup, &'a wgpu::BindGroup) {
-        let bg0 = &self.piece_uniform.as_ref().expect("prepare_piece_uniform called").1;
+    ) -> (&'a wgpu::BindGroup, &'a wgpu::BindGroup) {
         let emitter_on = draw.is_some_and(|d| d.light_volume);
         let sun_on = draw.is_some_and(|d| d.sun_shadows);
         let bg1 = self.light.as_ref().filter(|_| emitter_on).unwrap_or(&pipelines.light_dummy);
@@ -10549,6 +10554,16 @@ impl WorldGpu {
                 .filter(|_| sun_on)
                 .map_or(&pipelines.sun_shadow_dummy.bind_group, crate::sun_shadow::SunShadowGpu::bind_group)
         };
+        (bg1, bg3)
+    }
+
+    pub(crate) fn piece_bind_groups<'a>(
+        &'a self,
+        pipelines: &'a WorldPipelines,
+        draw: Option<&WorldDraw>,
+    ) -> (&'a wgpu::BindGroup, &'a wgpu::BindGroup, &'a wgpu::BindGroup) {
+        let bg0 = &self.piece_uniform.as_ref().expect("prepare_piece_uniform called").1;
+        let (bg1, bg3) = self.rig_bind_groups(pipelines, draw);
         (bg0, bg1, bg3)
     }
 
