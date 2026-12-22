@@ -8,8 +8,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender, SyncSender};
 
 use crate::env_audio::{
-    ENV_CLUSTER_REANCHOR_M, EnvClusterMeta, EnvEmitterKind, MAX_ENV_SOURCES, build_environmental_plan,
-    modulate_env_params,
+    ENV_CLUSTER_REANCHOR_M, EnvClusterMeta, EnvEmitterKind, EnvSceneContext, MAX_ENV_SOURCES,
+    RoofOcclusionCache, modulate_env_params,
 };
 use cav_audio::{
     AcousticMaterial, AcousticWorld, AeolianSpec, Audifier, AudioCapEval, AudioCaps, AudioDebugRayKind,
@@ -144,7 +144,12 @@ pub(crate) struct SceneAudioController {
     requested_quality: AudioQuality,
     output_mode: AudioOutputMode,
     epoch: u64,
-    synced_generation: Option<u64>,
+    synced_spec_rev: Option<u64>,
+    needs_model_sync: bool,
+    base_sources: Vec<SoundSource>,
+    glow_sources: Vec<SoundSource>,
+    explicit_world_positions: Vec<Vec3>,
+    env_base_id: u64,
     sources: Vec<SoundSource>,
     raw_source_count: usize,
     poses: Option<Poses>,
@@ -157,8 +162,11 @@ pub(crate) struct SceneAudioController {
     budget_override: Option<AudioObservation>,
     last_eval: AudioCapEval,
     env_metas: Vec<EnvClusterMeta>,
-    env_spec: Option<SceneSpec>,
+    env_ctx: Option<EnvSceneContext>,
     env_world: Option<Arc<cav_sim::world::World>>,
+    global_acoustic_world: Option<Arc<AcousticWorld>>,
+    coarse_acoustic_world: Option<Arc<AcousticWorld>>,
+    roof_cache: RoofOcclusionCache,
     env_anchor_pos: Option<Vec3>,
 }
 
@@ -181,7 +189,12 @@ impl SceneAudioController {
             requested_quality,
             output_mode,
             epoch: 0,
-            synced_generation: None,
+            synced_spec_rev: None,
+            needs_model_sync: true,
+            base_sources: Vec::new(),
+            glow_sources: Vec::new(),
+            explicit_world_positions: Vec::new(),
+            env_base_id: 0,
             sources: Vec::new(),
             raw_source_count: 0,
             poses: None,
@@ -194,8 +207,11 @@ impl SceneAudioController {
             budget_override: None,
             last_eval: init_eval,
             env_metas: Vec::new(),
-            env_spec: None,
+            env_ctx: None,
             env_world: None,
+            global_acoustic_world: None,
+            coarse_acoustic_world: None,
+            roof_cache: RoofOcclusionCache::default(),
             env_anchor_pos: None,
         }
     }
@@ -251,7 +267,7 @@ impl SceneAudioController {
             self.model.set_probe_field(None);
             self.last_probe_count = 0;
         }
-        self.synced_generation = None;
+        self.needs_model_sync = true;
     }
 
     pub(crate) fn set_output_mode(&mut self, mode: AudioOutputMode) {
@@ -261,33 +277,55 @@ impl SceneAudioController {
         self.output_mode = mode;
         self.refresh_eval(0);
         self.model.set_rung_and_output_mode(self.last_eval.effective.rung(), mode);
-        self.synced_generation = None;
+        self.needs_model_sync = true;
     }
 
-    /// Refreshes scene sources/world when `generation` changed, returning `Some((epoch, rcfg))`
-    /// only when the audio-plane renderer must be rebuilt for a changed `SoundSource` set, output
-    /// mode change, or larger echo-tap pool.
+    /// Refreshes scene sources/world when `spec_rev` or listener anchor changed, returning
+    /// `Some((epoch, rcfg))` only when the audio-plane renderer must be rebuilt for a changed
+    /// `SoundSource` set, output mode change, or larger echo-tap pool.
     pub(crate) fn sync_generation(
         &mut self,
         spec: &SceneSpec,
-        generation: u64,
+        spec_rev: u64,
         view: &ViewSpec,
     ) -> Option<(u64, RenderConfig)> {
         let listener = listener_pose_of_view(view);
         let listener_reanchored =
             self.env_anchor_pos.is_some_and(|p| (listener.position - p).length() > ENV_CLUSTER_REANCHOR_M);
-        if self.synced_generation == Some(generation) && !listener_reanchored {
+        if self.synced_spec_rev == Some(spec_rev) && !self.needs_model_sync && !listener_reanchored {
             return None;
         }
-        if self.synced_generation != Some(generation) {
-            self.env_world = spec.world.as_ref().map(|w| Arc::new(cav_sim::world::World::new(w)));
-            self.env_spec = Some(spec.clone());
+        if self.synced_spec_rev != Some(spec_rev) || self.env_ctx.is_none() {
+            let Ok(resolved) = spec.resolved() else {
+                return None;
+            };
+            let Ok(poses) = Poses::try_new(&resolved) else {
+                return None;
+            };
+            self.env_world = resolved.world.as_ref().map(|w| Arc::new(cav_sim::world::World::new(w)));
+            let (base_sources, glow_sources, explicit_world_positions, covered_bodies, env_base_id) =
+                build_static_scene_sources(&resolved);
+            self.base_sources = base_sources;
+            self.glow_sources = glow_sources;
+            self.explicit_world_positions = explicit_world_positions;
+            self.env_base_id = env_base_id;
+            self.env_ctx =
+                Some(EnvSceneContext::build(&resolved, self.env_world.as_deref(), &poses, &covered_bodies));
+            self.poses = Some(poses);
+            self.roof_cache.clear();
+            self.global_acoustic_world = None;
+            self.coarse_acoustic_world = None;
+            self.needs_model_sync = true;
+            self.synced_spec_rev = Some(spec_rev);
         }
-        let Ok((mut sources, poses, env_metas)) =
-            scene_sources_poses_and_env(spec, self.env_world.as_deref(), listener.position)
-        else {
-            return None;
-        };
+        let env_ctx = self.env_ctx.as_ref()?;
+        let (env_sources, env_metas) = env_ctx.select_environmental_plan(
+            self.env_world.as_deref(),
+            listener.position,
+            self.env_base_id,
+            &self.explicit_world_positions,
+        );
+        let mut sources = assemble_scene_sources(&self.base_sources, &self.glow_sources, env_sources);
         self.env_anchor_pos = Some(listener.position);
         self.raw_source_count = sources.len();
         let eff_quality = self.last_eval.effective;
@@ -306,27 +344,54 @@ impl SceneAudioController {
         }
 
         if matches!(eff_rung, QualityRung::R2 | QualityRung::R3 | QualityRung::R4) {
-            let listener = listener_pose_of_view(view);
-            let world = scene_acoustic_world_with_fallback(spec, listener.position, &poses).map(|w| {
-                if matches!(eff_rung, QualityRung::R3 | QualityRung::R4) {
-                    Arc::new((*w).clone().with_built_coarse_normals())
-                } else {
-                    w
+            if self.needs_model_sync || listener_reanchored || self.model.world().is_none() {
+                if self.global_acoustic_world.is_none()
+                    && self.needs_model_sync
+                    && let Ok(gw) = scene_acoustic_world_with_env_world(spec, self.env_world.as_deref(), None)
+                {
+                    self.global_acoustic_world = Some(gw);
                 }
-            });
-            self.model.set_world(world);
-            if matches!(eff_rung, QualityRung::R3 | QualityRung::R4) {
-                let _ = self.model.build_probe_field(&Aabb::new(listener.position, listener.position), 1);
-                self.last_probe_count = self.model.probe_field().map_or(0, |pf| pf.probes().len());
-            } else {
-                self.model.set_probe_field(None);
-                self.last_probe_count = 0;
+                let world = if let Some(gw) = &self.global_acoustic_world {
+                    if matches!(eff_rung, QualityRung::R3 | QualityRung::R4) {
+                        let coarse = self
+                            .coarse_acoustic_world
+                            .get_or_insert_with(|| Arc::new((**gw).clone().with_built_coarse_normals()));
+                        Some(Arc::clone(coarse))
+                    } else {
+                        Some(Arc::clone(gw))
+                    }
+                } else if let Some(poses) = self.poses.as_ref() {
+                    scene_acoustic_world_with_fallback_cached(
+                        spec,
+                        self.env_world.as_deref(),
+                        listener.position,
+                        poses,
+                    )
+                    .map(|w| {
+                        if matches!(eff_rung, QualityRung::R3 | QualityRung::R4) {
+                            Arc::new((*w).clone().with_built_coarse_normals())
+                        } else {
+                            w
+                        }
+                    })
+                } else {
+                    None
+                };
+                self.model.set_world(world);
+                if matches!(eff_rung, QualityRung::R3 | QualityRung::R4) {
+                    let _ = self.model.build_probe_field(&Aabb::new(listener.position, listener.position), 1);
+                    self.last_probe_count = self.model.probe_field().map_or(0, |pf| pf.probes().len());
+                } else {
+                    self.model.set_probe_field(None);
+                    self.last_probe_count = 0;
+                }
             }
         } else {
             self.model.set_world(None);
             self.model.set_probe_field(None);
             self.last_probe_count = 0;
         }
+        self.needs_model_sync = false;
 
         let mut rcfg_base = self.model.config().render_config();
         if matches!(eff_rung, QualityRung::R3 | QualityRung::R4) {
@@ -365,8 +430,6 @@ impl SceneAudioController {
         } else {
             None
         };
-        self.poses = Some(poses);
-        self.synced_generation = Some(generation);
         self.refresh_eval(0);
         rebuild
     }
@@ -402,7 +465,7 @@ impl SceneAudioController {
         let t0 = web_time::Instant::now();
         while self.next_tick_to_send <= target_tick {
             let tick = ControlTick(self.next_tick_to_send);
-            out.push(build_scene_tick_snapshot_with_env(
+            out.push(build_scene_tick_snapshot_with_env_ctx(
                 &self.model,
                 &self.clock,
                 tick,
@@ -410,8 +473,9 @@ impl SceneAudioController {
                 poses,
                 (sample_zero_anchor, rate),
                 listener,
-                self.env_spec.as_ref(),
+                self.env_ctx.as_ref(),
                 self.env_world.as_deref(),
+                &mut self.roof_cache,
                 &self.env_metas,
             ));
             self.next_tick_to_send += 1;
@@ -438,14 +502,7 @@ impl SceneAudioController {
         let snap = self.model.build_debug_overlay(
             &self.sources,
             listener,
-            |src| match src.attachment() {
-                SourceAttachment::World(p) => p,
-                SourceAttachment::Body(id) => {
-                    let idx = id as usize;
-                    if idx < poses.len() { poses.pose(idx, playhead) } else { Pose::at(Vec3::ZERO) }
-                }
-                SourceAttachment::Emitter(_) => Pose::at(Vec3::ZERO),
-            },
+            |src| resolve_overlay_source_pose(src, listener, poses, playhead, &self.env_metas),
             |id| {
                 let idx = id as usize;
                 if idx < poses.len() { poses.pose(idx, playhead) } else { Pose::at(Vec3::ZERO) }
@@ -525,10 +582,10 @@ pub fn build_scene_audio_overlay(
     let Ok(mut model) = DirectModel::try_new(dcfg) else {
         return AudioOverlayFrame::default();
     };
-    let Ok((sources, poses)) = scene_sources_and_poses(spec) else {
+    let listener = listener_pose_of_view(view);
+    let Ok((sources, poses, env_metas)) = scene_sources_poses_and_env(spec, None, listener.position) else {
         return AudioOverlayFrame::default();
     };
-    let listener = listener_pose_of_view(view);
     if matches!(effective_rung, QualityRung::R2 | QualityRung::R3 | QualityRung::R4) {
         let world = scene_acoustic_world_with_fallback(spec, listener.position, &poses).map(|w| {
             if matches!(effective_rung, QualityRung::R3 | QualityRung::R4) {
@@ -545,14 +602,7 @@ pub fn build_scene_audio_overlay(
     let snap = model.build_debug_overlay(
         &sources,
         listener,
-        |src| match src.attachment() {
-            SourceAttachment::World(p) => p,
-            SourceAttachment::Body(id) => {
-                let idx = id as usize;
-                if idx < poses.len() { poses.pose(idx, playhead) } else { Pose::at(Vec3::ZERO) }
-            }
-            SourceAttachment::Emitter(_) => Pose::at(Vec3::ZERO),
-        },
+        |src| resolve_overlay_source_pose(src, listener, &poses, playhead, &env_metas),
         |id| {
             let idx = id as usize;
             if idx < poses.len() { poses.pose(idx, playhead) } else { Pose::at(Vec3::ZERO) }
@@ -1156,7 +1206,53 @@ pub fn scene_sources_poses_and_env(
 ) -> Result<(Vec<SoundSource>, Poses, Vec<EnvClusterMeta>), String> {
     let resolved = spec.resolved()?;
     let poses = Poses::try_new(&resolved)?;
-    let mut sources = Vec::new();
+    let (base_sources, glow_sources, explicit_world_positions, covered_bodies, env_base_id) =
+        build_static_scene_sources(&resolved);
+    let env_ctx = EnvSceneContext::build(&resolved, world, &poses, &covered_bodies);
+    let (env_sources, mut env_metas) =
+        env_ctx.select_environmental_plan(world, listener_pos, env_base_id, &explicit_world_positions);
+    let sources = assemble_scene_sources(&base_sources, &glow_sources, env_sources);
+    env_metas.retain(|m| sources.iter().any(|s| s.id() == m.id));
+
+    Ok((sources, poses, env_metas))
+}
+
+fn resolve_overlay_source_pose(
+    src: &SoundSource,
+    listener: Pose,
+    poses: &Poses,
+    playhead: Time,
+    env_metas: &[EnvClusterMeta],
+) -> Pose {
+    if let Some(meta) = env_metas.iter().find(|m| m.id == src.id()) {
+        match meta.kind {
+            EnvEmitterKind::Wind | EnvEmitterKind::Rain => {
+                return Pose::at(listener.position + meta.anchor_pos);
+            }
+            EnvEmitterKind::MovingAero => {
+                if let Some(b_idx) = meta.body_idx
+                    && b_idx < poses.len()
+                {
+                    return poses.pose(b_idx, playhead);
+                }
+            }
+            _ => {}
+        }
+    }
+    match src.attachment() {
+        SourceAttachment::World(p) => p,
+        SourceAttachment::Body(id) | SourceAttachment::Emitter(id) => {
+            let idx = id as usize;
+            if idx < poses.len() { poses.pose(idx, playhead) } else { Pose::at(Vec3::ZERO) }
+        }
+    }
+}
+
+fn build_static_scene_sources(
+    resolved: &SceneSpec,
+) -> (Vec<SoundSource>, Vec<SoundSource>, Vec<Vec3>, std::collections::BTreeSet<usize>, u64) {
+    let mut base_sources = Vec::new();
+    let mut glow_sources = Vec::new();
 
     let mut covered_bodies = std::collections::BTreeSet::new();
     let mut explicit_world_positions = Vec::new();
@@ -1174,7 +1270,7 @@ pub fn scene_sources_poses_and_env(
     }
 
     for (idx, body) in resolved.bodies.iter().enumerate() {
-        if sources.len() >= MAX_SOURCES {
+        if base_sources.len() >= MAX_SOURCES {
             break;
         }
         if covered_bodies.contains(&idx)
@@ -1210,37 +1306,28 @@ pub fn scene_sources_poses_and_env(
             GainLaw::FreeField,
             Generator::MultiTone { partials },
         ) {
-            sources.push(src);
+            base_sources.push(src);
         }
     }
 
     let emitter_base_id = (resolved.bodies.len() as u64)
         .saturating_add(resolved.world.as_ref().map_or(0, |w| w.pieces.len() as u64));
     for (e_idx, emitter) in resolved.emitters.iter().enumerate() {
-        if sources.len() >= MAX_SOURCES {
+        if base_sources.len() >= MAX_SOURCES {
             break;
         }
         let src_id = SourceId(emitter_base_id.saturating_add(e_idx as u64));
         if let Ok(src) = compile_emitter_source(src_id, emitter, &resolved.bodies, None) {
-            sources.push(src);
+            base_sources.push(src);
         }
     }
 
     let env_base_id = emitter_base_id.saturating_add(resolved.emitters.len() as u64);
-    let (env_sources, mut env_metas) = build_environmental_plan(
-        &resolved,
-        world,
-        listener_pos,
-        env_base_id,
-        &explicit_world_positions,
-        &covered_bodies,
-    );
-    let glow_cap = MAX_SOURCES.saturating_sub(env_sources.len().min(MAX_ENV_SOURCES));
 
     if let Some(world) = &resolved.world {
         let base_id = resolved.bodies.len() as u64;
         for (p_idx, piece) in world.pieces.iter().enumerate() {
-            if sources.len() >= glow_cap {
+            if base_sources.len() + glow_sources.len() >= MAX_SOURCES {
                 break;
             }
             if !world.materials.get(piece.material).is_some_and(|m| m.glow.is_some()) {
@@ -1260,20 +1347,36 @@ pub fn scene_sources_poses_and_env(
                 f0,
                 0.005,
             ) {
-                sources.push(src);
+                glow_sources.push(src);
             }
         }
     }
 
+    (base_sources, glow_sources, explicit_world_positions, covered_bodies, env_base_id)
+}
+
+fn assemble_scene_sources(
+    base_sources: &[SoundSource],
+    glow_sources: &[SoundSource],
+    env_sources: Vec<SoundSource>,
+) -> Vec<SoundSource> {
+    let mut sources =
+        Vec::with_capacity((base_sources.len() + glow_sources.len() + env_sources.len()).min(MAX_SOURCES));
+    sources.extend(base_sources.iter().take(MAX_SOURCES).cloned());
+    let glow_cap = MAX_SOURCES.saturating_sub(env_sources.len().min(MAX_ENV_SOURCES));
+    for g in glow_sources {
+        if sources.len() >= glow_cap {
+            break;
+        }
+        sources.push(g.clone());
+    }
     for src in env_sources {
         if sources.len() >= MAX_SOURCES {
             break;
         }
         sources.push(src);
     }
-    env_metas.retain(|m| sources.iter().any(|s| s.id() == m.id));
-
-    Ok((sources, poses, env_metas))
+    sources
 }
 
 /// Compiles a scene [`SoundEmitterSpec`] into a physical [`SoundSource`].
@@ -1613,9 +1716,24 @@ pub fn acoustic_material_of_spec(mat: &cav_sim::materials::MaterialSpec) -> Acou
 /// # Errors
 /// Returns a descriptive error if `spec.resolved()` or static world voxelisation fails.
 pub fn scene_acoustic_world(spec: &SceneSpec, focus: Option<&Aabb>) -> Result<Arc<AcousticWorld>, String> {
+    scene_acoustic_world_with_env_world(spec, None, focus)
+}
+
+fn scene_acoustic_world_with_env_world(
+    spec: &SceneSpec,
+    cached_world: Option<&cav_sim::world::World>,
+    focus: Option<&Aabb>,
+) -> Result<Arc<AcousticWorld>, String> {
     let resolved = spec.resolved()?;
     let mut acoustic = if let Some(world_spec) = &resolved.world {
-        let world = cav_sim::world::World::new(world_spec);
+        let owned;
+        let world = match cached_world {
+            Some(w) => w,
+            None => {
+                owned = cav_sim::world::World::new(world_spec);
+                &owned
+            }
+        };
         let (occ, chunks) = world.voxelise_for_occupancy(focus, cav_sim::world::MAX_ACOUSTIC_CHUNKS)?;
         let mats: Vec<AcousticMaterial> =
             world_spec.materials.iter().map(acoustic_material_of_spec).collect();
@@ -1660,7 +1778,16 @@ fn scene_acoustic_world_with_fallback(
     listener_pos: Vec3,
     poses: &Poses,
 ) -> Option<Arc<AcousticWorld>> {
-    if let Ok(world) = scene_acoustic_world(spec, None) {
+    scene_acoustic_world_with_fallback_cached(spec, None, listener_pos, poses)
+}
+
+fn scene_acoustic_world_with_fallback_cached(
+    spec: &SceneSpec,
+    cached_world: Option<&cav_sim::world::World>,
+    listener_pos: Vec3,
+    poses: &Poses,
+) -> Option<Arc<AcousticWorld>> {
+    if let Ok(world) = scene_acoustic_world_with_env_world(spec, cached_world, None) {
         return Some(world);
     }
     let mut lo = listener_pos;
@@ -1672,7 +1799,7 @@ fn scene_acoustic_world_with_fallback(
     }
     let pad = Vec3::new(32.0, 32.0, 32.0);
     let focus = Aabb::new(lo - pad, hi + pad);
-    scene_acoustic_world(spec, Some(&focus)).ok()
+    scene_acoustic_world_with_env_world(spec, cached_world, Some(&focus)).ok()
 }
 
 /// Builds one `R1` or `R2` [`TickSnapshot`] for `tick` on `clock`, evaluating moving body poses
@@ -1717,6 +1844,86 @@ pub fn build_scene_tick_snapshot_with_env(
     world: Option<&cav_sim::world::World>,
     env_metas: &[EnvClusterMeta],
 ) -> TickSnapshot {
+    let mut snap = build_scene_tick_snapshot_base(
+        model,
+        clock,
+        tick,
+        sources,
+        poses,
+        (anchor_time, time_rate),
+        listener_pose,
+        env_metas,
+    );
+    if let Some(spec) = spec
+        && !env_metas.is_empty()
+    {
+        let tick_start_s = clock.sample_seconds(tick.0 * CONTROL_TICK_SAMPLES);
+        let scene_t = anchor_time.plus(Time::from_seconds(tick_start_s * time_rate));
+        modulate_env_params(
+            spec,
+            world,
+            Some(poses),
+            env_metas,
+            scene_t,
+            listener_pose.position,
+            &mut snap.sources,
+        );
+    }
+    snap
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_scene_tick_snapshot_with_env_ctx(
+    model: &DirectModel,
+    clock: &SampleClock,
+    tick: ControlTick,
+    sources: &[SoundSource],
+    poses: &Poses,
+    (anchor_time, time_rate): (Time, f64),
+    listener_pose: Pose,
+    env_ctx: Option<&EnvSceneContext>,
+    world: Option<&cav_sim::world::World>,
+    roof_cache: &mut RoofOcclusionCache,
+    env_metas: &[EnvClusterMeta],
+) -> TickSnapshot {
+    let mut snap = build_scene_tick_snapshot_base(
+        model,
+        clock,
+        tick,
+        sources,
+        poses,
+        (anchor_time, time_rate),
+        listener_pose,
+        env_metas,
+    );
+    if let Some(ctx) = env_ctx
+        && !env_metas.is_empty()
+    {
+        let tick_start_s = clock.sample_seconds(tick.0 * CONTROL_TICK_SAMPLES);
+        let scene_t = anchor_time.plus(Time::from_seconds(tick_start_s * time_rate));
+        ctx.modulate_env_params_cached(
+            world,
+            roof_cache,
+            Some(poses),
+            env_metas,
+            (scene_t, listener_pose.position),
+            &mut snap.sources,
+        );
+    }
+    snap
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_scene_tick_snapshot_base(
+    model: &DirectModel,
+    clock: &SampleClock,
+    tick: ControlTick,
+    sources: &[SoundSource],
+    poses: &Poses,
+    (anchor_time, time_rate): (Time, f64),
+    listener_pose: Pose,
+    env_metas: &[EnvClusterMeta],
+) -> TickSnapshot {
     let body_pose = |id: u64, t_audio: f64| -> Pose {
         let idx = id as usize;
         if idx < poses.len() {
@@ -1726,7 +1933,7 @@ pub fn build_scene_tick_snapshot_with_env(
             Pose::at(Vec3::ZERO)
         }
     };
-    let (mut snap, _) = model.build_tick_snapshot_with_bodies(
+    let (snap, _) = model.build_tick_snapshot_with_bodies(
         clock,
         tick,
         sources,
@@ -1747,27 +1954,11 @@ pub fn build_scene_tick_snapshot_with_env(
             }
             match src.attachment() {
                 SourceAttachment::World(p) => p,
-                SourceAttachment::Body(id) => body_pose(id, t_audio),
-                SourceAttachment::Emitter(_) => Pose::at(Vec3::ZERO),
+                SourceAttachment::Body(id) | SourceAttachment::Emitter(id) => body_pose(id, t_audio),
             }
         },
         body_pose,
     );
-    if let Some(spec) = spec
-        && !env_metas.is_empty()
-    {
-        let tick_start_s = clock.sample_seconds(tick.0 * CONTROL_TICK_SAMPLES);
-        let scene_t = anchor_time.plus(Time::from_seconds(tick_start_s * time_rate));
-        modulate_env_params(
-            spec,
-            world,
-            Some(poses),
-            env_metas,
-            scene_t,
-            listener_pose.position,
-            &mut snap.sources,
-        );
-    }
     snap
 }
 
@@ -2590,10 +2781,17 @@ mod tests {
             "room with calm/dry defaults must render exact 0.0 silence"
         );
 
-        // 2. Showcase scenes produce bounded, physically realistic non-zero soundscapes.
+        // 2. Showcase scenes produce bounded (<= MAX_ENV_SOURCES), physically realistic non-zero soundscapes.
         for name in ["alpine-valley", "sway-garden", "lighting-plaza"] {
             let spec = cav_sim::load(name).unwrap_or_else(|e| panic!("{name}: {e}"));
             let view = ViewSpec::home(&spec);
+            let (_, _, env_metas) =
+                scene_sources_poses_and_env(&spec, None, listener_pose_of_view(&view).position).unwrap();
+            assert!(
+                env_metas.len() <= MAX_ENV_SOURCES,
+                "{name} env sources {} exceed MAX_ENV_SOURCES ({MAX_ENV_SOURCES})",
+                env_metas.len()
+            );
             let (mut feed, mut worker) = new_live_audio_pair(48_000, 2).unwrap();
             let mut max_abs = 0.0_f64;
             for step in 0..8 {
@@ -2759,8 +2957,72 @@ mod tests {
             &m_meta,
         );
         let aero_id = m_meta.iter().find(|m| m.kind == EnvEmitterKind::MovingAero).unwrap().id;
+        let moving_power = m_src.iter().find(|s| s.id() == aero_id).unwrap().total_ear_power_watts();
         let moving_gain = snap_moving.sources.iter().find(|s| s.id == aero_id).unwrap().gain;
-        assert!(moving_gain > 0.0, "moving body must produce non-zero aerodynamic gain");
+        assert!(
+            moving_gain > 0.0 && moving_power > 0.0,
+            "moving body must produce non-zero aerodynamic output"
+        );
+
+        // After the Pass completes (at t=5.0 s), body velocity is 0 -> live gain drops to 0.0.
+        let snap_after = build_scene_tick_snapshot_with_env(
+            &model,
+            &clock,
+            ControlTick(0),
+            &m_src,
+            &m_poses,
+            (Time::from_seconds(5.0), 1.0),
+            Pose::at(Vec3::new(0.0, 3.0, 2.0)),
+            Some(&moving),
+            None,
+            &m_meta,
+        );
+        let stopped_gain = snap_after.sources.iter().find(|s| s.id == aero_id).unwrap().gain;
+        assert_eq!(stopped_gain, 0.0, "stopped kinematic body must silence dynamic MovingAero gain");
+
+        // Higher body speed must strictly increase MovingAero radiated aerodynamic power.
+        let mut faster = moving.clone();
+        faster.bodies[0].motion =
+            cav_sim::Motion::Pass { from: [-10.0, 0.0, 2.0], to: [10.0, 0.0, 2.0], start: 0.0, speed: 24.0 };
+        let (f_src, f_poses, f_meta) =
+            scene_sources_poses_and_env(&faster, None, Vec3::new(0.0, 3.0, 2.0)).unwrap();
+        let f_aero_id = f_meta.iter().find(|m| m.kind == EnvEmitterKind::MovingAero).unwrap().id;
+        let faster_power = f_src.iter().find(|s| s.id() == f_aero_id).unwrap().total_ear_power_watts();
+        let snap_faster = build_scene_tick_snapshot_with_env(
+            &model,
+            &clock,
+            ControlTick(0),
+            &f_src,
+            &f_poses,
+            (Time::from_seconds(0.4), 1.0),
+            Pose::at(Vec3::new(0.0, 3.0, 2.0)),
+            Some(&faster),
+            None,
+            &f_meta,
+        );
+        let faster_gain = snap_faster.sources.iter().find(|s| s.id == f_aero_id).unwrap().gain;
+        let moving_eff = moving_power * moving_gain * moving_gain;
+        let faster_eff = faster_power * faster_gain * faster_gain;
+        assert!(
+            faster_eff > moving_eff * 2.0,
+            "higher speed 24 m/s effective power ({faster_eff}) must exceed 12 m/s ({moving_eff})"
+        );
+
+        // Overlay resolves MovingAero pose cleanly to body's moving position at playhead (not ORIGIN).
+        let overlay = build_scene_audio_overlay(
+            &moving,
+            Time::from_seconds(0.8),
+            &ViewSpec::home(&moving),
+            QualityRung::R1,
+            true,
+            false,
+        );
+        let expected_body_x = -10.0 + 0.8 * 12.0;
+        assert!(
+            overlay.sources.iter().any(|m| (m.position[0] - expected_body_x).abs() < 1e-3),
+            "overlay must resolve MovingAero emitter pose to body position ({expected_body_x}), got {:?}",
+            overlay.sources
+        );
 
         // Control: making the body static eliminates aerodynamic whoosh completely.
         let mut stationary = moving.clone();

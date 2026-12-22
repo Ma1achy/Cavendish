@@ -505,6 +505,7 @@ pub fn encode_message(msg: &AudioWireMessage) -> Result<Vec<u8>, AudioError> {
             }
         }
         AudioWireMessage::TriggerFootstep(spec) => {
+            spec.validate()?;
             out.push(TAG_TRIGGER_FOOTSTEP);
             out.push(spec.surface.tag());
             push_f64(&mut out, spec.impact_speed_mps);
@@ -686,7 +687,7 @@ pub fn decode_message(bytes: &[u8]) -> Result<AudioWireMessage, AudioError> {
             let step_index = r.read_u64()?;
             let pan = r.read_f64()?;
             let gain = r.read_f64()?;
-            AudioWireMessage::TriggerFootstep(FootstepTransientSpec {
+            let spec = FootstepTransientSpec {
                 surface,
                 impact_speed_mps,
                 wetness,
@@ -695,7 +696,9 @@ pub fn decode_message(bytes: &[u8]) -> Result<AudioWireMessage, AudioError> {
                 step_index,
                 pan,
                 gain,
-            })
+            };
+            spec.validate()?;
+            AudioWireMessage::TriggerFootstep(spec)
         }
         _ => return Err(AudioError::InvalidHrtfDataset { reason: "unknown audio wire message tag" }),
     };

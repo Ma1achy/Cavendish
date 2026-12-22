@@ -1065,6 +1065,33 @@ impl Default for FootstepTransientSpec {
     }
 }
 
+impl FootstepTransientSpec {
+    /// Validates finite numeric domains and bounded ranges before wire transport or DSP synthesis.
+    ///
+    /// # Errors
+    /// Returns [`AudioError::InvalidAirMedium`] when any numeric field is non-finite or out of
+    /// range (`impact_speed_mps` in `0.0..=200.0`, `wetness` in `0.0..=1.0`, `pan` in `-1.0..=1.0`,
+    /// `gain` in `0.0..=4.0`).
+    pub fn validate(&self) -> Result<(), AudioError> {
+        check_finite_range("footstep_impact_speed_mps", self.impact_speed_mps, 0.0, 200.0)?;
+        check_finite_range("footstep_wetness", f64::from(self.wetness), 0.0, 1.0)?;
+        check_finite_range("footstep_pan", self.pan, -1.0, 1.0)?;
+        check_finite_range("footstep_gain", self.gain, 0.0, 4.0)?;
+        Ok(())
+    }
+}
+
+#[inline]
+fn soft_limit_headroom(x: f64, knee: f64, ceiling: f64) -> f64 {
+    let ax = x.abs();
+    if ax <= knee {
+        return x;
+    }
+    let head = (ceiling - knee).max(1.0e-6);
+    let excess = ax - knee;
+    x.signum() * (knee + head * excess / (head + excess))
+}
+
 /// Unit float in `[0.0, 1.0)` from keyed SplitMix64.
 #[inline]
 fn keyed_unit(seed: u64, domain: u64, a: u64, b: u64) -> f64 {
@@ -1221,6 +1248,9 @@ pub fn synthesise_footstep_transient_into(
         return 0;
     }
     let sr = f64::from(sample_rate_hz);
+    let nyquist_safe = 0.45 * sr;
+    let impact_speed = spec.impact_speed_mps.clamp(0.0, 200.0);
+    let gain = spec.gain.clamp(0.0, 4.0);
     let mat = footstep_material_params(spec.surface);
     let wetness = if spec.wetness.is_finite() { f64::from(spec.wetness).clamp(0.0, 1.0) } else { 0.0 };
     let eff_splash = mat.splash_level.max(wetness * 0.72);
@@ -1232,9 +1262,9 @@ pub fn synthesise_footstep_transient_into(
     out[..len].fill(0.0);
 
     let speed_norm = if spec.is_landing {
-        (spec.impact_speed_mps / 3.8).clamp(0.22, 2.2)
+        (impact_speed / 3.8).clamp(0.22, 2.2)
     } else {
-        (spec.impact_speed_mps / 4.3).clamp(0.25, 1.55)
+        (impact_speed / 4.3).clamp(0.25, 1.55)
     };
     let s_tag = u64::from(spec.surface.tag());
     let lr_tag = u64::from(!spec.is_left);
@@ -1242,7 +1272,7 @@ pub fn synthesise_footstep_transient_into(
     let u_amp = keyed_unit(spec.step_index, FOOTSTEP_TRANSIENT_STREAM ^ 1, s_tag, lr_tag);
     let lr_pitch = if spec.is_left { 0.974 } else { 1.026 };
     let pitch_jitter = lr_pitch * (0.97 + 0.06 * u_pitch);
-    let amp_scale = mat.overall_scale * speed_norm * spec.gain * (0.94 + 0.12 * u_amp);
+    let amp_scale = mat.overall_scale * speed_norm * gain * (0.94 + 0.12 * u_amp);
 
     let mut phases = [0.0; 5];
     for (idx, p) in phases.iter_mut().enumerate() {
@@ -1257,19 +1287,19 @@ pub fn synthesise_footstep_transient_into(
     let secondary_idx = (secondary_t_s * sr) as usize;
 
     let alpha_lp = {
-        let arg = (-2.0 * PI * mat.noise_lp_hz / sr).clamp(-40.0, 0.0);
+        let arg = (-2.0 * PI * mat.noise_lp_hz.min(nyquist_safe) / sr).clamp(-40.0, 0.0);
         1.0 - portable_exp(arg)
     };
     let alpha_hp = {
-        let arg = (-2.0 * PI * mat.noise_hp_hz / sr).clamp(-40.0, 0.0);
+        let arg = (-2.0 * PI * mat.noise_hp_hz.min(nyquist_safe) / sr).clamp(-40.0, 0.0);
         portable_exp(arg)
     };
     let splash_lp = {
-        let arg = (-2.0 * PI * 5_800.0 / sr).clamp(-40.0, 0.0);
+        let arg = (-2.0 * PI * 5_800.0_f64.min(nyquist_safe) / sr).clamp(-40.0, 0.0);
         1.0 - portable_exp(arg)
     };
     let splash_hp = {
-        let arg = (-2.0 * PI * 1_650.0 / sr).clamp(-40.0, 0.0);
+        let arg = (-2.0 * PI * 1_650.0_f64.min(nyquist_safe) / sr).clamp(-40.0, 0.0);
         portable_exp(arg)
     };
 
@@ -1292,12 +1322,12 @@ pub fn synthesise_footstep_transient_into(
         // Cluster slightly near heel (0..45 ms) and toe (40..120 ms).
         let t_g = (0.002 + 0.125 * ut * ut.sqrt()).clamp(0.0, duration_s * 0.85);
         grain_samples[g] = ((t_g * sr) as usize).min(len.saturating_sub(1));
-        grain_freqs[g] = (950.0 + 3_900.0 * uf) * pitch_jitter;
+        grain_freqs[g] = ((950.0 + 3_900.0 * uf) * pitch_jitter).min(nyquist_safe * 0.95);
         grain_amps[g] = (0.45 + 0.55 * ua) * mat.grain_level;
     }
     grain_samples[..g_count].sort_unstable();
     let mut grain_ring_v = 0.0_f64;
-    let mut grain_ring_f = 2_400.0_f64;
+    let mut grain_ring_f = 2_400.0_f64.min(nyquist_safe * 0.95);
     let mut grain_ring_t = 1.0_f64;
 
     let mut grain_cursor = 0usize;
@@ -1312,11 +1342,14 @@ pub fn synthesise_footstep_transient_into(
             let low_boost = if spec.is_landing && m == 0 { 1.65 } else { 1.0 };
             let w_m = mat.mode_weights[m] * low_boost;
             let d_m = mat.mode_decays[m];
-            let arg = -d_m * t;
-            if arg > -32.0 {
-                modal += heel_attack * w_m * portable_exp(arg) * sin_turns(f_m * t + phases[m]);
+            if f_m < nyquist_safe {
+                let arg = -d_m * t;
+                if arg > -32.0 {
+                    modal += heel_attack * w_m * portable_exp(arg) * sin_turns(f_m * t + phases[m]);
+                }
             }
-            if k >= secondary_idx {
+            let f_m2 = f_m * secondary_pitch;
+            if k >= secondary_idx && f_m2 < nyquist_safe {
                 let t2 = ((k - secondary_idx) as f64) / sr;
                 let atk2 = if t2 < 0.004 { t2 / 0.004 } else { 1.0 };
                 let arg2 = -d_m * 1.15 * t2;
@@ -1325,7 +1358,7 @@ pub fn synthesise_footstep_transient_into(
                         * atk2
                         * w_m
                         * portable_exp(arg2)
-                        * sin_turns(f_m * secondary_pitch * t2 + phases[m] + 0.19);
+                        * sin_turns(f_m2 * t2 + phases[m] + 0.19);
                 }
             }
         }
@@ -1361,7 +1394,7 @@ pub fn synthesise_footstep_transient_into(
             }
             grain_cursor += 1;
         }
-        let grain_val = if grain_ring_v > 0.0 && grain_ring_t < 0.008 {
+        let grain_val = if grain_ring_v > 0.0 && grain_ring_t < 0.008 && grain_ring_f < nyquist_safe {
             let g_env = portable_exp((-620.0 * grain_ring_t).clamp(-32.0, 0.0));
             grain_ring_t += 1.0 / sr;
             grain_ring_v * g_env * sin_turns(grain_ring_f * grain_ring_t)
@@ -1387,8 +1420,10 @@ pub fn synthesise_footstep_transient_into(
                     let tb = t - tb0;
                     if tb < 0.055 {
                         let f_b = (520.0 + 380.0 * (b as f64)) * (1.0 + 9.0 * tb) * pitch_jitter;
-                        let env_b = portable_exp((-85.0 * tb).clamp(-32.0, 0.0));
-                        bubbles += 0.24 * env_b * sin_turns(f_b * tb);
+                        if f_b < nyquist_safe {
+                            let env_b = portable_exp((-85.0 * tb).clamp(-32.0, 0.0));
+                            bubbles += 0.24 * env_b * sin_turns(f_b * tb);
+                        }
                     }
                 }
             }
@@ -1396,7 +1431,7 @@ pub fn synthesise_footstep_transient_into(
         }
 
         let sample = amp_scale * (modal + scuff + grain_val + splash);
-        *dst = sample.clamp(-0.95, 0.95);
+        *dst = soft_limit_headroom(sample, 0.55, 0.92);
     }
 
     // Smooth 1.5 ms edge fade to guarantee zero click on truncation.
@@ -1416,7 +1451,7 @@ pub fn synthesise_footstep_transient(spec: &FootstepTransientSpec, sample_rate_h
     if sample_rate_hz == 0 {
         return Vec::new();
     }
-    let max_len = ((MAX_FOOTSTEP_DURATION_S * f64::from(sample_rate_hz)) as usize).max(1);
+    let max_len = ((MAX_FOOTSTEP_DURATION_S * f64::from(sample_rate_hz)) as usize).clamp(1, 131_072);
     let mut buf = vec![0.0; max_len];
     let n = synthesise_footstep_transient_into(spec, sample_rate_hz, &mut buf);
     buf.truncate(n);
@@ -1450,7 +1485,8 @@ impl TransientVoice {
     }
 
     const fn is_active(&self) -> bool {
-        self.cursor < self.len
+        let itd_max = if self.itd_left > self.itd_right { self.itd_left } else { self.itd_right };
+        self.len > 0 && self.cursor < self.len + itd_max
     }
 }
 
@@ -1531,17 +1567,14 @@ impl TransientMixer {
         if !self.has_active_voices() || out.is_empty() {
             return;
         }
-        for voice in &mut self.voices {
-            if !voice.is_active() {
-                continue;
-            }
-            for dst in out.iter_mut() {
-                let c = voice.cursor;
-                if c >= voice.len && c >= voice.len + voice.itd_left.max(voice.itd_right) {
-                    voice.len = 0;
-                    voice.cursor = 0;
-                    break;
+        for dst in out.iter_mut() {
+            let mut sum_l = 0.0;
+            let mut sum_r = 0.0;
+            for voice in &mut self.voices {
+                if !voice.is_active() {
+                    continue;
                 }
+                let c = voice.cursor;
                 let s_l = if c >= voice.itd_left {
                     let idx = c - voice.itd_left;
                     if idx < voice.len { voice.samples[idx] } else { 0.0 }
@@ -1554,14 +1587,18 @@ impl TransientMixer {
                 } else {
                     0.0
                 };
-                dst.left += s_l * voice.left_gain;
-                dst.right += s_r * voice.right_gain;
+                sum_l += s_l * voice.left_gain;
+                sum_r += s_r * voice.right_gain;
                 voice.cursor = c + 1;
+                if !voice.is_active() {
+                    voice.len = 0;
+                    voice.cursor = 0;
+                    voice.itd_left = 0;
+                    voice.itd_right = 0;
+                }
             }
-            if voice.cursor >= voice.len + voice.itd_left.max(voice.itd_right) {
-                voice.len = 0;
-                voice.cursor = 0;
-            }
+            dst.left += soft_limit_headroom(sum_l, 0.55, 0.94);
+            dst.right += soft_limit_headroom(sum_r, 0.55, 0.94);
         }
     }
 }
@@ -1798,5 +1835,36 @@ mod tests {
         let l_e: f64 = out.iter().map(|f| f.left * f.left).sum();
         let r_e: f64 = out.iter().map(|f| f.right * f.right).sum();
         assert!(l_e > r_e && r_e > 0.0, "left-panned step must favour left ear: l={l_e}, r={r_e}");
+
+        // Render full transient duration (`~0.30 s`) and verify all voices drain cleanly.
+        let mut tail = vec![StereoFrame::ZERO; 14_400];
+        mixer.render_add(&mut tail);
+        assert!(!mixer.has_active_voices(), "mixer must deactivate finished voice cleanly");
+
+        // Trigger 8 overlapping high-gain landing transients and verify soft headroom prevents clipping.
+        let mut hot = TransientMixer::try_new(SAMPLE_RATE_HZ).unwrap();
+        for i in 0..8u64 {
+            hot.trigger(&FootstepTransientSpec {
+                surface: FootstepSurface::Stone,
+                impact_speed_mps: 25.0,
+                is_landing: true,
+                step_index: i,
+                pan: if i % 2 == 0 { -0.4 } else { 0.4 },
+                gain: 4.0,
+                ..FootstepTransientSpec::default()
+            });
+        }
+        let mut hot_buf = vec![StereoFrame::ZERO; 1_024];
+        hot.render_add(&mut hot_buf);
+        let peak = hot_buf.iter().fold(0.0_f64, |acc, f| acc.max(f.left.abs()).max(f.right.abs()));
+        assert!(hot_buf.iter().all(|f| f.left.is_finite() && f.right.is_finite()));
+        assert!(
+            peak > 0.5 && peak < 0.95,
+            "high-gain overlapping steps must soft-limit below 0.95 (peak={peak})"
+        );
+
+        // Low sample-rate (8 kHz) Nyquist guard yields finite bounded samples.
+        let low_sr = synthesise_footstep_transient(&FootstepTransientSpec::default(), 8_000);
+        assert!(!low_sr.is_empty() && low_sr.iter().all(|s| s.is_finite() && s.abs() < 0.95));
     }
 }

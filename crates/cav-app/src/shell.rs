@@ -2818,7 +2818,7 @@ impl Shell {
         let view = self.engine.view(pane).clone();
         self.audio.sync_frame(
             self.engine.spec(),
-            self.engine.generation(),
+            self.engine.spec_rev(),
             self.engine.time(),
             self.playing,
             self.speed,

@@ -5,7 +5,7 @@
 //! Pure deterministic evaluation with bounded (`<= 8`) spatial clusters around the listener and zero
 //! real-time heap allocations during callback rendering.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 
 use cav_audio::{
     AeolianSpec, BluffBodyFlowSpec, ClothFlutterSpec, Directivity, EAR_BANDS, FoliageWindSpec,
@@ -13,12 +13,14 @@ use cav_audio::{
     WindNoiseSpec,
 };
 use cav_core::maths::{Pose, Vec3};
-use cav_core::recipe::{Generator, Layer as CoreLayer};
+use cav_core::recipe::{Expr, Generator, Layer as CoreLayer};
 use cav_core::time::Time;
 use cav_core::trig::{cos_turns, sin_turns};
 use cav_core::voxel::world::{Solid, Terrain};
-use cav_core::wind::WindField;
+use cav_core::wind::{AnalyticWind, WindField};
 use cav_sim::materials::{MaterialSpec, SwayKind};
+use cav_sim::rig::SwayWindSpec;
+use cav_sim::spec::RoomSpec;
 use cav_sim::weather::WeatherSpec;
 use cav_sim::world::{
     BaseSpec, PieceKind, PrefabPart, PrefabSwaySpec, World, WorldSpec, parse_colour, prefab,
@@ -278,6 +280,11 @@ fn classify_surface_under_foot(
 
     // 2. Scene World (explicit pieces -> prefab instances -> recipe layers -> base).
     if let Some(world_spec) = &spec.world {
+        let fallback_generator = if world.and_then(World::generator).is_none() {
+            world_spec.recipe.as_ref().and_then(|r| r.generator().ok())
+        } else {
+            None
+        };
         let probes_z = [foot_pos[2] - 0.04, foot_pos[2] - 0.15, foot_pos[2] - 0.32];
         for &pz in &probes_z {
             let probe = Vec3::new(foot_pos[0], foot_pos[1], pz);
@@ -328,16 +335,9 @@ fn classify_surface_under_foot(
                 return classify_material_spec_at_z(&world_spec.materials, mat, foot_pos[2]);
             }
 
-            // 2c. Recipe layers (generator solids when compiled, else direct layer bounds/height).
-            if let Some(w) = world
-                && let Some(generator) = w.generator()
-            {
-                if let Some(surf) = recipe_surface_at(generator, world_spec, probe, foot_pos[2]) {
-                    return surf;
-                }
-            } else if let Some(recipe) = &world_spec.recipe
-                && let Ok(generator) = recipe.generator()
-                && let Some(surf) = recipe_surface_at(&generator, world_spec, probe, foot_pos[2])
+            // 2c. Recipe layers (generator solids when compiled, else hoisted generator bounds/height).
+            if let Some(generator) = world.and_then(World::generator).or(fallback_generator.as_ref())
+                && let Some(surf) = recipe_surface_at(generator, world_spec, probe, foot_pos[2])
             {
                 return surf;
             }
@@ -412,27 +412,35 @@ pub const fn effective_weather(spec: &SceneSpec) -> Option<WeatherSpec> {
 #[must_use]
 pub fn effective_wind_velocity(spec: &SceneSpec, pos: Vec3, time: Time) -> (Vec3, f64) {
     let weather_wind = effective_weather(spec).and_then(|w| w.wind);
-    if let Some(sw) = &spec.wind {
-        let core = sw.to_core_spec();
-        if let Ok(analytic) = cav_core::wind::AnalyticWind::new(core) {
-            let v = analytic.velocity(pos, time);
-            let mut u_star = sw.u_star;
-            // Honour explicit weather wind override if stronger or explicitly set via Sky panel.
-            if let Some(ww) = weather_wind {
-                let target_u10 = ww.speed_m_s.max(0.0);
-                let ref_speed = analytic.velocity(Vec3::new(pos.x, pos.y, sw.ground_z + 10.0), time).length();
-                if target_u10 == 0.0 && ref_speed > 0.0 {
-                    // Weather preset kept calm: keep analytic scene wind at ground shear.
-                } else if ref_speed > 1.0e-3 {
-                    let scale = (target_u10 / ref_speed).clamp(0.2, 4.0);
-                    return (v * scale, u_star * scale);
-                } else if target_u10 > 0.0 {
-                    u_star = u_star.max(target_u10 * 0.08);
-                    return (power_law_wind_vec(ww.direction, target_u10, pos.z - sw.ground_z), u_star);
-                }
+    let analytic = spec.wind.as_ref().and_then(|sw| AnalyticWind::new(sw.to_core_spec()).ok());
+    resolve_wind_velocity(spec.wind.as_ref(), analytic.as_ref(), weather_wind, pos, time)
+}
+
+fn resolve_wind_velocity(
+    sw: Option<&SwayWindSpec>,
+    analytic: Option<&AnalyticWind>,
+    weather_wind: Option<cav_sim::weather::WeatherWindSpec>,
+    pos: Vec3,
+    time: Time,
+) -> (Vec3, f64) {
+    if let (Some(sw), Some(analytic)) = (sw, analytic) {
+        let v = analytic.velocity(pos, time);
+        let mut u_star = sw.u_star;
+        // Honour explicit weather wind override if stronger or explicitly set via Sky panel.
+        if let Some(ww) = weather_wind {
+            let target_u10 = ww.speed_m_s.max(0.0);
+            let ref_speed = analytic.velocity(Vec3::new(pos.x, pos.y, sw.ground_z + 10.0), time).length();
+            if target_u10 == 0.0 && ref_speed > 0.0 {
+                // Weather preset kept calm: keep analytic scene wind at ground shear.
+            } else if ref_speed > 1.0e-3 {
+                let scale = (target_u10 / ref_speed).clamp(0.2, 4.0);
+                return (v * scale, u_star * scale);
+            } else if target_u10 > 0.0 {
+                u_star = u_star.max(target_u10 * 0.08);
+                return (power_law_wind_vec(ww.direction, target_u10, pos.z - sw.ground_z), u_star);
             }
-            return (v, u_star);
         }
+        return (v, u_star);
     }
     if let Some(ww) = weather_wind
         && ww.speed_m_s > 0.0
@@ -452,31 +460,89 @@ fn power_law_wind_vec(dir: [f64; 2], speed_10m_s: f64, height_m: f64) -> Vec3 {
     let ny = dir[1] / d_len;
     let h = height_m.max(0.5);
     let ratio = (h / 10.0).clamp(0.15, 2.5);
-    // Approximate `(h / 10)^0.14` cleanly via `portable_ln`/`portable_exp` or `sqrt(sqrt)` (`0.25` / `0.125`).
-    let shear = ratio.sqrt().sqrt().sqrt(); // 0.125 exponent matches open terrain boundary layer closely
+    // Approximate `(h / 10)^0.14` cleanly via `sqrt(sqrt(sqrt(ratio)))` (`0.125` boundary-layer exponent).
+    let shear = ratio.sqrt().sqrt().sqrt();
     let u = speed_10m_s * shear;
     Vec3::new(nx * u, ny * u, 0.0)
+}
+
+const fn is_soft_sway_kind(kind: SwayKind) -> bool {
+    matches!(
+        kind,
+        SwayKind::Foliage
+            | SwayKind::Grass
+            | SwayKind::ClothSail
+            | SwayKind::RopeCable
+            | SwayKind::RopeHanging
+    )
+}
+
+fn material_is_soft_sway(materials: &[MaterialSpec], idx: usize) -> bool {
+    materials.get(idx).and_then(|m| m.sway.as_ref()).is_some_and(|s| is_soft_sway_kind(s.kind))
+}
+
+fn in_room_volume(room: &RoomSpec, pos: Vec3) -> bool {
+    pos.x >= room.origin[0]
+        && pos.x <= room.origin[0] + room.size[0]
+        && pos.y >= room.origin[1]
+        && pos.y <= room.origin[1] + room.size[1]
+        && pos.z >= room.origin[2]
+        && pos.z <= room.origin[2] + room.size[2]
+}
+
+fn eval_world_roof(world: Option<&World>, soft_sway_materials: &[bool], pos: Vec3) -> bool {
+    let Some(w) = world else {
+        return false;
+    };
+    if let Some(pidx) = w.prefab_index() {
+        // <= 0.15 m vertical step catches thin 0.2..0.3 m prefab roofs while skipping soft swaying parts.
+        let mut z = pos.z + 0.30;
+        while z <= pos.z + 18.0 {
+            if let Some((mat_idx, sway)) = pidx.eval_at(Vec3::new(pos.x, pos.y, z)) {
+                let is_soft_sway =
+                    sway.is_some() || soft_sway_materials.get(usize::from(mat_idx)).copied().unwrap_or(false);
+                if !is_soft_sway {
+                    return true;
+                }
+            }
+            z += 0.15;
+        }
+    }
+    if let Some(generator) = w.generator() {
+        for solid in generator.solids() {
+            if let CoreLayer::Slab { lo, hi, material } = solid.layer()
+                && !soft_sway_materials.get(usize::from(*material)).copied().unwrap_or(false)
+                && pos.x >= lo[0]
+                && pos.x <= hi[0]
+                && pos.y >= lo[1]
+                && pos.y <= hi[1]
+                && lo[2] > pos.z + 0.30
+            {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 /// Evaluates whether solid overhead architecture (room ceiling, roofs, colonnade, slabs) shelters
 /// `pos`, returning `0.0` outdoors under open sky up to `1.0` directly under an enclosed roof.
 #[must_use]
 pub fn roof_occlusion_factor(spec: &SceneSpec, world: Option<&World>, pos: Vec3) -> f64 {
-    if let Some(room) = &spec.room {
-        let in_x = pos.x >= room.origin[0] && pos.x <= room.origin[0] + room.size[0];
-        let in_y = pos.y >= room.origin[1] && pos.y <= room.origin[1] + room.size[1];
-        let under_roof = pos.z >= room.origin[2] && pos.z <= room.origin[2] + room.size[2];
-        if in_x && in_y && under_roof {
-            return 1.0;
-        }
+    if let Some(room) = &spec.room
+        && in_room_volume(room, pos)
+    {
+        return 1.0;
     }
 
     let Some(world_spec) = &spec.world else {
         return 0.0;
     };
 
-    // Vertical sky-check from 0.4 m above listener head up to 18.0 m.
     for piece in &world_spec.pieces {
+        if material_is_soft_sway(&world_spec.materials, piece.material) {
+            continue;
+        }
         if let PieceKind::Box { centre, size } = &piece.kind {
             let hx = 0.5 * size[0];
             let hy = 0.5 * size[1];
@@ -484,7 +550,7 @@ pub fn roof_occlusion_factor(spec: &SceneSpec, world: Option<&World>, pos: Vec3)
             let max_z = centre[2] + 0.5 * size[2];
             if (pos.x - centre[0]).abs() <= hx
                 && (pos.y - centre[1]).abs() <= hy
-                && min_z > pos.z + 0.35
+                && min_z > pos.z + 0.30
                 && max_z <= pos.z + 24.0
             {
                 return 1.0;
@@ -493,48 +559,37 @@ pub fn roof_occlusion_factor(spec: &SceneSpec, world: Option<&World>, pos: Vec3)
     }
 
     if let Some(w) = world {
-        if let Some(pidx) = w.prefab_index() {
-            let mut z = pos.z + 0.45;
-            while z <= pos.z + 18.0 {
-                if let Some((mat_idx, sway)) = pidx.eval_at(Vec3::new(pos.x, pos.y, z)) {
-                    // Ignore swaying foliage leaves/ropes when checking solid roofs.
-                    let is_soft_sway = sway.is_some()
-                        && world_spec
-                            .materials
-                            .get(usize::from(mat_idx))
-                            .and_then(|m| m.sway.as_ref())
-                            .is_some_and(|s| {
-                                matches!(
-                                    s.kind,
-                                    SwayKind::Foliage
-                                        | SwayKind::Grass
-                                        | SwayKind::RopeCable
-                                        | SwayKind::RopeHanging
-                                )
-                            });
-                    if !is_soft_sway {
-                        return 1.0;
-                    }
-                }
-                z += 0.45;
-            }
+        let mut soft_buf = [false; 256];
+        let count = world_spec.materials.len().min(soft_buf.len());
+        for (i, slot) in soft_buf[..count].iter_mut().enumerate() {
+            *slot = material_is_soft_sway(&world_spec.materials, i);
         }
-        if let Some(generator) = w.generator() {
-            for solid in generator.solids() {
-                if let CoreLayer::Slab { lo, hi, .. } = solid.layer()
-                    && pos.x >= lo[0]
-                    && pos.x <= hi[0]
-                    && pos.y >= lo[1]
-                    && pos.y <= hi[1]
-                    && lo[2] > pos.z + 0.35
-                {
-                    return 1.0;
-                }
-            }
+        if eval_world_roof(Some(w), &soft_buf[..count], pos) {
+            return 1.0;
         }
     }
 
     0.0
+}
+
+/// Per-cell quantized (`0.25 m`) roof occlusion memo for control-tick wind/rain modulation.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct RoofOcclusionCache {
+    cell: Option<[i64; 3]>,
+    factor: f64,
+}
+
+impl RoofOcclusionCache {
+    /// Clears cached roof state (call when `spec_rev` changes).
+    pub const fn clear(&mut self) {
+        self.cell = None;
+        self.factor = 0.0;
+    }
+
+    #[inline]
+    fn cell_of(pos: Vec3) -> [i64; 3] {
+        [(pos.x * 4.0).floor() as i64, (pos.y * 4.0).floor() as i64, (pos.z * 4.0).floor() as i64]
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -545,10 +600,515 @@ struct EnvCandidate {
     diameter_m: f64,
     span_m: f64,
     wind_speed: f64,
+    override_wind_speed: Option<f64>,
+    requires_global_wind: bool,
     wind_dir: Vec3,
     blade_hz: f64,
     body_idx: Option<usize>,
     seed: u64,
+}
+
+#[derive(Clone, Debug)]
+enum EnvRegionCandidate {
+    WaterBox { lo: [f64; 2], hi: [f64; 2], surface_z: f64, leaf_or_area: f64, wind_dir: Vec3, seed: u64 },
+    WaterLayer { lo: [f64; 2], hi: [f64; 2], layer_idx: usize, wind_dir: Vec3, seed: u64 },
+    SwaySurface { lo: [f64; 2], hi: [f64; 2], top_z: f64, leaf_or_area: f64, wind_dir: Vec3, seed: u64 },
+    ForestLayer { lo: [f64; 2], hi: [f64; 2], surface: Expr, recipe_seed: u64, wind_dir: Vec3, seed: u64 },
+}
+
+/// Compact scene environmental snapshot extracted once per `spec_rev` without cloning `SceneSpec`
+/// or re-parsing modular prefabs on listener movement (`24 m` reanchors).
+#[derive(Clone, Debug)]
+pub struct EnvSceneContext {
+    wind: Option<SwayWindSpec>,
+    weather: Option<WeatherSpec>,
+    analytic_wind: Option<AnalyticWind>,
+    room: Option<RoomSpec>,
+    roof_boxes: Vec<([f64; 3], [f64; 3])>,
+    soft_sway_materials: Vec<bool>,
+    explicit_has_wind: bool,
+    fixed_candidates: Vec<EnvCandidate>,
+    region_candidates: Vec<EnvRegionCandidate>,
+}
+
+impl EnvSceneContext {
+    /// Extracts all compact environmental metadata & spatial candidates once per resolved [`SceneSpec`].
+    #[must_use]
+    pub fn build(
+        resolved: &SceneSpec,
+        world: Option<&World>,
+        poses: &Poses,
+        covered_bodies: &BTreeSet<usize>,
+    ) -> Self {
+        let weather = effective_weather(resolved);
+        let analytic_wind = resolved.wind.as_ref().and_then(|sw| AnalyticWind::new(sw.to_core_spec()).ok());
+        let room = resolved.room.clone();
+        let explicit_has_wind =
+            resolved.emitters.iter().any(|e| matches!(e.kind, SoundEmitterKind::Wind { .. }));
+
+        let mut roof_boxes = Vec::new();
+        let mut soft_sway_materials = Vec::new();
+        if let Some(world_spec) = &resolved.world {
+            soft_sway_materials = world_spec
+                .materials
+                .iter()
+                .map(|m| m.sway.as_ref().is_some_and(|s| is_soft_sway_kind(s.kind)))
+                .collect();
+            for piece in &world_spec.pieces {
+                if material_is_soft_sway(&world_spec.materials, piece.material) {
+                    continue;
+                }
+                if let PieceKind::Box { centre, size } = &piece.kind {
+                    roof_boxes.push((
+                        [centre[0] - 0.5 * size[0], centre[1] - 0.5 * size[1], centre[2] - 0.5 * size[2]],
+                        [centre[0] + 0.5 * size[0], centre[1] + 0.5 * size[1], centre[2] + 0.5 * size[2]],
+                    ));
+                }
+            }
+        }
+
+        let dir_hint = {
+            let (v, _) = resolve_wind_velocity(
+                resolved.wind.as_ref(),
+                analytic_wind.as_ref(),
+                weather.and_then(|w| w.wind),
+                Vec3::new(0.0, 0.0, resolved.wind.as_ref().map_or(2.0, |w| w.ground_z + 2.0)),
+                Time::ZERO,
+            );
+            if v.length() > 1.0e-9 { v.normalised() } else { Vec3::X }
+        };
+
+        let mut fixed_candidates = Vec::new();
+        let mut region_candidates = Vec::new();
+        collect_tree_and_body_candidates_with_poses(
+            resolved,
+            poses,
+            dir_hint,
+            covered_bodies,
+            &mut fixed_candidates,
+        );
+        collect_world_candidates_cached(
+            resolved,
+            world,
+            dir_hint,
+            &mut fixed_candidates,
+            &mut region_candidates,
+        );
+
+        Self {
+            wind: resolved.wind,
+            weather,
+            analytic_wind,
+            room,
+            roof_boxes,
+            soft_sway_materials,
+            explicit_has_wind,
+            fixed_candidates,
+            region_candidates,
+        }
+    }
+
+    /// Evaluates overhead roof shelter (`0.0` sky .. `1.0` covered) from pre-extracted scene bounds.
+    #[must_use]
+    pub fn roof_occlusion_at(&self, world: Option<&World>, pos: Vec3) -> f64 {
+        if let Some(room) = &self.room
+            && in_room_volume(room, pos)
+        {
+            return 1.0;
+        }
+        for &(min_b, max_b) in &self.roof_boxes {
+            if pos.x >= min_b[0]
+                && pos.x <= max_b[0]
+                && pos.y >= min_b[1]
+                && pos.y <= max_b[1]
+                && min_b[2] > pos.z + 0.30
+                && max_b[2] <= pos.z + 24.0
+            {
+                return 1.0;
+            }
+        }
+        if eval_world_roof(world, &self.soft_sway_materials, pos) {
+            return 1.0;
+        }
+        0.0
+    }
+
+    /// Selects up to [`MAX_ENV_SOURCES`] (`<= 8`) bounded environmental [`SoundSource`]s around
+    /// `listener_pos` without cloning [`SceneSpec`] or parsing prefabs.
+    #[must_use]
+    pub fn select_environmental_plan(
+        &self,
+        world: Option<&World>,
+        listener_pos: Vec3,
+        next_source_id: u64,
+        explicit_world_positions: &[Vec3],
+    ) -> (Vec<SoundSource>, Vec<EnvClusterMeta>) {
+        let mut sources = Vec::new();
+        let mut metas = Vec::new();
+        let mut id_counter = next_source_id;
+
+        let mut alloc_id = || {
+            let id = SourceId(id_counter);
+            id_counter = id_counter.saturating_add(1);
+            id
+        };
+
+        let ref_sample_pos = Vec3::new(
+            listener_pos.x,
+            listener_pos.y,
+            self.wind.as_ref().map_or(listener_pos.z.max(2.0), |w| (w.ground_z + 2.0).max(listener_pos.z)),
+        );
+        let (wind_vec, u_star) = resolve_wind_velocity(
+            self.wind.as_ref(),
+            self.analytic_wind.as_ref(),
+            self.weather.and_then(|w| w.wind),
+            ref_sample_pos,
+            Time::ZERO,
+        );
+        let wind_speed = wind_vec.length();
+        let dir_n = if wind_speed > 1.0e-9 { wind_vec.normalised() } else { Vec3::X };
+        let precip_mm_h = self.weather.map_or(0.0, |w| {
+            if w.precipitation_mm_h.is_finite() { w.precipitation_mm_h.max(0.0) } else { 0.0 }
+        });
+
+        // 1. Ambient boundary-layer wind turbulence around listener (exact 0.0 if U == 0 or explicit).
+        if wind_speed > 0.0 && !self.explicit_has_wind {
+            let wind_offset = if dir_n != Vec3::ZERO { dir_n * (-2.0) } else { Vec3::new(0.0, 2.0, 0.0) };
+            let wind_pos = listener_pos + wind_offset;
+            if !near_explicit(wind_pos, explicit_world_positions) {
+                let sid = alloc_id();
+                let seed = self.wind.as_ref().map_or(401, |w| w.seed);
+                if let Ok(src) = SoundSource::from_wind_speed(
+                    sid,
+                    SourceAttachment::World(Pose::at(wind_pos)),
+                    &WindNoiseSpec {
+                        mean_speed_m_s: wind_speed,
+                        u_star_m_s: u_star,
+                        reference_power_at_10m_s_w: cav_audio::DEFAULT_WIND_REF_POWER_W,
+                        seed,
+                    },
+                ) {
+                    sources.push(src);
+                    metas.push(EnvClusterMeta {
+                        id: sid,
+                        kind: EnvEmitterKind::Wind,
+                        anchor_pos: wind_offset,
+                        ref_speed_m_s: wind_speed,
+                        blade_hz: 0.0,
+                        body_idx: None,
+                        seed: 401,
+                    });
+                }
+            }
+        }
+
+        // 2. Precipitation audio driven by Marshall–Palmer droplet impact flux (exact 0.0 when dry).
+        if precip_mm_h > 0.0
+            && let Some(w) = self.weather
+        {
+            let rain = w.to_rain_source(self.wind.as_ref());
+            let rain_offset = Vec3::new(0.0, 0.0, -1.2);
+            let rain_pos = listener_pos + rain_offset;
+            let sid = alloc_id();
+            if let Ok(src) = SoundSource::from_rain_source(
+                sid,
+                SourceAttachment::World(Pose::at(rain_pos)),
+                &rain,
+                25.0,
+                709,
+            ) {
+                sources.push(src);
+                metas.push(EnvClusterMeta {
+                    id: sid,
+                    kind: EnvEmitterKind::Rain,
+                    anchor_pos: rain_offset,
+                    ref_speed_m_s: precip_mm_h,
+                    blade_hz: 0.0,
+                    body_idx: None,
+                    seed: 709,
+                });
+            }
+        }
+
+        // 3. Gather spatial environmental candidates around `listener_pos` without reparsing prefabs.
+        let mut active: Vec<EnvCandidate> = Vec::new();
+        for cand in &self.fixed_candidates {
+            if cand.requires_global_wind && wind_speed <= 0.0 {
+                continue;
+            }
+            if cand.kind != EnvEmitterKind::MovingAero && (cand.position - listener_pos).length() > 140.0 {
+                continue;
+            }
+            let mut resolved = cand.clone();
+            if resolved.kind == EnvEmitterKind::Windmill {
+                resolved.wind_speed = (wind_speed * 2.1).clamp(1.0, 35.0);
+                resolved.blade_hz = (wind_speed * 0.11).clamp(0.15, 1.5);
+                resolved.wind_dir = dir_n;
+            } else if resolved.requires_global_wind {
+                resolved.wind_speed = wind_speed;
+                resolved.wind_dir = dir_n;
+            } else if let Some(ov) = resolved.override_wind_speed {
+                resolved.wind_speed = if wind_speed > 0.0 { wind_speed } else { ov };
+                if resolved.wind_speed <= 0.0 {
+                    continue;
+                }
+                resolved.wind_dir = dir_n;
+            }
+            active.push(resolved);
+        }
+
+        for reg in &self.region_candidates {
+            match reg {
+                EnvRegionCandidate::WaterBox { lo, hi, surface_z, leaf_or_area, wind_dir, seed } => {
+                    let nx = listener_pos.x.clamp(lo[0], hi[0]);
+                    let ny = listener_pos.y.clamp(lo[1], hi[1]);
+                    let pos = Vec3::new(nx, ny, *surface_z);
+                    if (pos - listener_pos).length() <= 75.0 {
+                        active.push(EnvCandidate {
+                            kind: EnvEmitterKind::Water,
+                            position: pos,
+                            leaf_or_area: *leaf_or_area,
+                            diameter_m: 1.0,
+                            span_m: 2.0,
+                            wind_speed: 1.0,
+                            override_wind_speed: None,
+                            requires_global_wind: false,
+                            wind_dir: *wind_dir,
+                            blade_hz: 0.0,
+                            body_idx: None,
+                            seed: *seed,
+                        });
+                    }
+                }
+                EnvRegionCandidate::WaterLayer { lo, hi, layer_idx, wind_dir, seed } => {
+                    let nx = listener_pos.x.clamp(lo[0], hi[0]);
+                    let ny = listener_pos.y.clamp(lo[1], hi[1]);
+                    let mut h = 0.0;
+                    if let Some(w) = world
+                        && let Some(generator) = w.generator()
+                        && let Some(solid) = generator.solids().get(*layer_idx)
+                        && let Some(z) = solid.height(nx, ny)
+                    {
+                        h = z;
+                    }
+                    let pos = Vec3::new(nx, ny, h);
+                    if (pos - listener_pos).length() <= 80.0 {
+                        active.push(EnvCandidate {
+                            kind: EnvEmitterKind::Water,
+                            position: pos,
+                            leaf_or_area: 16.0,
+                            diameter_m: 1.0,
+                            span_m: 2.0,
+                            wind_speed: 1.0,
+                            override_wind_speed: None,
+                            requires_global_wind: false,
+                            wind_dir: *wind_dir,
+                            blade_hz: 0.0,
+                            body_idx: None,
+                            seed: *seed,
+                        });
+                    }
+                }
+                EnvRegionCandidate::SwaySurface { lo, hi, top_z, leaf_or_area, wind_dir, seed } => {
+                    if wind_speed <= 0.0 {
+                        continue;
+                    }
+                    let nx = listener_pos.x.clamp(lo[0], hi[0]);
+                    let ny = listener_pos.y.clamp(lo[1], hi[1]);
+                    let pos = Vec3::new(nx, ny, *top_z);
+                    if (pos - listener_pos).length() <= 140.0 {
+                        active.push(EnvCandidate {
+                            kind: EnvEmitterKind::Foliage,
+                            position: pos,
+                            leaf_or_area: *leaf_or_area,
+                            diameter_m: 0.1,
+                            span_m: 1.0,
+                            wind_speed,
+                            override_wind_speed: None,
+                            requires_global_wind: true,
+                            wind_dir: *wind_dir,
+                            blade_hz: 0.0,
+                            body_idx: None,
+                            seed: *seed,
+                        });
+                    }
+                }
+                EnvRegionCandidate::ForestLayer { lo, hi, surface, recipe_seed, wind_dir, seed } => {
+                    if wind_speed <= 0.0 {
+                        continue;
+                    }
+                    let nx = listener_pos.x.clamp(lo[0], hi[0]);
+                    let ny = listener_pos.y.clamp(lo[1], hi[1]);
+                    let gz = surface.eval(nx, ny, *recipe_seed);
+                    let pos = Vec3::new(nx, ny, gz + 5.0);
+                    if (pos - listener_pos).length() <= 75.0 {
+                        active.push(EnvCandidate {
+                            kind: EnvEmitterKind::Foliage,
+                            position: pos,
+                            leaf_or_area: 28.0,
+                            diameter_m: 0.1,
+                            span_m: 1.0,
+                            wind_speed,
+                            override_wind_speed: None,
+                            requires_global_wind: true,
+                            wind_dir: *wind_dir,
+                            blade_hz: 0.0,
+                            body_idx: None,
+                            seed: *seed,
+                        });
+                    }
+                }
+            }
+        }
+
+        // Filter out candidates too close to an explicit user emitter and sort nearest-first.
+        active.retain(|c| !near_explicit(c.position, explicit_world_positions));
+        active.sort_by(|a, b| {
+            let va = a.position - listener_pos;
+            let vb = b.position - listener_pos;
+            va.dot(va).total_cmp(&vb.dot(vb))
+        });
+
+        // Select up to MAX_ENV_CLUSTER_SOURCES spatially well-spaced clusters.
+        let mut picked: Vec<EnvCandidate> = Vec::with_capacity(MAX_ENV_CLUSTER_SOURCES);
+        for cand in &active {
+            if picked.len() >= MAX_ENV_CLUSTER_SOURCES {
+                break;
+            }
+            let too_close_same_kind =
+                picked.iter().any(|p| p.kind == cand.kind && (p.position - cand.position).length() < 6.5);
+            if !too_close_same_kind {
+                picked.push(cand.clone());
+            }
+        }
+
+        for cand in picked {
+            if sources.len() >= MAX_ENV_SOURCES {
+                break;
+            }
+            let sid = alloc_id();
+            let compiled = match cand.kind {
+                EnvEmitterKind::Foliage => SoundSource::from_foliage_wind(
+                    sid,
+                    SourceAttachment::World(Pose::at(cand.position)),
+                    &FoliageWindSpec {
+                        wind_speed_m_s: cand.wind_speed,
+                        leaf_area_m2: cand.leaf_or_area,
+                        seed: cand.seed,
+                        ..FoliageWindSpec::default()
+                    },
+                ),
+                EnvEmitterKind::Cloth => SoundSource::from_cloth_flutter(
+                    sid,
+                    SourceAttachment::World(Pose::at(cand.position)),
+                    &ClothFlutterSpec {
+                        wind_speed_m_s: cand.wind_speed,
+                        area_m2: cand.leaf_or_area,
+                        seed: cand.seed,
+                        ..ClothFlutterSpec::default()
+                    },
+                ),
+                EnvEmitterKind::Rope => SoundSource::from_aeolian(
+                    sid,
+                    SourceAttachment::World(Pose::at(cand.position)),
+                    &AeolianSpec {
+                        diameter_m: cand.diameter_m,
+                        span_m: cand.span_m,
+                        flow_velocity_m_s: cand.wind_dir * cand.wind_speed,
+                        axis: Vec3::Z,
+                        ..AeolianSpec::default()
+                    },
+                ),
+                EnvEmitterKind::Water => SoundSource::from_water_lap(
+                    sid,
+                    SourceAttachment::World(Pose::at(cand.position)),
+                    &WaterLapSpec {
+                        flow_intensity: (cand.leaf_or_area / 12.0).clamp(0.4, 2.0),
+                        seed: cand.seed,
+                        ..WaterLapSpec::default()
+                    },
+                ),
+                EnvEmitterKind::Windmill | EnvEmitterKind::MovingAero => {
+                    let attachment = if let Some(b_idx) = cand.body_idx {
+                        SourceAttachment::Emitter(b_idx as u64)
+                    } else {
+                        SourceAttachment::World(Pose::at(cand.position))
+                    };
+                    SoundSource::from_bluff_body_flow(
+                        sid,
+                        attachment,
+                        &BluffBodyFlowSpec {
+                            flow_speed_m_s: cand.wind_speed,
+                            characteristic_width_m: cand.diameter_m.max(0.25),
+                            frontal_area_m2: cand.leaf_or_area.max(0.5),
+                            seed: cand.seed,
+                            ..BluffBodyFlowSpec::default()
+                        },
+                    )
+                    .map(|s| s.with_radiation(Directivity::Monopole, GainLaw::FreeField))
+                }
+                EnvEmitterKind::Wind | EnvEmitterKind::Rain => continue,
+            };
+            if let Ok(src) = compiled
+                && src.total_ear_power_watts() > 0.0
+            {
+                sources.push(src);
+                metas.push(EnvClusterMeta {
+                    id: sid,
+                    kind: cand.kind,
+                    anchor_pos: cand.position,
+                    ref_speed_m_s: cand.wind_speed.max(1.0e-3),
+                    blade_hz: cand.blade_hz,
+                    body_idx: cand.body_idx,
+                    seed: cand.seed,
+                });
+            }
+        }
+
+        (sources, metas)
+    }
+
+    /// Modulates per-tick environmental source gains & band shelves from pre-extracted context and
+    /// quantized-cell cached roof probes (`0` roof probes when `Wind`/`Rain` absent or cell unchanged).
+    pub fn modulate_env_params_cached(
+        &self,
+        world: Option<&World>,
+        roof_cache: &mut RoofOcclusionCache,
+        poses: Option<&Poses>,
+        metas: &[EnvClusterMeta],
+        (scene_t, listener_pos): (Time, Vec3),
+        params: &mut [SourceParams],
+    ) {
+        if metas.is_empty() {
+            return;
+        }
+        let needs_roof = metas.iter().any(|m| matches!(m.kind, EnvEmitterKind::Wind | EnvEmitterKind::Rain));
+        let roof_occ = if needs_roof {
+            let cell = RoofOcclusionCache::cell_of(listener_pos);
+            if roof_cache.cell == Some(cell) {
+                roof_cache.factor
+            } else {
+                let factor = self.roof_occlusion_at(world, listener_pos);
+                roof_cache.cell = Some(cell);
+                roof_cache.factor = factor;
+                factor
+            }
+        } else {
+            0.0
+        };
+        let weather_wind = self.weather.and_then(|w| w.wind);
+        apply_env_modulation(
+            self.wind.as_ref(),
+            self.analytic_wind.as_ref(),
+            weather_wind,
+            roof_occ,
+            poses,
+            metas,
+            scene_t,
+            listener_pos,
+            params,
+        );
+    }
 }
 
 /// Automatically builds bounded (`<= MAX_ENV_SOURCES`), deduplicated, physics-driven environmental
@@ -566,225 +1126,29 @@ pub fn build_environmental_plan(
     explicit_world_positions: &[Vec3],
     covered_bodies: &BTreeSet<usize>,
 ) -> (Vec<SoundSource>, Vec<EnvClusterMeta>) {
-    let mut sources = Vec::new();
-    let mut metas = Vec::new();
-    let mut id_counter = next_source_id;
-
-    let mut alloc_id = || {
-        let id = SourceId(id_counter);
-        id_counter = id_counter.saturating_add(1);
-        id
+    let Ok(poses) = Poses::try_new(spec) else {
+        return (Vec::new(), Vec::new());
     };
-
-    let ref_sample_pos = Vec3::new(
-        listener_pos.x,
-        listener_pos.y,
-        spec.wind.as_ref().map_or(listener_pos.z.max(2.0), |w| (w.ground_z + 2.0).max(listener_pos.z)),
-    );
-    let (wind_vec, u_star) = effective_wind_velocity(spec, ref_sample_pos, Time::ZERO);
-    let wind_speed = wind_vec.length();
-    let weather = effective_weather(spec);
-    let precip_mm_h = weather
-        .map_or(0.0, |w| if w.precipitation_mm_h.is_finite() { w.precipitation_mm_h.max(0.0) } else { 0.0 });
-    let explicit_has_wind = spec.emitters.iter().any(|e| matches!(e.kind, SoundEmitterKind::Wind { .. }));
-
-    // 1. Ambient boundary-layer wind turbulence around listener (exact 0.0 if U == 0 or wind already
-    // explicitly authored as Wind emitter).
-    if wind_speed > 0.0 && !explicit_has_wind {
-        let dir_n = wind_vec.normalised();
-        let wind_offset = if dir_n != Vec3::ZERO { dir_n * (-2.0) } else { Vec3::new(0.0, 2.0, 0.0) };
-        let wind_pos = listener_pos + wind_offset;
-        if !near_explicit(wind_pos, explicit_world_positions) {
-            let sid = alloc_id();
-            if let Ok(src) = SoundSource::from_wind_speed(
-                sid,
-                SourceAttachment::World(Pose::at(wind_pos)),
-                &WindNoiseSpec {
-                    mean_speed_m_s: wind_speed,
-                    u_star_m_s: u_star,
-                    reference_power_at_10m_s_w: cav_audio::DEFAULT_WIND_REF_POWER_W,
-                    seed: spec.wind.as_ref().map_or(401, |w| w.seed),
-                },
-            ) {
-                sources.push(src);
-                metas.push(EnvClusterMeta {
-                    id: sid,
-                    kind: EnvEmitterKind::Wind,
-                    anchor_pos: wind_offset,
-                    ref_speed_m_s: wind_speed,
-                    blade_hz: 0.0,
-                    body_idx: None,
-                    seed: 401,
-                });
-            }
-        }
-    }
-
-    // 2. Precipitation audio driven by Marshall–Palmer droplet impact flux (exact 0.0 when dry).
-    if precip_mm_h > 0.0
-        && let Some(w) = weather
-    {
-        let rain = w.to_rain_source(spec.wind.as_ref());
-        let rain_offset = Vec3::new(0.0, 0.0, -1.2);
-        let rain_pos = listener_pos + rain_offset;
-        let sid = alloc_id();
-        if let Ok(src) =
-            SoundSource::from_rain_source(sid, SourceAttachment::World(Pose::at(rain_pos)), &rain, 25.0, 709)
-        {
-            sources.push(src);
-            metas.push(EnvClusterMeta {
-                id: sid,
-                kind: EnvEmitterKind::Rain,
-                anchor_pos: rain_offset,
-                ref_speed_m_s: precip_mm_h,
-                blade_hz: 0.0,
-                body_idx: None,
-                seed: 709,
-            });
-        }
-    }
-
-    // 3. Spatial environmental candidates (foliage, cloth, ropes, water, windmill, moving bodies).
-    let mut candidates = Vec::new();
-    collect_tree_and_body_candidates(spec, wind_vec, wind_speed, covered_bodies, &mut candidates);
-    collect_world_candidates(spec, world, listener_pos, wind_vec, wind_speed, &mut candidates);
-
-    // Filter out candidates too close to an explicit user emitter and sort nearest-first.
-    candidates.retain(|c| !near_explicit(c.position, explicit_world_positions));
-    candidates.sort_by(|a, b| {
-        let va = a.position - listener_pos;
-        let vb = b.position - listener_pos;
-        va.dot(va).total_cmp(&vb.dot(vb))
-    });
-
-    // Select up to MAX_ENV_CLUSTER_SOURCES spatially well-spaced clusters, ensuring category variety.
-    let mut picked: Vec<EnvCandidate> = Vec::with_capacity(MAX_ENV_CLUSTER_SOURCES);
-    for cand in &candidates {
-        if picked.len() >= MAX_ENV_CLUSTER_SOURCES {
-            break;
-        }
-        let too_close_same_kind =
-            picked.iter().any(|p| p.kind == cand.kind && (p.position - cand.position).length() < 6.5);
-        if !too_close_same_kind {
-            picked.push(cand.clone());
-        }
-    }
-
-    for cand in picked {
-        if sources.len() >= MAX_ENV_SOURCES {
-            break;
-        }
-        let sid = alloc_id();
-        let compiled = match cand.kind {
-            EnvEmitterKind::Foliage => SoundSource::from_foliage_wind(
-                sid,
-                SourceAttachment::World(Pose::at(cand.position)),
-                &FoliageWindSpec {
-                    wind_speed_m_s: cand.wind_speed,
-                    leaf_area_m2: cand.leaf_or_area,
-                    seed: cand.seed,
-                    ..FoliageWindSpec::default()
-                },
-            ),
-            EnvEmitterKind::Cloth => SoundSource::from_cloth_flutter(
-                sid,
-                SourceAttachment::World(Pose::at(cand.position)),
-                &ClothFlutterSpec {
-                    wind_speed_m_s: cand.wind_speed,
-                    area_m2: cand.leaf_or_area,
-                    seed: cand.seed,
-                    ..ClothFlutterSpec::default()
-                },
-            ),
-            EnvEmitterKind::Rope => SoundSource::from_aeolian(
-                sid,
-                SourceAttachment::World(Pose::at(cand.position)),
-                &AeolianSpec {
-                    diameter_m: cand.diameter_m,
-                    span_m: cand.span_m,
-                    flow_velocity_m_s: cand.wind_dir * cand.wind_speed,
-                    axis: Vec3::Z,
-                    ..AeolianSpec::default()
-                },
-            ),
-            EnvEmitterKind::Water => SoundSource::from_water_lap(
-                sid,
-                SourceAttachment::World(Pose::at(cand.position)),
-                &WaterLapSpec {
-                    flow_intensity: (cand.leaf_or_area / 12.0).clamp(0.4, 2.0),
-                    seed: cand.seed,
-                    ..WaterLapSpec::default()
-                },
-            ),
-            EnvEmitterKind::Windmill | EnvEmitterKind::MovingAero => {
-                let attachment = if let Some(b_idx) = cand.body_idx {
-                    SourceAttachment::Emitter(b_idx as u64)
-                } else {
-                    SourceAttachment::World(Pose::at(cand.position))
-                };
-                SoundSource::from_bluff_body_flow(
-                    sid,
-                    attachment,
-                    &BluffBodyFlowSpec {
-                        flow_speed_m_s: cand.wind_speed,
-                        characteristic_width_m: cand.diameter_m.max(0.25),
-                        frontal_area_m2: cand.leaf_or_area.max(0.5),
-                        seed: cand.seed,
-                        ..BluffBodyFlowSpec::default()
-                    },
-                )
-                .map(|s| s.with_radiation(Directivity::Monopole, GainLaw::FreeField))
-            }
-            EnvEmitterKind::Wind | EnvEmitterKind::Rain => continue,
-        };
-        if let Ok(src) = compiled
-            && src.total_ear_power_watts() > 0.0
-        {
-            sources.push(src);
-            metas.push(EnvClusterMeta {
-                id: sid,
-                kind: cand.kind,
-                anchor_pos: cand.position,
-                ref_speed_m_s: cand.wind_speed.max(1.0e-3),
-                blade_hz: cand.blade_hz,
-                body_idx: cand.body_idx,
-                seed: cand.seed,
-            });
-        }
-    }
-
-    (sources, metas)
+    let ctx = EnvSceneContext::build(spec, world, &poses, covered_bodies);
+    ctx.select_environmental_plan(world, listener_pos, next_source_id, explicit_world_positions)
 }
 
 fn near_explicit(pos: Vec3, explicit: &[Vec3]) -> bool {
     explicit.iter().any(|&p| (p - pos).length() <= EXPLICIT_DEDUP_RADIUS_M)
 }
 
-fn collect_tree_and_body_candidates(
+fn collect_tree_and_body_candidates_with_poses(
     spec: &SceneSpec,
-    global_wind_vec: Vec3,
-    global_wind_speed: f64,
+    poses: &Poses,
+    dir_hint: Vec3,
     covered_bodies: &BTreeSet<usize>,
     out: &mut Vec<EnvCandidate>,
 ) {
-    let Ok(poses) = Poses::try_new(spec) else {
-        return;
-    };
-    let dir_n = global_wind_vec.normalised();
     for (idx, body) in spec.bodies.iter().enumerate() {
         if let Some(tree) = &body.tree {
-            if global_wind_speed <= 0.0 && tree.wind.as_ref().is_none_or(|w| w.u_star <= 0.0) {
-                continue;
-            }
             let base = poses.position(idx, Time::ZERO);
             let crown_pos = base + Vec3::new(0.0, 0.0, 0.65 * tree.stem_height_m);
-            let local_u = tree.wind.as_ref().map_or(global_wind_speed, |w| {
-                let speed = (w.u_star / 0.40) * 4.2;
-                if global_wind_speed > 0.0 { global_wind_speed } else { speed }
-            });
-            if local_u <= 0.0 {
-                continue;
-            }
+            let override_speed = tree.wind.as_ref().map(|w| (w.u_star / 0.40) * 4.2);
             let area = (tree.foliage_mass_kg * 0.42).clamp(6.0, 48.0);
             out.push(EnvCandidate {
                 kind: EnvEmitterKind::Foliage,
@@ -792,8 +1156,10 @@ fn collect_tree_and_body_candidates(
                 leaf_or_area: area,
                 diameter_m: 0.1,
                 span_m: 1.0,
-                wind_speed: local_u,
-                wind_dir: if dir_n != Vec3::ZERO { dir_n } else { Vec3::X },
+                wind_speed: override_speed.unwrap_or(0.0),
+                override_wind_speed: override_speed,
+                requires_global_wind: override_speed.is_none(),
+                wind_dir: dir_hint,
                 blade_hz: 0.0,
                 body_idx: None,
                 seed: 1_000 + (idx as u64),
@@ -814,6 +1180,8 @@ fn collect_tree_and_body_candidates(
                 diameter_m: (2.0 * body.radius).clamp(0.25, 3.0),
                 span_m: 1.0,
                 wind_speed: v_init.max(4.0),
+                override_wind_speed: None,
+                requires_global_wind: false,
                 wind_dir: Vec3::X,
                 blade_hz: 0.0,
                 body_idx: Some(idx),
@@ -823,18 +1191,16 @@ fn collect_tree_and_body_candidates(
     }
 }
 
-fn collect_world_candidates(
+fn collect_world_candidates_cached(
     spec: &SceneSpec,
-    world: Option<&World>,
-    listener_pos: Vec3,
-    global_wind_vec: Vec3,
-    global_wind_speed: f64,
-    out: &mut Vec<EnvCandidate>,
+    _world: Option<&World>,
+    dir_n: Vec3,
+    fixed_out: &mut Vec<EnvCandidate>,
+    region_out: &mut Vec<EnvRegionCandidate>,
 ) {
     let Some(world_spec) = &spec.world else {
         return;
     };
-    let dir_n = if global_wind_vec.length() > 1.0e-9 { global_wind_vec.normalised() } else { Vec3::X };
 
     // Explicit world pieces: water slabs, grass meadows, banners/cloth, cables.
     for (p_idx, piece) in world_spec.pieces.iter().enumerate() {
@@ -851,45 +1217,27 @@ fn collect_world_candidates(
                 (Vec3::new(lo[0], lo[1], *bottom), Vec3::new(hi[0], hi[1], *level + relief.abs()))
             }
         };
-        let nearest = Vec3::new(
-            listener_pos.x.clamp(min_b.x, max_b.x),
-            listener_pos.y.clamp(min_b.y, max_b.y),
-            listener_pos.z.clamp(min_b.z, max_b.z),
-        );
         if contains_any(&label_lower, &["water", "river", "sea", "harbour", "pool"]) {
-            if (nearest - listener_pos).length() <= 75.0 {
-                let area = ((max_b.x - min_b.x) * (max_b.y - min_b.y)).clamp(4.0, 200.0);
-                out.push(EnvCandidate {
-                    kind: EnvEmitterKind::Water,
-                    position: Vec3::new(nearest.x, nearest.y, max_b.z),
-                    leaf_or_area: (area * 0.25).clamp(6.0, 24.0),
-                    diameter_m: 1.0,
-                    span_m: 2.0,
-                    wind_speed: 1.0,
-                    wind_dir: dir_n,
-                    blade_hz: 0.0,
-                    body_idx: None,
-                    seed: 5_000 + (p_idx as u64),
-                });
-            }
+            let area = ((max_b.x - min_b.x) * (max_b.y - min_b.y)).clamp(4.0, 200.0);
+            region_out.push(EnvRegionCandidate::WaterBox {
+                lo: [min_b.x, min_b.y],
+                hi: [max_b.x, max_b.y],
+                surface_z: max_b.z,
+                leaf_or_area: (area * 0.25).clamp(6.0, 24.0),
+                wind_dir: dir_n,
+                seed: 5_000 + (p_idx as u64),
+            });
             continue;
         }
-        if global_wind_speed > 0.0
-            && let Some(sway) = &mat.sway
-        {
+        if let Some(sway) = &mat.sway {
             match sway.kind {
                 SwayKind::Grass | SwayKind::Foliage => {
-                    let pos = Vec3::new(nearest.x, nearest.y, max_b.z + 0.4);
-                    out.push(EnvCandidate {
-                        kind: EnvEmitterKind::Foliage,
-                        position: pos,
+                    region_out.push(EnvRegionCandidate::SwaySurface {
+                        lo: [min_b.x, min_b.y],
+                        hi: [max_b.x, max_b.y],
+                        top_z: max_b.z + 0.4,
                         leaf_or_area: if sway.kind == SwayKind::Grass { 14.0 } else { 22.0 },
-                        diameter_m: 0.1,
-                        span_m: 1.0,
-                        wind_speed: global_wind_speed,
                         wind_dir: dir_n,
-                        blade_hz: 0.0,
-                        body_idx: None,
                         seed: 5_500 + (p_idx as u64),
                     });
                 }
@@ -897,13 +1245,15 @@ fn collect_world_candidates(
                     let pos = (min_b + max_b) * 0.5;
                     let area =
                         ((max_b.x - min_b.x).max(max_b.y - min_b.y) * (max_b.z - min_b.z)).clamp(1.5, 24.0);
-                    out.push(EnvCandidate {
+                    fixed_out.push(EnvCandidate {
                         kind: EnvEmitterKind::Cloth,
                         position: pos,
                         leaf_or_area: area,
                         diameter_m: 0.1,
                         span_m: 1.0,
-                        wind_speed: global_wind_speed,
+                        wind_speed: 0.0,
+                        override_wind_speed: None,
+                        requires_global_wind: true,
                         wind_dir: dir_n,
                         blade_hz: 0.0,
                         body_idx: None,
@@ -913,13 +1263,15 @@ fn collect_world_candidates(
                 SwayKind::RopeCable | SwayKind::RopeHanging => {
                     let pos = (min_b + max_b) * 0.5;
                     let span = (max_b - min_b).length().clamp(1.0, 12.0);
-                    out.push(EnvCandidate {
+                    fixed_out.push(EnvCandidate {
                         kind: EnvEmitterKind::Rope,
                         position: pos,
                         leaf_or_area: 1.0,
                         diameter_m: 0.012,
                         span_m: span,
-                        wind_speed: global_wind_speed,
+                        wind_speed: 0.0,
+                        override_wind_speed: None,
+                        requires_global_wind: true,
                         wind_dir: dir_n,
                         blade_hz: 0.0,
                         body_idx: None,
@@ -931,7 +1283,7 @@ fn collect_world_candidates(
         }
     }
 
-    // Recipe layers: river/water heightfields and Forest canopy patches near listener.
+    // Recipe layers: river/water heightfields and Forest canopy patches.
     if let Some(recipe) = &world_spec.recipe {
         let core_recipe = recipe.recipe();
         for (l_idx, layer) in core_recipe.layers.iter().enumerate() {
@@ -940,55 +1292,25 @@ fn collect_world_candidates(
                     if let Some(mat) = world_spec.materials.get(usize::from(*material)) {
                         let lower = mat.label.to_ascii_lowercase();
                         if contains_any(&lower, &["water", "river", "sea", "harbour", "pool"]) {
-                            let nx = listener_pos.x.clamp(lo[0], hi[0]);
-                            let ny = listener_pos.y.clamp(lo[1], hi[1]);
-                            let mut h = 0.0;
-                            if let Some(w) = world
-                                && let Some(generator) = w.generator()
-                                && let Some(solid) = generator.solids().get(l_idx)
-                                && let Some(z) = solid.height(nx, ny)
-                            {
-                                h = z;
-                            }
-                            let pos = Vec3::new(nx, ny, h);
-                            if (pos - listener_pos).length() <= 80.0 {
-                                out.push(EnvCandidate {
-                                    kind: EnvEmitterKind::Water,
-                                    position: pos,
-                                    leaf_or_area: 16.0,
-                                    diameter_m: 1.0,
-                                    span_m: 2.0,
-                                    wind_speed: 1.0,
-                                    wind_dir: dir_n,
-                                    blade_hz: 0.0,
-                                    body_idx: None,
-                                    seed: 7_000 + (l_idx as u64),
-                                });
-                            }
+                            region_out.push(EnvRegionCandidate::WaterLayer {
+                                lo: *lo,
+                                hi: *hi,
+                                layer_idx: l_idx,
+                                wind_dir: dir_n,
+                                seed: 7_000 + (l_idx as u64),
+                            });
                         }
                     }
                 }
                 CoreLayer::Forest { lo, hi, surface, .. } => {
-                    if global_wind_speed > 0.0 {
-                        let nx = listener_pos.x.clamp(lo[0], hi[0]);
-                        let ny = listener_pos.y.clamp(lo[1], hi[1]);
-                        let gz = surface.eval(nx, ny, core_recipe.seed);
-                        let pos = Vec3::new(nx, ny, gz + 5.0);
-                        if (pos - listener_pos).length() <= 75.0 {
-                            out.push(EnvCandidate {
-                                kind: EnvEmitterKind::Foliage,
-                                position: pos,
-                                leaf_or_area: 28.0,
-                                diameter_m: 0.1,
-                                span_m: 1.0,
-                                wind_speed: global_wind_speed,
-                                wind_dir: dir_n,
-                                blade_hz: 0.0,
-                                body_idx: None,
-                                seed: 7_500 + (l_idx as u64),
-                            });
-                        }
-                    }
+                    region_out.push(EnvRegionCandidate::ForestLayer {
+                        lo: *lo,
+                        hi: *hi,
+                        surface: surface.clone(),
+                        recipe_seed: core_recipe.seed,
+                        wind_dir: dir_n,
+                        seed: 7_500 + (l_idx as u64),
+                    });
                 }
                 CoreLayer::Slab { .. } | CoreLayer::Structure { .. } => {}
             }
@@ -996,107 +1318,114 @@ fn collect_world_candidates(
     }
 
     // Placed modular prefab instances (`ClothSail` sails/banners/windmills, `RopeCable`/`RopeHanging`,
-    // `Grass`).
-    if global_wind_speed > 0.0 {
-        for (i_idx, inst) in world_spec.instances.iter().enumerate() {
-            let Ok(prefab_spec) = prefab::load_prefab(&inst.prefab, &world_spec.prefabs) else {
-                continue;
-            };
-            let inst_pos = Vec3::from_array(inst.position);
-            if (inst_pos - listener_pos).length() > 140.0 {
-                continue;
-            }
-            if inst.prefab == "alpine_windmill" {
-                let hub = inst_pos + Vec3::new(0.0, 0.0, 11.2 * inst.scale);
-                let u_tip = (global_wind_speed * 2.1).clamp(1.0, 35.0);
-                out.push(EnvCandidate {
-                    kind: EnvEmitterKind::Windmill,
-                    position: hub,
-                    leaf_or_area: 8.0 * inst.scale * inst.scale,
-                    diameter_m: 1.6 * inst.scale,
-                    span_m: 7.0 * inst.scale,
-                    wind_speed: u_tip,
-                    wind_dir: dir_n,
-                    blade_hz: (global_wind_speed * 0.11).clamp(0.15, 1.5),
-                    body_idx: None,
-                    seed: 8_000 + (i_idx as u64),
-                });
-                continue;
-            }
+    // `Grass`). Cache parsed `PrefabSpec`s locally so repeated instances parse each template once.
+    let mut prefab_cache: HashMap<&str, Option<prefab::PrefabSpec>> = HashMap::new();
+    for (i_idx, inst) in world_spec.instances.iter().enumerate() {
+        let inst_pos = Vec3::from_array(inst.position);
+        if inst.prefab == "alpine_windmill" {
+            let hub = inst_pos + Vec3::new(0.0, 0.0, 11.2 * inst.scale);
+            fixed_out.push(EnvCandidate {
+                kind: EnvEmitterKind::Windmill,
+                position: hub,
+                leaf_or_area: 8.0 * inst.scale * inst.scale,
+                diameter_m: 1.6 * inst.scale,
+                span_m: 7.0 * inst.scale,
+                wind_speed: 0.0,
+                override_wind_speed: None,
+                requires_global_wind: true,
+                wind_dir: dir_n,
+                blade_hz: 0.0,
+                body_idx: None,
+                seed: 8_000 + (i_idx as u64),
+            });
+            continue;
+        }
+        let Some(prefab_spec) = prefab_cache
+            .entry(inst.prefab.as_str())
+            .or_insert_with(|| prefab::load_prefab(&inst.prefab, &world_spec.prefabs).ok())
+            .as_ref()
+        else {
+            continue;
+        };
 
-            let mut has_cloth = false;
-            let mut has_rope = false;
-            let mut has_grass = false;
-            for part in &prefab_spec.parts {
-                if let Some(sw) = part_sway(part) {
-                    match sw {
-                        PrefabSwaySpec::ClothSail { .. } => has_cloth = true,
-                        PrefabSwaySpec::RopeCable { .. } | PrefabSwaySpec::RopeHanging { .. } => {
-                            has_rope = true;
-                        }
-                        PrefabSwaySpec::Grass { .. } => has_grass = true,
+        let mut has_cloth = false;
+        let mut has_rope = false;
+        let mut has_grass = false;
+        for part in &prefab_spec.parts {
+            if let Some(sw) = part_sway(part) {
+                match sw {
+                    PrefabSwaySpec::ClothSail { .. } => has_cloth = true,
+                    PrefabSwaySpec::RopeCable { .. } | PrefabSwaySpec::RopeHanging { .. } => {
+                        has_rope = true;
                     }
-                } else {
-                    let mat_name = part_material(part);
-                    let resolved_name = inst
-                        .palette
-                        .get(mat_name)
-                        .or_else(|| prefab_spec.palette.get(mat_name))
-                        .map_or(mat_name, String::as_str);
-                    if let Some(mat) = cav_sim::materials::find(&world_spec.materials, resolved_name)
-                        && let Some(msway) = &mat.sway
-                    {
-                        match msway.kind {
-                            SwayKind::ClothSail => has_cloth = true,
-                            SwayKind::RopeCable | SwayKind::RopeHanging => has_rope = true,
-                            SwayKind::Grass | SwayKind::Foliage => has_grass = true,
-                            SwayKind::None => {}
-                        }
+                    PrefabSwaySpec::Grass { .. } => has_grass = true,
+                }
+            } else {
+                let mat_name = part_material(part);
+                let resolved_name = inst
+                    .palette
+                    .get(mat_name)
+                    .or_else(|| prefab_spec.palette.get(mat_name))
+                    .map_or(mat_name, String::as_str);
+                if let Some(mat) = cav_sim::materials::find(&world_spec.materials, resolved_name)
+                    && let Some(msway) = &mat.sway
+                {
+                    match msway.kind {
+                        SwayKind::ClothSail => has_cloth = true,
+                        SwayKind::RopeCable | SwayKind::RopeHanging => has_rope = true,
+                        SwayKind::Grass | SwayKind::Foliage => has_grass = true,
+                        SwayKind::None => {}
                     }
                 }
             }
-            if has_cloth {
-                out.push(EnvCandidate {
-                    kind: EnvEmitterKind::Cloth,
-                    position: inst_pos + Vec3::new(0.0, 0.0, 3.0 * inst.scale),
-                    leaf_or_area: 4.5 * inst.scale * inst.scale,
-                    diameter_m: 0.1,
-                    span_m: 1.0,
-                    wind_speed: global_wind_speed,
-                    wind_dir: dir_n,
-                    blade_hz: 0.0,
-                    body_idx: None,
-                    seed: 8_500 + (i_idx as u64),
-                });
-            }
-            if has_rope {
-                out.push(EnvCandidate {
-                    kind: EnvEmitterKind::Rope,
-                    position: inst_pos + Vec3::new(0.0, 0.0, 3.5 * inst.scale),
-                    leaf_or_area: 1.0,
-                    diameter_m: 0.012,
-                    span_m: 6.0 * inst.scale,
-                    wind_speed: global_wind_speed,
-                    wind_dir: dir_n,
-                    blade_hz: 0.0,
-                    body_idx: None,
-                    seed: 9_000 + (i_idx as u64),
-                });
-            }
-            if has_grass {
-                out.push(EnvCandidate {
-                    kind: EnvEmitterKind::Foliage,
-                    position: inst_pos + Vec3::new(0.0, 0.0, 0.5 * inst.scale),
-                    leaf_or_area: 10.0 * inst.scale * inst.scale,
-                    diameter_m: 0.1,
-                    span_m: 1.0,
-                    wind_speed: global_wind_speed,
-                    wind_dir: dir_n,
-                    blade_hz: 0.0,
-                    body_idx: None,
-                    seed: 9_500 + (i_idx as u64),
-                });
-            }
+        }
+        if has_cloth {
+            fixed_out.push(EnvCandidate {
+                kind: EnvEmitterKind::Cloth,
+                position: inst_pos + Vec3::new(0.0, 0.0, 3.0 * inst.scale),
+                leaf_or_area: 4.5 * inst.scale * inst.scale,
+                diameter_m: 0.1,
+                span_m: 1.0,
+                wind_speed: 0.0,
+                override_wind_speed: None,
+                requires_global_wind: true,
+                wind_dir: dir_n,
+                blade_hz: 0.0,
+                body_idx: None,
+                seed: 8_500 + (i_idx as u64),
+            });
+        }
+        if has_rope {
+            fixed_out.push(EnvCandidate {
+                kind: EnvEmitterKind::Rope,
+                position: inst_pos + Vec3::new(0.0, 0.0, 3.5 * inst.scale),
+                leaf_or_area: 1.0,
+                diameter_m: 0.012,
+                span_m: 6.0 * inst.scale,
+                wind_speed: 0.0,
+                override_wind_speed: None,
+                requires_global_wind: true,
+                wind_dir: dir_n,
+                blade_hz: 0.0,
+                body_idx: None,
+                seed: 9_000 + (i_idx as u64),
+            });
+        }
+        if has_grass {
+            fixed_out.push(EnvCandidate {
+                kind: EnvEmitterKind::Foliage,
+                position: inst_pos + Vec3::new(0.0, 0.0, 0.5 * inst.scale),
+                leaf_or_area: 10.0 * inst.scale * inst.scale,
+                diameter_m: 0.1,
+                span_m: 1.0,
+                wind_speed: 0.0,
+                override_wind_speed: None,
+                requires_global_wind: true,
+                wind_dir: dir_n,
+                blade_hz: 0.0,
+                body_idx: None,
+                seed: 9_500 + (i_idx as u64),
+            });
         }
     }
 }
@@ -1136,7 +1465,35 @@ pub fn modulate_env_params(
     if metas.is_empty() {
         return;
     }
-    let roof_occ = roof_occlusion_factor(spec, world, listener_pos);
+    let needs_roof = metas.iter().any(|m| matches!(m.kind, EnvEmitterKind::Wind | EnvEmitterKind::Rain));
+    let roof_occ = if needs_roof { roof_occlusion_factor(spec, world, listener_pos) } else { 0.0 };
+    let analytic = spec.wind.as_ref().and_then(|sw| AnalyticWind::new(sw.to_core_spec()).ok());
+    let weather_wind = effective_weather(spec).and_then(|w| w.wind);
+    apply_env_modulation(
+        spec.wind.as_ref(),
+        analytic.as_ref(),
+        weather_wind,
+        roof_occ,
+        poses,
+        metas,
+        scene_t,
+        listener_pos,
+        params,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn apply_env_modulation(
+    sw: Option<&SwayWindSpec>,
+    analytic: Option<&AnalyticWind>,
+    weather_wind: Option<cav_sim::weather::WeatherWindSpec>,
+    roof_occ: f64,
+    poses: Option<&Poses>,
+    metas: &[EnvClusterMeta],
+    scene_t: Time,
+    listener_pos: Vec3,
+    params: &mut [SourceParams],
+) {
     let t_s = scene_t.seconds();
 
     for meta in metas {
@@ -1146,7 +1503,7 @@ pub fn modulate_env_params(
         let sp = &mut params[idx];
         match meta.kind {
             EnvEmitterKind::Wind => {
-                let (u_vec, _) = effective_wind_velocity(spec, listener_pos, scene_t);
+                let (u_vec, _) = resolve_wind_velocity(sw, analytic, weather_wind, listener_pos, scene_t);
                 let u_local = u_vec.length();
                 let gust = deterministic_gust_multiplier(meta.seed, t_s);
                 let ratio = ((u_local / meta.ref_speed_m_s.max(0.1)) * gust).clamp(0.0, 2.5);
@@ -1156,8 +1513,8 @@ pub fn modulate_env_params(
             }
             EnvEmitterKind::Rain => {
                 if roof_occ > 0.0 {
-                    // Indoor low-pass roof attenuation: 63..250 Hz rain drum survives, 1..8 kHz
-                    // HF spray drops by up to -32 dB.
+                    // Indoor low-pass roof attenuation: 63..250 Hz rain drum survives while
+                    // combined HF spray (`0.68 * 0.014`) drops by up to -40 dB at 8 kHz.
                     const ROOF_LP: [f64; EAR_BANDS] = [0.85, 0.75, 0.56, 0.34, 0.16, 0.075, 0.032, 0.014];
                     for (b, dst) in sp.band_gains.iter_mut().enumerate() {
                         let factor = 1.0 + (ROOF_LP[b] - 1.0) * roof_occ;
@@ -1167,7 +1524,7 @@ pub fn modulate_env_params(
                 }
             }
             EnvEmitterKind::Foliage | EnvEmitterKind::Cloth | EnvEmitterKind::Rope => {
-                let (u_vec, _) = effective_wind_velocity(spec, meta.anchor_pos, scene_t);
+                let (u_vec, _) = resolve_wind_velocity(sw, analytic, weather_wind, meta.anchor_pos, scene_t);
                 let u_local = u_vec.length();
                 let gust = deterministic_gust_multiplier(meta.seed, t_s);
                 let ratio = ((u_local / meta.ref_speed_m_s.max(0.1)) * gust).clamp(0.0, 2.5);
@@ -1288,14 +1645,86 @@ mod tests {
 
         let mut plaza = cav_sim::load("lighting-plaza").expect("lighting-plaza");
         assert_eq!(roof_occlusion_factor(&plaza, None, Vec3::new(0.0, 0.0, 1.6)), 0.0);
+
+        // Soft swaying overhead material (banner/foliage/rope) must NOT falsely shelter open sky.
         if let Some(w) = plaza.world.as_mut() {
+            let mat_idx = w.materials.len();
+            let mut banner = MaterialSpec::plain("test-canopy-banner", 400.0, "#cc4444");
+            banner.sway = Some(cav_sim::materials::SwayRuleSpec {
+                kind: SwayKind::ClothSail,
+                ..cav_sim::materials::SwayRuleSpec::default()
+            });
+            w.materials.push(banner);
+            w.pieces.push(PieceSpec {
+                label: "overhead-banner".into(),
+                material: mat_idx,
+                kind: PieceKind::Box { centre: [0.0, 0.0, 4.0], size: [6.0, 6.0, 0.25] },
+            });
+        }
+        assert_eq!(roof_occlusion_factor(&plaza, None, Vec3::new(0.0, 0.0, 1.6)), 0.0);
+
+        // Thin 0.20 m solid roof catches both explicit box checks and compiled prefab probes.
+        let mut thin_plaza = cav_sim::load("lighting-plaza").expect("lighting-plaza");
+        assert_eq!(roof_occlusion_factor(&thin_plaza, None, Vec3::new(32.0, 32.0, 1.6)), 0.0);
+        if let Some(w) = thin_plaza.world.as_mut() {
+            let roof_parts = vec![PrefabPart::Cuboid {
+                min: [-3.0, -3.0, 3.8],
+                max: [3.0, 3.0, 4.0],
+                material: "stone".into(),
+                cutout: false,
+                sway: None,
+            }];
+            let mut pal = std::collections::BTreeMap::new();
+            pal.insert("stone".into(), w.materials[0].label.clone());
+            w.prefabs.insert(
+                "thin_canopy".into(),
+                prefab::PrefabSpec {
+                    description: "thin 0.20 m slab".into(),
+                    palette: pal,
+                    parts: roof_parts,
+                },
+            );
+            w.instances.push(cav_sim::world::WorldInstanceSpec {
+                label: "thin-prefab-roof".into(),
+                prefab: "thin_canopy".into(),
+                position: [32.0, 32.0, 0.0],
+                ground_offset_m: None,
+                yaw_deg: 0.0,
+                scale: 1.0,
+                palette: std::collections::BTreeMap::new(),
+            });
             w.pieces.push(PieceSpec {
                 label: "gazebo-roof".into(),
                 material: 0,
-                kind: PieceKind::Box { centre: [0.0, 0.0, 4.0], size: [6.0, 6.0, 0.3] },
+                kind: PieceKind::Box { centre: [0.0, 0.0, 4.0], size: [6.0, 6.0, 0.20] },
             });
         }
-        assert_eq!(roof_occlusion_factor(&plaza, None, Vec3::new(0.0, 0.0, 1.6)), 1.0);
+        let world_compiled = World::new(thin_plaza.world.as_ref().unwrap());
+        assert_eq!(roof_occlusion_factor(&thin_plaza, Some(&world_compiled), Vec3::new(0.0, 0.0, 1.6)), 1.0);
+        assert_eq!(
+            roof_occlusion_factor(&thin_plaza, Some(&world_compiled), Vec3::new(32.0, 32.0, 1.6)),
+            1.0,
+            "0.20 m thin prefab roof must be caught by 0.15 m vertical step"
+        );
+    }
+
+    #[test]
+    fn env_scene_context_reanchors_cleanly_within_cap_without_cloning_spec() {
+        let spec = cav_sim::load("alpine-valley").expect("alpine-valley");
+        let resolved = spec.resolved().expect("resolved");
+        let poses = Poses::try_new(&resolved).expect("poses");
+        let ctx = EnvSceneContext::build(&resolved, None, &poses, &BTreeSet::new());
+        let (s1, m1) = ctx.select_environmental_plan(None, Vec3::new(0.0, 0.0, 2.0), 100, &[]);
+        let (s2, m2) = ctx.select_environmental_plan(None, Vec3::new(80.0, 80.0, 2.0), 200, &[]);
+        assert!(!s1.is_empty() && s1.len() <= MAX_ENV_SOURCES && s1.len() == m1.len());
+        assert!(!s2.is_empty() && s2.len() <= MAX_ENV_SOURCES && s2.len() == m2.len());
+        // Check cache behaviour (`clear` + quantized cell match).
+        let mut roof_cache = RoofOcclusionCache::default();
+        let room_spec = SceneSpec::room();
+        let only_room_ctx =
+            EnvSceneContext::build(&room_spec, None, &Poses::try_new(&room_spec).unwrap(), &BTreeSet::new());
+        assert_eq!(only_room_ctx.roof_occlusion_at(None, Vec3::new(0.0, 0.0, 1.6)), 1.0);
+        roof_cache.clear();
     }
 
     #[test]

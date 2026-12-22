@@ -98,6 +98,8 @@ pub struct Flight {
     pub captured: bool,
     /// Interactive gait-phase and landing footstep trigger state.
     pub footsteps: FootstepTracker,
+    /// Scratch buffer reused across frames to avoid per-frame allocations when stepping.
+    footstep_events: Vec<crate::walk::FootstepEvent>,
 }
 
 /// What one frame's input holds for a session.
@@ -464,21 +466,21 @@ impl Shell {
             let spec = self.engine.spec();
             let world_ref = self.engine.streaming().world().map(|(_, w)| &**w);
             let scene_time = self.engine.time();
-            let mut events = Vec::new();
+            let mut events = std::mem::take(&mut self.flight.footstep_events);
             self.flight.footsteps.advance(
                 FootstepStep { prev_feet, landing_vz: landed_vz, dt: held.dt, sprinting, forward_xy },
                 &walker,
                 |pos| crate::env_audio::footstep_surface_at(spec, world_ref, pos, scene_time),
                 &mut events,
             );
-            for ev in events {
+            for ev in events.drain(..) {
                 let dx = ev.position_m[0] - walker.feet[0];
                 let dy = ev.position_m[1] - walker.feet[1];
                 let pan = ((dx * right[0] + dy * right[1]) / 0.35).clamp(-0.45, 0.45);
                 self.audio.trigger_footstep(cav_audio::FootstepTransientSpec {
                     surface: ev.surface,
-                    impact_speed_mps: ev.impact_speed_mps,
-                    wetness: ev.wetness,
+                    impact_speed_mps: ev.impact_speed_mps.clamp(0.0, 200.0),
+                    wetness: ev.wetness.clamp(0.0, 1.0),
                     is_landing: ev.is_landing,
                     is_left: ev.is_left,
                     step_index: ev.step_index,
@@ -486,6 +488,7 @@ impl Shell {
                     gain: 1.0,
                 });
             }
+            self.flight.footstep_events = events;
         }
         walker.velocity != [0.0; 3] || held.push != Push::default() || !(walker.flying || walker.on_ground)
     }

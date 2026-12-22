@@ -651,11 +651,17 @@ pub struct FootstepStep {
 }
 
 /// Deterministic gait-phase and landing-event accumulator for [`Walker`].
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct FootstepTracker {
     stride_phase: f64,
     next_is_left: bool,
     step_index: u64,
+}
+
+impl Default for FootstepTracker {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl FootstepTracker {
