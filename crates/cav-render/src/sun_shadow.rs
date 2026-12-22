@@ -3180,14 +3180,15 @@ mod tests {
         let leaves = (0..16u32)
             .map(|z| Leaf { key: morton::encode([4, 4, z]), level: 0, count: 1, material: 0 })
             .collect();
-        frame.chunks_mut().insert(k_new, Arc::new(ChunkCells { key: k_new, leaves, palette: vec![1] }));
+        Arc::make_mut(&mut frame.chunks)
+            .insert(k_new, Arc::new(ChunkCells { key: k_new, leaves, palette: vec![1] }));
         frame.revision = 2;
         let target2 = [3.25, 2.75, 0.25];
         windows.sync_world_frame(&frame, target2, 40.0, false);
         check_parity(&windows, target2, "post-patch-add");
 
         // Incremental patch 2: remove `k_new` chunk (`(1, 1, 0)`) and pan across empty space; verify macro bits clear.
-        frame.chunks_mut().remove(&k_new);
+        Arc::make_mut(&mut frame.chunks).remove(&k_new);
         frame.revision = 3;
         let target3 = [6.5, 6.0, 0.25];
         windows.sync_world_frame(&frame, target3, 40.0, false);
