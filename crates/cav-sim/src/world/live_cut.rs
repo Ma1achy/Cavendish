@@ -70,7 +70,7 @@ impl BuildHasher for FxBuildHasher {
 
 type NodeMap = HashMap<NodeKey, (NodeInfo, u64, u64), FxBuildHasher>;
 
-use cav_core::voxel::coarse::{CoarseBrick, CoarseCache, CoarseSource, Probe};
+use cav_core::voxel::coarse::{BuildOutcome, CoarseBrick, CoarseCache, CoarseSource, Probe};
 use cav_core::voxel::world::{ChunkCells, ChunkKey, WorldGrid};
 
 use super::World;
@@ -539,8 +539,21 @@ impl LiveCut {
         grid: &cav_core::voxel::world::WorldGrid,
         brick: Option<&cav_core::voxel::coarse::CoarseBrick>,
     ) -> (NodeInfo, u64, u64) {
+        Self::node_error_from_parts(grid, 0, brick, true)
+    }
+
+    /// As [`Self::node_error_from_brick`], distinguishing a proven-empty `None` (`exact == true`)
+    /// from an over-budget `sample_pieces` miss on a non-empty subtree (`exact == false`): the
+    /// latter is never marked `empty: true` (so [`CutTree`] cannot permanently prune finer thin/sparse
+    /// structures below it) and instead carries single-cell error for level `level`.
+    #[must_use]
+    pub fn node_error_from_parts(
+        grid: &cav_core::voxel::world::WorldGrid,
+        level: u8,
+        brick: Option<&cav_core::voxel::coarse::CoarseBrick>,
+        exact: bool,
+    ) -> (NodeInfo, u64, u64) {
         match brick {
-            None => (NodeInfo { empty: true, error: 0, cost: 0 }, 0, 0),
             Some(brick) => (
                 NodeInfo {
                     empty: false,
@@ -550,6 +563,11 @@ impl LiveCut {
                 to_error_units(grid, f64::from(brick.error.geom_total())),
                 to_error_units(grid, f64::from(brick.error.app_total())),
             ),
+            None if exact => (NodeInfo { empty: true, error: 0, cost: 0 }, 0, 0),
+            None => {
+                let cell_err = to_error_units(grid, grid.pitch * f64::from(1u32 << level));
+                (NodeInfo { empty: false, error: cell_err, cost: 1 }, cell_err, cell_err)
+            }
         }
     }
 
@@ -810,7 +828,7 @@ impl LiveCut {
         }
     }
 
-    fn build_brick_sequential(&self, level: u8, key: ChunkKey) -> Result<Option<Arc<CoarseBrick>>, String> {
+    fn build_brick_sequential(&self, level: u8, key: ChunkKey) -> Result<BuildOutcome, String> {
         let mut cache = self.cache.borrow_mut();
         if self.bound.get() >= MAX_BRICKS_IN_A_BATCH && self.world.base.is_none() {
             let source = LiveSeqSource {
@@ -818,20 +836,17 @@ impl LiveCut {
                 inner: CoarseWorld::new(&self.world),
                 chunks: &self.chunk_cache,
             };
-            self.world.coarse_brick_with_source(&source, level, key, &mut cache)
+            self.world.coarse_brick_with_source_status(&source, level, key, &mut cache)
         } else {
-            self.world.coarse_brick(level, key, &mut cache)
+            self.world.coarse_brick_status(level, key, &mut cache)
         }
     }
 
-    fn record_brick_result(
-        &self,
-        level: u8,
-        key: ChunkKey,
-        made: Result<Option<Arc<cav_core::voxel::coarse::CoarseBrick>>, String>,
-    ) -> NodeInfo {
+    fn record_brick_result(&self, level: u8, key: ChunkKey, made: Result<BuildOutcome, String>) -> NodeInfo {
         let (info, geom_error, app_error) = match made {
-            Ok(brick) => Self::node_error_from_brick(&self.world.grid, brick.as_deref()),
+            Ok(outcome) => {
+                Self::node_error_from_parts(&self.world.grid, level, outcome.brick.as_deref(), outcome.exact)
+            }
             Err(_) => {
                 // Drawn as it is, counted once and remembered: the caller must not wait for a node
                 // that cannot be made (a world over its caps does not heal).
@@ -887,8 +902,10 @@ impl LiveCut {
                     break;
                 }
                 let made = self.build_brick_sequential(level, key);
-                if let (Some(sink), Ok(val)) = (&self.sink, &made) {
-                    sink((level, key), val.clone());
+                if let (Some(sink), Ok(outcome)) = (&self.sink, &made)
+                    && (outcome.brick.is_some() || outcome.exact)
+                {
+                    sink((level, key), outcome.brick.clone());
                 }
                 self.trim_cache_after_build(bound);
                 self.record_brick_result(level, key, made);
@@ -897,7 +914,7 @@ impl LiveCut {
             return built;
         }
         type BrickEntry = (NodeKey, Option<Arc<cav_core::voxel::coarse::CoarseBrick>>);
-        type BrickBuildResult = Result<Option<Arc<cav_core::voxel::coarse::CoarseBrick>>, String>;
+        type BrickBuildResult = Result<BuildOutcome, String>;
         type ChunkEntry = (ChunkKey, Option<Arc<ChunkCells>>);
         type TaskOutput = (BrickBuildResult, Vec<BrickEntry>, Vec<ChunkEntry>, usize);
         let results: Vec<std::sync::Mutex<Option<TaskOutput>>> =
@@ -923,7 +940,7 @@ impl LiveCut {
                         seed_chunks,
                         local_chunks: RefCell::new(Vec::new()),
                     };
-                    let made = world.coarse_brick_with_seed_and_source(
+                    let made = world.coarse_brick_with_seed_and_source_status(
                         &source,
                         level,
                         key,
@@ -933,7 +950,10 @@ impl LiveCut {
                     let chunks = source.local_chunks.into_inner();
                     (made, chunks)
                 } else {
-                    (world.coarse_brick_with_seed(level, key, seed_cache, &mut local_delta), Vec::new())
+                    (
+                        world.coarse_brick_with_seed_status(level, key, seed_cache, &mut local_delta),
+                        Vec::new(),
+                    )
                 };
                 let local_held = seed_len + local_delta.len();
                 let keep_fine = bound < MAX_BRICKS_IN_A_BATCH;
@@ -1018,8 +1038,10 @@ impl CutSource for LiveCut {
         self.allowance.set(left - 1);
         self.built.set(self.built.get() + 1);
         let made = self.build_brick_sequential(level, key);
-        if let (Some(sink), Ok(val)) = (&self.sink, &made) {
-            sink((level, key), val.clone());
+        if let (Some(sink), Ok(outcome)) = (&self.sink, &made)
+            && (outcome.brick.is_some() || outcome.exact)
+        {
+            sink((level, key), outcome.brick.clone());
         }
         // Let go of the pyramid as it passes a bound **between builds**, not only between calls: a
         // settle of 256 builds in one call held about 960 MB of it (the PC ran out of memory over the

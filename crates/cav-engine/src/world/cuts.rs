@@ -410,19 +410,26 @@ impl PaneCuts {
         slot.provisional_nodes = if run.provisional == 0 {
             Vec::new()
         } else {
-            let mut nodes = run.provisional_nodes;
             let eye = slot.centre;
-            nodes.sort_by(|&(la, ka), &(lb, kb)| {
-                let norm = |lvl: u8, k: ChunkKey| -> f64 {
+            let mut keyed: Vec<(Entry, f64)> = run
+                .provisional_nodes
+                .into_iter()
+                .map(|entry| {
+                    let (lvl, k) = entry;
                     let b = grid.brick_box(lvl, k);
                     let dx = (b.lo.x - eye.x).max(eye.x - b.hi.x).max(0.0);
                     let dy = (b.lo.y - eye.y).max(eye.y - b.hi.y).max(0.0);
                     let dz = (b.lo.z - eye.z).max(eye.z - b.hi.z).max(0.0);
-                    (dx * dx + dy * dy + dz * dz).sqrt() / grid.brick_side(lvl)
-                };
-                norm(la, ka).total_cmp(&norm(lb, kb)).then(lb.cmp(&la)).then(ka.cmp(&kb))
+                    let d = (dx * dx + dy * dy + dz * dz).sqrt();
+                    let side = grid.brick_side(lvl);
+                    let norm = if side > 0.0 { d / side } else { 0.0 };
+                    (entry, norm)
+                })
+                .collect();
+            keyed.sort_by(|&(ea, na), &(eb, nb)| {
+                na.total_cmp(&nb).then(eb.0.cmp(&ea.0)).then(ea.1.cmp(&eb.1))
             });
-            nodes
+            keyed.into_iter().map(|(entry, _)| entry).collect()
         };
         slot.limited = run.cut.limited;
         slot.last_refresh_key = None;
@@ -552,7 +559,8 @@ impl PaneCuts {
     }
 
     /// Collects up to `cap` distinct unknown `level > 0` nodes recorded by `LiveCut` during cut
-    /// selection (coarsest-first) across active panes, round-robin starting at `self.next_pane`.
+    /// selection (sorted nearest-to-camera first by `distance / brick_side`, ties coarsest-first)
+    /// across active panes, round-robin starting at `self.next_pane`.
     #[must_use]
     pub(super) fn provisional_nodes(&mut self, cap: usize) -> Vec<Entry> {
         let Some(live) = &self.live else {

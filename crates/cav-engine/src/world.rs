@@ -719,6 +719,15 @@ impl SharedCoarseMemo {
         level: u8,
         key: ChunkKey,
     ) -> Result<Option<Arc<cav_core::voxel::coarse::CoarseBrick>>, String> {
+        Ok(self.get_brick_inner(world, level, key, true)?.brick)
+    }
+
+    fn get_brick_outcome(
+        &self,
+        world: &World,
+        level: u8,
+        key: ChunkKey,
+    ) -> Result<cav_core::voxel::coarse::BuildOutcome, String> {
         self.get_brick_inner(world, level, key, true)
     }
 
@@ -728,19 +737,20 @@ impl SharedCoarseMemo {
         level: u8,
         key: ChunkKey,
         dedupe_in_flight: bool,
-    ) -> Result<Option<Arc<cav_core::voxel::coarse::CoarseBrick>>, String> {
+    ) -> Result<cav_core::voxel::coarse::BuildOutcome, String> {
         if !world.reaches_brick(level, key) {
-            return Ok(None);
+            return Ok(cav_core::voxel::coarse::BuildOutcome { brick: None, exact: true });
         }
         let mut local_cache = cav_core::voxel::coarse::CoarseCache::new();
         if dedupe_in_flight {
             let mut guard = self.inner.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
             loop {
                 if guard.empty_bricks.contains(&(level, key)) {
-                    return Ok(None);
+                    return Ok(cav_core::voxel::coarse::BuildOutcome { brick: None, exact: true });
                 }
                 if let Some(found) = guard.touch_brick((level, key)) {
-                    return Ok(Some(found));
+                    let exact = found.exact;
+                    return Ok(cav_core::voxel::coarse::BuildOutcome { brick: Some(found), exact });
                 }
                 if !guard.in_flight_bricks.contains(&(level, key)) {
                     guard.in_flight_bricks.insert((level, key));
@@ -813,11 +823,11 @@ impl SharedCoarseMemo {
                 inner: cav_sim::world::coarse::CoarseWorld::new(world),
                 memo: self,
             };
-            world.coarse_brick_with_source(&source, level, key, &mut local_cache)
+            world.coarse_brick_with_source_status(&source, level, key, &mut local_cache)
         } else {
-            world.coarse_brick(level, key, &mut local_cache)
+            world.coarse_brick_status(level, key, &mut local_cache)
         };
-        if let Ok(ref val) = built {
+        if let Ok(ref outcome) = built {
             let total = self.max_bytes.load(std::sync::atomic::Ordering::Relaxed);
             let mut guard = self.inner.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
             // Only forward `L1` children built for `level == 2` (`seed_l2_children`), preventing
@@ -830,7 +840,9 @@ impl SharedCoarseMemo {
                     }
                 }
             }
-            guard.store_brick((level, key), val.clone(), total);
+            if outcome.brick.is_some() || outcome.exact {
+                guard.store_brick((level, key), outcome.brick.clone(), total);
+            }
         }
         built
     }
@@ -1583,7 +1595,7 @@ impl Streaming {
         }
 
         if self.use_cut {
-            self.sync_cut_wants(&world, true, false, true);
+            self.sync_cut_wants(&world, true, false, true, true);
         } else {
             let mut wanted = self.non_cut_wants.clone();
             let most = self.caps.resident;
@@ -1673,6 +1685,20 @@ impl Streaming {
         check_gpu: bool,
         keep_settled_ancestors: bool,
         emit_cap_note: bool,
+        allow_defer_provisional: bool,
+    ) {
+        let skip_provisional =
+            allow_defer_provisional && self.background && maker::available() && !maker::can_wait();
+        self.sync_cut_wants_inner(world, check_gpu, keep_settled_ancestors, emit_cap_note, skip_provisional);
+    }
+
+    fn sync_cut_wants_inner(
+        &mut self,
+        world: &World,
+        check_gpu: bool,
+        keep_settled_ancestors: bool,
+        emit_cap_note: bool,
+        skip_provisional: bool,
     ) {
         self.cut_wants_dirty = false;
         self.seen_gpu_readiness = self.cuts.gpu_readiness_stamp();
@@ -1836,7 +1862,11 @@ impl Streaming {
             return;
         }
         let in_flight = self.in_flight();
-        let skip_provisional = self.background && maker::available() && !maker::can_wait();
+        let non_cut_set: HashSet<Want> = if skip_provisional && !self.non_cut_wants.is_empty() {
+            self.non_cut_wants.iter().map(|&(w, _)| w).collect()
+        } else {
+            HashSet::new()
+        };
         self.queue = wanted
             .iter()
             .map(|(w, _)| *w)
@@ -1845,7 +1875,7 @@ impl Streaming {
                     && !self.frame.empty.contains(w)
                     && !self.refused.contains(w)
                     && !in_flight.contains(w)
-                    && !(skip_provisional && w.0 > 0 && !self.cuts.is_known(*w))
+                    && !(skip_provisional && w.0 > 0 && !self.cuts.is_known(*w) && !non_cut_set.contains(w))
             })
             .collect();
         self.keep = keep;
@@ -2010,7 +2040,7 @@ impl Streaming {
         if self.use_cut
             && (self.needs_sync_cut_wants(check_gpu, keep_ancestors) || self.cuts.any_fast_forwarding())
         {
-            self.sync_cut_wants(&world, check_gpu, keep_ancestors, false);
+            self.sync_cut_wants(&world, check_gpu, keep_ancestors, false, !infinite);
         }
         let mut took_cut_bricks = false;
         for (want, brick) in cut_bricks {
@@ -2025,7 +2055,7 @@ impl Streaming {
             }
         }
         if took_cut_bricks && self.use_cut && self.needs_sync_cut_wants(check_gpu, keep_ancestors) {
-            self.sync_cut_wants(&world, check_gpu, keep_ancestors, false);
+            self.sync_cut_wants(&world, check_gpu, keep_ancestors, false, !infinite);
         }
         let changed = took_cut_bricks
             | if use_bg {
@@ -2046,7 +2076,7 @@ impl Streaming {
                 self.cut_dirty = true;
                 self.cut_wants_dirty = true;
                 self.refused.clear();
-                self.sync_cut_wants(&world, check_gpu, keep_ancestors, false);
+                self.sync_cut_wants(&world, check_gpu, keep_ancestors, false, !infinite);
             }
         }
         self.update_memo_budget();
@@ -2084,7 +2114,7 @@ impl Streaming {
         }
         if self.use_cut && took_any && self.needs_sync_cut_wants(check_gpu, keep_ancestors) {
             let before_bytes = self.bytes;
-            self.sync_cut_wants(world, check_gpu, keep_ancestors, false);
+            self.sync_cut_wants(world, check_gpu, keep_ancestors, false, !wait);
             changed |= self.bytes != before_bytes;
         }
         // The cache's notes, when no thread holds it (the frame never waits for a file).
@@ -2298,7 +2328,7 @@ impl Streaming {
                 && self.needs_sync_cut_wants(check_gpu, keep_ancestors)
             {
                 let before_bytes = self.bytes;
-                self.sync_cut_wants(world, check_gpu, keep_ancestors, false);
+                self.sync_cut_wants(world, check_gpu, keep_ancestors, false, !infinite);
                 changed |= self.bytes != before_bytes;
             }
             longest = longest.max(batch_started.elapsed().as_secs_f64() * 1e3);
@@ -2306,7 +2336,7 @@ impl Streaming {
         if self.use_cut {
             if self.needs_sync_cut_wants(check_gpu, keep_ancestors) {
                 let before_bytes = self.bytes;
-                self.sync_cut_wants(world, check_gpu, keep_ancestors, false);
+                self.sync_cut_wants(world, check_gpu, keep_ancestors, false, !infinite);
                 changed |= self.bytes != before_bytes;
             }
         } else {
@@ -3263,7 +3293,7 @@ pub(crate) mod tests {
         assert!(!s.take(hash, &grid, bad_want, Made::Refused("poisoned brick".to_owned())));
         assert!(s.take_notes().is_empty(), "duplicate refusal must not leak notes");
 
-        s.sync_cut_wants(&world_arc, true, false, false);
+        s.sync_cut_wants(&world_arc, true, false, false, false);
         assert!(
             !s.queue.contains(&bad_want),
             "refused want {bad_want:?} must never be re-queued on steady frames"
@@ -4005,5 +4035,53 @@ pub(crate) mod tests {
         }
         assert!(piggybacked_bricks > 0, "L1..L3 cut-error jobs must piggyback visual Bricks");
         assert!(l0_built > 0, "near-camera alpine-valley L0 terrain/forest chunks must load rapidly");
+    }
+
+    #[test]
+    fn non_cut_wants_are_not_starved_when_skip_provisional_is_active() {
+        let mut spec = cut_spec();
+        if let Some(world) = spec.world.as_mut() {
+            world.pieces.push(cav_sim::world::PieceSpec {
+                label: "distant_beacon".into(),
+                material: 0,
+                kind: cav_sim::world::PieceKind::Box { centre: [100.0, 100.0, 0.0], size: [6.0, 6.0, 6.0] },
+            });
+        }
+        let view = view_above([5.0, 5.0, 0.0], 80.0);
+        let views = [view];
+        let contents = [PaneContent::Scene];
+        let non_cut_l1: Want = (1, ChunkKey::new(1, 1, 0));
+        let non_cut_list = [non_cut_l1];
+        let lists = [Some(non_cut_list.as_slice())];
+
+        let mut s = Streaming { use_cut: true, ..Streaming::default() };
+        s.refresh_with(&spec, &views, &contents, &lists);
+        let (_, world) = s.world().expect("world loaded");
+        let world_arc = Arc::clone(world);
+        let prov_cut =
+            s.cuts.provisional_nodes(16).into_iter().find(|w| w.0 > 0).expect("provisional cut node");
+        assert_ne!(prov_cut, non_cut_l1);
+        assert!(!s.cuts.is_known(prov_cut));
+
+        // When `skip_provisional` is true (interactive web frames), provisional cut nodes `w.0 > 0`
+        // wait for background `KIND_CUT_ERROR`, while `non_cut_wants` `level > 0` entries must stay
+        // queued so tower `LodView` / non-cut panes are never starved.
+        s.sync_cut_wants_inner(&world_arc, true, false, false, true);
+        assert!(
+            s.queue.contains(&non_cut_l1),
+            "level > 0 entry in non_cut_wants must NOT be skipped when skip_provisional is true"
+        );
+        assert!(
+            !s.queue.contains(&prov_cut),
+            "provisional cut node must be deferred when skip_provisional is true"
+        );
+
+        // Control (`skip_provisional == false`, matching `settle_step` where `infinite == true`):
+        // provisional cut nodes are NOT deferred.
+        s.sync_cut_wants_inner(&world_arc, true, false, false, false);
+        assert!(
+            s.queue.contains(&prov_cut) && s.queue.contains(&non_cut_l1),
+            "when skip_provisional is false, both provisional cut nodes and non_cut_wants must be queued"
+        );
     }
 }

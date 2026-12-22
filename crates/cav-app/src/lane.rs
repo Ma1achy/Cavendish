@@ -382,80 +382,82 @@ impl Lane {
         retain_unpoisoned(&mut self.queue);
         retain_unpoisoned(&mut self.mesh_queue);
         retain_unpoisoned(&mut self.world_queue);
-        let ready_slots = self.slots.iter().filter(|s| s.ready).count();
-        let mut busy_ready = self.slots.iter().filter(|s| s.ready && s.busy.is_some()).count();
-        let mut idle_slots: Vec<usize> = self
-            .slots
-            .iter()
-            .enumerate()
-            .filter_map(|(i, s)| (s.ready && s.busy.is_none()).then_some(i))
-            .collect();
-        let slot_count = self.slots.len();
-        while !idle_slots.is_empty() {
-            let (kind, job, index) = if let Some(job) = self.queue.pop_front() {
-                busy_ready += 1;
-                (JobKind::Forward, job, idle_slots.remove(0))
-            } else if ready_slots < 2 || busy_ready < ready_slots - 1 {
-                let first_world = self.prefer_world_next;
-                let picked = if first_world {
-                    self.world_queue
-                        .pop_front()
-                        .map(|j| (JobKind::World, j))
-                        .or_else(|| self.mesh_queue.pop_front().map(|j| (JobKind::Mesh, j)))
-                } else {
-                    self.mesh_queue
-                        .pop_front()
-                        .map(|j| (JobKind::Mesh, j))
-                        .or_else(|| self.world_queue.pop_front().map(|j| (JobKind::World, j)))
-                };
-                if let Some((kind, job)) = picked {
+        if !self.queue.is_empty() || !self.mesh_queue.is_empty() || !self.world_queue.is_empty() {
+            let ready_slots = self.slots.iter().filter(|s| s.ready).count();
+            let mut busy_ready = self.slots.iter().filter(|s| s.ready && s.busy.is_some()).count();
+            let mut idle_slots: Vec<usize> = self
+                .slots
+                .iter()
+                .enumerate()
+                .filter_map(|(i, s)| (s.ready && s.busy.is_none()).then_some(i))
+                .collect();
+            let slot_count = self.slots.len();
+            while !idle_slots.is_empty() {
+                let (kind, job, index) = if let Some(job) = self.queue.pop_front() {
                     busy_ready += 1;
-                    self.prefer_world_next = matches!(kind, JobKind::Mesh);
-                    let slot_pos = job
-                        .affinity
-                        .map(|key| (key as usize) % slot_count)
-                        .and_then(|pref| idle_slots.iter().position(|&s| s == pref))
-                        .unwrap_or(0);
-                    (kind, job, idle_slots.remove(slot_pos))
+                    (JobKind::Forward, job, idle_slots.remove(0))
+                } else if ready_slots < 2 || busy_ready < ready_slots - 1 {
+                    let first_world = self.prefer_world_next;
+                    let picked = if first_world {
+                        self.world_queue
+                            .pop_front()
+                            .map(|j| (JobKind::World, j))
+                            .or_else(|| self.mesh_queue.pop_front().map(|j| (JobKind::Mesh, j)))
+                    } else {
+                        self.mesh_queue
+                            .pop_front()
+                            .map(|j| (JobKind::Mesh, j))
+                            .or_else(|| self.world_queue.pop_front().map(|j| (JobKind::World, j)))
+                    };
+                    if let Some((kind, job)) = picked {
+                        busy_ready += 1;
+                        self.prefer_world_next = matches!(kind, JobKind::Mesh);
+                        let slot_pos = job
+                            .affinity
+                            .map(|key| (key as usize) % slot_count)
+                            .and_then(|pref| idle_slots.iter().position(|&s| s == pref))
+                            .unwrap_or(0);
+                        (kind, job, idle_slots.remove(slot_pos))
+                    } else {
+                        break;
+                    }
                 } else {
                     break;
-                }
-            } else {
-                break;
-            };
-            let QueuedJob { ticket, request, .. } = job;
-            let slot = &mut self.slots[index];
-            slot.busy = Some((ticket, kind, fingerprint(&request)));
-            let (assets, world_hash) = match kind {
-                JobKind::Forward => {
-                    let assets: Vec<String> = cav_engine::forward::wire::needs(&request)
-                        .into_iter()
-                        .filter(|hash| !slot.holds.contains(hash) && held(hash))
-                        .collect();
-                    slot.holds.extend(assets.iter().cloned());
-                    (assets, None)
-                }
-                JobKind::World => {
-                    let world_hash = cav_engine::world::wire::needs_world(&request).filter(|hash| {
-                        if let Some(pos) = slot.worlds.iter().position(|h| h == hash) {
-                            let hit = slot.worlds.remove(pos).expect("valid index");
-                            slot.worlds.push_back(hit);
-                            false
-                        } else if has_world(*hash) {
-                            while slot.worlds.len() >= MAX_SLOT_WORLDS {
-                                slot.worlds.pop_front();
+                };
+                let QueuedJob { ticket, request, .. } = job;
+                let slot = &mut self.slots[index];
+                slot.busy = Some((ticket, kind, fingerprint(&request)));
+                let (assets, world_hash) = match kind {
+                    JobKind::Forward => {
+                        let assets: Vec<String> = cav_engine::forward::wire::needs(&request)
+                            .into_iter()
+                            .filter(|hash| !slot.holds.contains(hash) && held(hash))
+                            .collect();
+                        slot.holds.extend(assets.iter().cloned());
+                        (assets, None)
+                    }
+                    JobKind::World => {
+                        let world_hash = cav_engine::world::wire::needs_world(&request).filter(|hash| {
+                            if let Some(pos) = slot.worlds.iter().position(|h| h == hash) {
+                                let hit = slot.worlds.remove(pos).expect("valid index");
+                                slot.worlds.push_back(hit);
+                                false
+                            } else if has_world(*hash) {
+                                while slot.worlds.len() >= MAX_SLOT_WORLDS {
+                                    slot.worlds.pop_front();
+                                }
+                                slot.worlds.push_back(*hash);
+                                true
+                            } else {
+                                false
                             }
-                            slot.worlds.push_back(*hash);
-                            true
-                        } else {
-                            false
-                        }
-                    });
-                    (Vec::new(), world_hash)
-                }
-                JobKind::Mesh => (Vec::new(), None),
-            };
-            actions.push(Action::Post { slot: index, ticket, kind, request, assets, world_hash });
+                        });
+                        (Vec::new(), world_hash)
+                    }
+                    JobKind::Mesh => (Vec::new(), None),
+                };
+                actions.push(Action::Post { slot: index, ticket, kind, request, assets, world_hash });
+            }
         }
         // Every slot empty for good after a worker died in a job: no worker will come and the
         // page may not run jobs itself, so every waiting job is answered with nothing. (Workers

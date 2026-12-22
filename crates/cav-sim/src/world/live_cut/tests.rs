@@ -331,3 +331,80 @@ fn cut_tree_propagates_ancestor_emptiness_to_handover_and_direct_only_control_st
         "control: direct-key-only CutTree must fail 2:1 crowded/adopt against phantom upper bricks (unbalanced={ctrl_unbalanced}, adopted={ctrl_adopted})"
     );
 }
+
+#[test]
+fn thin_one_voxel_mast_in_l4_brick_is_never_pruned_as_empty_and_refines_close_up() {
+    use crate::world::coarse::CoarseWorld;
+    use cav_core::voxel::coarse::CoarseSource;
+
+    let spec = WorldSpec {
+        pitch: 1.0,
+        supersample: 1,
+        origin: [0.0; 3],
+        materials: vec![MaterialSpec::plain("steel", 7800.0, "#8899aa")],
+        pieces: vec![PieceSpec {
+            label: "thin_mast".into(),
+            material: 0,
+            // 1-voxel-wide mast at (4.0, 32.0) spanning z=[0, 512) straddling y=32 chunk boundary:
+            // touches 32 L0 chunks (> L4 exact budget 16) and sits strictly between cap=4 sample
+            // midpoints (x: 2, 6; y: 30, 34).
+            kind: PieceKind::Box { centre: [4.0, 32.0, 256.0], size: [1.0, 1.0, 512.0] },
+        }],
+        stream: Default::default(),
+        read: Default::default(),
+        lod: Default::default(),
+        base: Default::default(),
+        hills_frame: [0.0; 2],
+        recipe: None,
+        prefabs: Default::default(),
+        instances: Vec::new(),
+    };
+    let world = Arc::new(World::new(&spec));
+    let l4_key = ChunkKey::new(0, 0, 0);
+    assert!(world.reaches_brick(4, l4_key));
+    assert!(
+        CoarseWorld::new(&world).sample(4, l4_key).is_none(),
+        "control: coarse L4 sample misses the 1-voxel mast between sample midpoints"
+    );
+
+    // Must not be marked empty in WorldCut or LiveCut / CutTree.
+    let world_cut = WorldCut::new(&world).expect("world cut");
+    let wc_info = world_cut.info(4, l4_key);
+    assert!(!wc_info.empty && wc_info.error > 0, "WorldCut must not mark L4 thin mast empty");
+
+    let live = LiveCut::new(Arc::clone(&world)).expect("live cut");
+    let far_view =
+        View::perspective(&world.grid, Vec3::new(4.0, 32.0, 20_000.0), 1080.0, 45.0, 16.0 / 9.0, 1.0);
+    let _far_run = live.cut(&far_view, None, CutOptions::default(), &CutState::default(), 64);
+    let tree = live.tree();
+    assert!(!tree.info(4, l4_key).empty, "CutTree must NEVER mark L4 thin mast subtree empty");
+    assert!(!tree.info(0, ChunkKey::new(0, 1, 8)).empty, "L0 mast chunk must remain non-empty");
+
+    // Approaching the mast must split L4 into exact finer children that keep the mast visible.
+    let near_view =
+        View::perspective(&world.grid, Vec3::new(4.0, 16.0, 256.0), 1080.0, 45.0, 16.0 / 9.0, 1.0);
+    let mut state = CutState::default();
+    let mut near_run;
+    loop {
+        near_run = live.cut(&near_view, None, CutOptions::default(), &state, 64);
+        if near_run.provisional == 0 {
+            break;
+        }
+        state = near_run.cut.state();
+    }
+    let mast_pos = Vec3::new(4.0, 32.0, 256.0);
+    assert!(
+        near_run.cut.drawn.iter().any(|&(lvl, k)| {
+            let b = world.grid.brick_box(lvl, k);
+            lvl < 4
+                && b.lo.x <= mast_pos.x
+                && mast_pos.x <= b.hi.x
+                && b.lo.y <= mast_pos.y
+                && mast_pos.y <= b.hi.y
+                && b.lo.z <= mast_pos.z
+                && mast_pos.z <= b.hi.z
+        }),
+        "near camera must refine past L4 and keep mast chunks/bricks drawn: {:?}",
+        near_run.cut.drawn
+    );
+}

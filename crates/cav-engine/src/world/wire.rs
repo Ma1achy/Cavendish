@@ -637,9 +637,10 @@ fn eval_cut_error(
     if level == 0 {
         return Ok((NodeInfo { empty: false, error: 0, cost: 1 }, 0, 0, None));
     }
-    let opt = memo.get_brick(world, level, key)?;
-    let (info, geom, app) = LiveCut::node_error_from_brick(&world.grid, opt.as_deref());
-    let brick = if let (Some(min_lvl), Some(cb)) = (surface_min_level, opt.as_deref())
+    let outcome = memo.get_brick_outcome(world, level, key)?;
+    let (info, geom, app) =
+        LiveCut::node_error_from_parts(&world.grid, level, outcome.brick.as_deref(), outcome.exact);
+    let brick = if let (Some(min_lvl), Some(cb)) = (surface_min_level, outcome.brick.as_deref())
         && level < min_lvl
     {
         Some(cb.to_brick().unwrap_or_else(|| Brick::empty(level, key)))
@@ -748,7 +749,12 @@ pub fn decode_cut_error_with_brick_answer(bytes: &[u8]) -> Result<CutErrorWithBr
             let (info, geom, app) = read_cut_info(&mut r)?;
             let brick = match r.byte()? {
                 0 => None,
-                1 => Some(r.brick()?),
+                1 => {
+                    if info.empty {
+                        return Err("empty cut-error node cannot carry a brick".to_owned());
+                    }
+                    Some(r.brick()?)
+                }
                 other => return Err(format!("invalid cut-error brick flag {other}")),
             };
             Ok((info, geom, app, brick))
@@ -1131,7 +1137,8 @@ mod tests {
         // to their shared L2 ancestor.
         let l1_req = cut_error_with_brick_request(hash, 4, (1, ChunkKey::new(0, 0, 0)));
         assert_eq!(needs_world(&l1_req), Some(hash));
-        let l1_ans = decode_cut_error_with_brick_answer(&serve(&l1_req)).unwrap().unwrap();
+        let l1_bytes = serve(&l1_req);
+        let l1_ans = decode_cut_error_with_brick_answer(&l1_bytes).unwrap().unwrap();
         assert!(!l1_ans.0.empty);
         assert!(l1_ans.3.is_some(), "L1 < surface_min_level=4 must piggyback visual Brick");
         let l4_req = cut_error_with_brick_request(hash, 4, (4, ChunkKey::new(0, 0, 0)));
@@ -1141,6 +1148,49 @@ mod tests {
             request_affinity(&make_request(hash, true, 4, (0, ChunkKey::new(3, 2, 1)))),
             request_affinity(&cut_error_with_brick_request(hash, 4, (2, ChunkKey::new(0, 0, 0)))),
         );
+
+        // Hostile / malformed `KIND_CUT_ERROR_WITH_BRICK` validation.
+        assert!(decode_cut_error_with_brick_answer(&[]).is_err());
+        assert!(decode_cut_error_with_brick_answer(&[KIND_CUT_ERROR, CUT_ERR, 0, 0, 0, 0]).is_err());
+        assert!(decode_cut_error_with_brick_answer(&[KIND_CUT_ERROR_WITH_BRICK, 99]).is_err());
+        assert!(decode_cut_error_with_brick_answer(&[KIND_CUT_ERROR_WITH_BRICK, CUT_OK, 0]).is_err());
+        assert!(decode_cut_error_with_brick_answer(&[KIND_CUT_ERROR_WITH_BRICK, CUT_OK, 2, 0]).is_err());
+        let mut bad_flag = encode_cut_with_brick_ok(NodeInfo { empty: false, error: 0, cost: 1 }, 0, 0, None);
+        *bad_flag.last_mut().unwrap() = 2;
+        assert!(decode_cut_error_with_brick_answer(&bad_flag).is_err());
+        let bad_empty_brick = encode_cut_with_brick_ok(
+            NodeInfo { empty: true, error: 0, cost: 0 },
+            0,
+            0,
+            Some(&Brick::empty(1, ChunkKey::new(0, 0, 0))),
+        );
+        assert!(decode_cut_error_with_brick_answer(&bad_empty_brick).is_err());
+        let mut l1_trailing = l1_bytes;
+        l1_trailing.push(0);
+        assert!(decode_cut_error_with_brick_answer(&l1_trailing).is_err());
+        let mut bad_brick_req = cut_error_with_brick_request(hash, 4, (99, ChunkKey::new(0, 0, 0)));
+        assert!(decode_cut_error_with_brick_answer(&serve(&bad_brick_req)).unwrap().is_err());
+        bad_brick_req.push(1);
+        assert!(decode_cut_error_with_brick_answer(&serve(&bad_brick_req)).unwrap().is_err());
+
+        // Over-budget L4 sampled miss on a non-empty thin 1-voxel mast must NOT produce `empty: true`.
+        let mut mast_spec = world_spec.clone();
+        mast_spec.pitch = 1.0;
+        mast_spec.pieces = vec![cav_sim::world::PieceSpec {
+            label: "thin_mast".into(),
+            material: 0,
+            kind: PieceKind::Box { centre: [4.0, 32.0, 256.0], size: [1.0, 1.0, 512.0] },
+        }];
+        let mast_hash = mast_spec.hash();
+        let mast_json = serde_json::to_vec(&mast_spec).unwrap();
+        let mast_req = with_world(
+            &cut_error_with_brick_request(mast_hash, 4, (4, ChunkKey::new(0, 0, 0))),
+            mast_hash,
+            &mast_json,
+        );
+        let mast_ans = decode_cut_error_with_brick_answer(&serve(&mast_req)).unwrap().unwrap();
+        assert!(!mast_ans.0.empty, "L4 thin mast must never be marked empty on wire");
+        assert!(mast_ans.0.error > 0 && mast_ans.0.cost == 1);
     }
 
     #[test]

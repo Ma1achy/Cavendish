@@ -3110,37 +3110,56 @@ mod cache_tests {
             }
         }
 
+        let ctx = crate::headless::context();
+        let run_plain_frame = |shell: &mut Shell, surface: &mut BusySurface, clock: &mut f64| {
+            *clock += cav_plot::headless::FRAME_DT;
+            let raw = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 600.0))),
+                time: Some(*clock),
+                predicted_dt: cav_plot::headless::FRAME_DT as f32,
+                focused: true,
+                events: Vec::new(),
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(raw, |ui| shell.ui(ui, surface));
+            out.textures_delta.clear();
+            out
+        };
+
         let mut shell = Shell::new();
-        shell.engine.hold_workers(true);
         shell.engine.set_background_streaming(false);
         shell.run("load point").expect("load point");
-        let ctx = crate::headless::context();
+        // Let the lightweight `point` forward signal and initial egui layout/animations settle.
+        for _ in 0..100 {
+            shell.engine.poll();
+            if shell.engine.signal().0 != cav_engine::SignalState::Stale
+                && shell.reading().state != cav_engine::Standing::Stale
+            {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
         let mut clock = 0.0;
         let mut surface = BusySurface { busy: false };
 
-        // Wait for forward signal to settle or run warm-up frames.
-        for _ in 0..4 {
-            let _ = crate::headless::run_frames(
-                &ctx,
-                &mut shell,
-                &mut surface,
-                [800, 600],
-                &mut clock,
-                vec![Vec::new()],
-            );
+        for _ in 0..90 {
+            let _ = run_plain_frame(&mut shell, &mut surface, &mut clock);
         }
+
+        // Settled idle frame must not spin immediate repaints when streaming is idle and surface is free.
+        assert_eq!(shell.engine.streaming().pending(), 0, "point must be settled with no pending stream");
+        let out_idle = run_plain_frame(&mut shell, &mut surface, &mut clock);
+        let delay_idle = out_idle.viewport_output[&egui::ViewportId::ROOT].repaint_delay;
+        assert!(
+            delay_idle > Duration::ZERO,
+            "idle frame with pending == 0 && !surface.busy() must not spin, got {delay_idle:?} causes={:?}",
+            ctx.repaint_causes()
+        );
 
         // When surface is busy (meshing/uploading), repaint must be immediate (`Duration::ZERO`),
         // NOT delayed by a 16 ms timer that misses browser 60 Hz vsync.
         surface.busy = true;
-        let out_busy = crate::headless::run_frames(
-            &ctx,
-            &mut shell,
-            &mut surface,
-            [800, 600],
-            &mut clock,
-            vec![Vec::new()],
-        );
+        let out_busy = run_plain_frame(&mut shell, &mut surface, &mut clock);
         let delay_busy = out_busy.viewport_output[&egui::ViewportId::ROOT].repaint_delay;
         assert_eq!(
             delay_busy,
@@ -3150,17 +3169,11 @@ mod cache_tests {
 
         // When streaming has pending items, repaint must also be immediate (`Duration::ZERO`).
         surface.busy = false;
+        shell.engine.hold_workers(true);
         shell.engine.set_background_streaming(true);
         shell.run("load town").expect("load town");
         assert!(shell.engine.streaming().pending() > 0, "town must start with pending streaming items");
-        let out_stream = crate::headless::run_frames(
-            &ctx,
-            &mut shell,
-            &mut surface,
-            [800, 600],
-            &mut clock,
-            vec![Vec::new()],
-        );
+        let out_stream = run_plain_frame(&mut shell, &mut surface, &mut clock);
         let delay_stream = out_stream.viewport_output[&egui::ViewportId::ROOT].repaint_delay;
         assert_eq!(
             delay_stream,
