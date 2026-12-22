@@ -2137,7 +2137,7 @@ fn restrict_siblings(child_vals: &[f64], child_vf: Option<&[f64]>, control: Octr
 }
 
 /// Solves 3x3 weighted normal equations `(sum w d d^T) g = sum w d df` via partial pivoting.
-fn solve_linear_gradient(samples: &[(Vec3, f64)]) -> Vec3 {
+pub(super) fn solve_linear_gradient(samples: &[(Vec3, f64)]) -> Vec3 {
     let mut a = [[0.0_f64; 3]; 3];
     let mut b = [0.0_f64; 3];
     for &(d, df) in samples {
