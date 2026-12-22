@@ -2126,6 +2126,94 @@ fn cut_tau_px_defaults_to_one_pixel_and_honours_controls() {
     }
 }
 
+#[test]
+fn sway_cache_and_world_hash_are_bit_identical() {
+    use cav_core::time::Time;
+
+    for scene_name in ["alpine-valley", "town"] {
+        let scene = crate::load(scene_name).expect(scene_name);
+        let w = scene.world.as_ref().expect("world");
+        let ref_text = {
+            let densities: Vec<u64> = w.materials.iter().map(|m| m.density.to_bits()).collect();
+            let frame = (w.hills_frame != [0.0; 2]).then_some(w.hills_frame);
+            if w.prefabs.is_empty() && w.instances.is_empty() {
+                match (&w.recipe, frame) {
+                    (None, None) => {
+                        serde_json::to_string(&(w.pitch, w.supersample, w.origin, densities, &w.pieces))
+                    }
+                    (Some(r), None) => serde_json::to_string(&(
+                        w.pitch,
+                        w.supersample,
+                        w.origin,
+                        densities,
+                        &w.pieces,
+                        r.recipe().to_bytes(),
+                    )),
+                    (None, Some(f)) => {
+                        serde_json::to_string(&(w.pitch, w.supersample, w.origin, densities, &w.pieces, f))
+                    }
+                    (Some(r), Some(f)) => serde_json::to_string(&(
+                        w.pitch,
+                        w.supersample,
+                        w.origin,
+                        densities,
+                        &w.pieces,
+                        r.recipe().to_bytes(),
+                        f,
+                    )),
+                }
+            } else {
+                let mat_labels: Vec<&str> = w.materials.iter().map(|m| m.label.as_str()).collect();
+                let resolved_prefabs: std::collections::BTreeMap<&str, super::PrefabSpec> = w
+                    .instances
+                    .iter()
+                    .filter_map(|inst| {
+                        super::prefab::load_prefab(&inst.prefab, &w.prefabs)
+                            .ok()
+                            .map(|spec| (inst.prefab.as_str(), spec))
+                    })
+                    .collect();
+                let recipe_bytes = w.recipe.as_ref().map(|r| r.recipe().to_bytes());
+                serde_json::to_string(&(
+                    w.pitch,
+                    w.supersample,
+                    w.origin,
+                    densities,
+                    mat_labels,
+                    &w.pieces,
+                    recipe_bytes,
+                    frame,
+                    &w.prefabs,
+                    resolved_prefabs,
+                    &w.instances,
+                ))
+            }
+            .unwrap()
+        };
+        let expected_hash = ref_text
+            .bytes()
+            .fold(0xcbf2_9ce4_8422_2325u64, |h, b| (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3));
+        assert_eq!(
+            w.hash(),
+            expected_hash,
+            "{scene_name}: streaming FnvWriter hash must match String JSON hash"
+        );
+    }
+
+    let alpine = crate::load("alpine-valley").expect("alpine-valley");
+    let rig = alpine.bodies.iter().find_map(|b| b.rig.as_ref()).expect("alpine swaying tree rig");
+    let c1 = rig.compiled().expect("first compiled");
+    let c2 = rig.compiled().expect("cached compiled");
+    let t = Time::from_seconds(1.25);
+    for (p1, p2) in c1.transforms(t).into_iter().zip(c2.transforms(t)) {
+        assert_eq!(p1.position.to_array().map(f64::to_bits), p2.position.to_array().map(f64::to_bits));
+        assert_eq!(
+            [p1.rotation.x, p1.rotation.y, p1.rotation.z, p1.rotation.w].map(f64::to_bits),
+            [p2.rotation.x, p2.rotation.y, p2.rotation.z, p2.rotation.w].map(f64::to_bits),
+        );
+    }
+}
+
 fn fnv1a_bytes(h: &mut u64, bytes: &[u8]) {
     const PRIME: u64 = 0x0100_0000_01b3;
     for &b in bytes {

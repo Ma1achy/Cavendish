@@ -39,6 +39,8 @@ pub enum JobKind {
     Forward,
     /// World chunk/brick/surface or auto-light emitter-tree job (`cav_engine::world::wire`).
     World,
+    /// Voxel chunk/brick greedy+AO+sway meshing job (`cav_render::world::mesh_wire`).
+    Mesh,
 }
 /// How long a job may wait with no worker ready before the page runs it itself, milliseconds.
 pub const READY_WITHIN_MS: f64 = 15_000.0;
@@ -132,6 +134,8 @@ pub struct Lane {
     queue: VecDeque<(u64, f64, Vec<u8>)>,
     /// Waiting world streaming / auto-light jobs: ticket, when it was sent, its request.
     world_queue: VecDeque<(u64, f64, Vec<u8>)>,
+    /// Waiting chunk/brick meshing jobs: ticket, when it was sent, its request.
+    mesh_queue: VecDeque<(u64, f64, Vec<u8>)>,
     answers: HashMap<u64, Vec<u8>>,
     cancelled: std::collections::HashSet<u64>,
     next_ticket: u64,
@@ -144,6 +148,8 @@ pub struct Lane {
     died_in_job: bool,
     /// Whether the lane has said that every slot is empty.
     said_empty: bool,
+    /// Alternates background worker priority between `World` and `Mesh` so neither starves.
+    prefer_world_next: bool,
 }
 
 /// A request's fingerprint, to know it again.
@@ -169,6 +175,7 @@ impl Lane {
             slots: vec![Slot::default(); count],
             queue: VecDeque::new(),
             world_queue: VecDeque::new(),
+            mesh_queue: VecDeque::new(),
             answers: HashMap::new(),
             cancelled: std::collections::HashSet::new(),
             next_ticket: 0,
@@ -177,6 +184,7 @@ impl Lane {
             poisoned: std::collections::HashSet::new(),
             died_in_job: false,
             said_empty: false,
+            prefer_world_next: true,
         };
         (lane, (0..count).map(Action::Spawn).collect())
     }
@@ -194,7 +202,7 @@ impl Lane {
             workers: self.slots.len(),
             active_workers: self.slots.iter().filter(|s| s.ready && !s.dead).count(),
             in_flight_jobs: self.slots.iter().filter(|s| s.busy.is_some()).count(),
-            queued_jobs: self.queue.len() + self.world_queue.len(),
+            queued_jobs: self.queue.len() + self.world_queue.len() + self.mesh_queue.len(),
             completed_jobs: self.completed_jobs,
         }
     }
@@ -210,6 +218,7 @@ impl Lane {
         match kind {
             JobKind::Forward => self.queue.push_back((self.next_ticket, now, request)),
             JobKind::World => self.world_queue.push_back((self.next_ticket, now, request)),
+            JobKind::Mesh => self.mesh_queue.push_back((self.next_ticket, now, request)),
         }
         self.next_ticket
     }
@@ -219,6 +228,7 @@ impl Lane {
         self.answers.remove(&ticket);
         self.queue.retain(|(t, _, _)| *t != ticket);
         self.world_queue.retain(|(t, _, _)| *t != ticket);
+        self.mesh_queue.retain(|(t, _, _)| *t != ticket);
         if self.slots.iter().any(|s| s.busy.is_some_and(|(t, _, _)| t == ticket)) {
             self.cancelled.insert(ticket);
         }
@@ -294,6 +304,10 @@ impl Lane {
                 "The world streaming worker {slot} failed ({why}): {what}; {then}. Chunks or lighting \
                  may stay stale; panning or reloading asks for them again."
             ),
+            Some(JobKind::Mesh) => format!(
+                "The world meshing worker {slot} failed ({why}): {what}; {then}. Some chunks may stay \
+                 unmeshed until edited or reloaded."
+            ),
             _ => format!(
                 "The forward stage's worker {slot} failed ({why}): {what}; {then}. That scene's numbers \
                  stay stale; an edit asks for them again."
@@ -345,21 +359,37 @@ impl Lane {
             });
         };
         retain_unpoisoned(&mut self.queue);
+        retain_unpoisoned(&mut self.mesh_queue);
         retain_unpoisoned(&mut self.world_queue);
         let ready_slots = self.slots.iter().filter(|s| s.ready).count();
-        let mut world_in_flight =
-            self.slots.iter().filter(|s| s.busy.is_some_and(|(_, k, _)| k == JobKind::World)).count();
+        let mut busy_ready = self.slots.iter().filter(|s| s.ready && s.busy.is_some()).count();
         for (index, slot) in self.slots.iter_mut().enumerate() {
             if !slot.ready || slot.busy.is_some() {
                 continue;
             }
             let (kind, ticket, request) = if let Some((t, _, r)) = self.queue.pop_front() {
+                busy_ready += 1;
                 (JobKind::Forward, t, r)
-            } else if (ready_slots < 2 || world_in_flight < ready_slots - 1)
-                && let Some((t, _, r)) = self.world_queue.pop_front()
-            {
-                world_in_flight += 1;
-                (JobKind::World, t, r)
+            } else if ready_slots < 2 || busy_ready < ready_slots - 1 {
+                let first_world = self.prefer_world_next;
+                let picked = if first_world {
+                    self.world_queue
+                        .pop_front()
+                        .map(|(t, _, r)| (JobKind::World, t, r))
+                        .or_else(|| self.mesh_queue.pop_front().map(|(t, _, r)| (JobKind::Mesh, t, r)))
+                } else {
+                    self.mesh_queue
+                        .pop_front()
+                        .map(|(t, _, r)| (JobKind::Mesh, t, r))
+                        .or_else(|| self.world_queue.pop_front().map(|(t, _, r)| (JobKind::World, t, r)))
+                };
+                if let Some((kind, t, r)) = picked {
+                    busy_ready += 1;
+                    self.prefer_world_next = matches!(kind, JobKind::Mesh);
+                    (kind, t, r)
+                } else {
+                    break;
+                }
             } else {
                 break;
             };
@@ -391,6 +421,7 @@ impl Lane {
                     });
                     (Vec::new(), world_hash)
                 }
+                JobKind::Mesh => (Vec::new(), None),
             };
             actions.push(Action::Post { slot: index, ticket, kind, request, assets, world_hash });
         }
@@ -398,7 +429,9 @@ impl Lane {
         // page may not run jobs itself, so every waiting job is answered with nothing. (Workers
         // that never loaded leave the page's own fallback below: S4's third review, K1.)
         if self.died_in_job && self.slots.iter().all(|s| s.dead) {
-            if (!self.queue.is_empty() || !self.world_queue.is_empty()) && !self.said_empty {
+            if (!self.queue.is_empty() || !self.mesh_queue.is_empty() || !self.world_queue.is_empty())
+                && !self.said_empty
+            {
                 self.said_empty = true;
                 actions.push(Action::Say(
                     "Every forward worker has failed: the scene's numbers are not computed in this page. Reload \
@@ -406,21 +439,25 @@ impl Lane {
                         .into(),
                 ));
             }
-            for (ticket, _, _) in self.queue.drain(..).chain(self.world_queue.drain(..)) {
+            for (ticket, _, _) in
+                self.queue.drain(..).chain(self.mesh_queue.drain(..)).chain(self.world_queue.drain(..))
+            {
                 self.answers.insert(ticket, Vec::new());
             }
             return actions;
         }
         let none_ready = self.slots.iter().all(|s| !s.ready);
-        let oldest_since = match (self.queue.front(), self.world_queue.front()) {
-            (Some((_, a, _)), Some((_, b, _))) => Some(a.min(*b)),
-            (Some((_, a, _)), None) | (None, Some((_, a, _))) => Some(*a),
-            (None, None) => None,
-        };
+        let oldest_since = [self.queue.front(), self.mesh_queue.front(), self.world_queue.front()]
+            .into_iter()
+            .flatten()
+            .map(|(_, at, _)| *at)
+            .min_by(f64::total_cmp);
         let waited = oldest_since.is_some_and(|since| now - since >= READY_WITHIN_MS);
         if none_ready && waited && !self.died_in_job && now >= self.local_after {
             let (kind, ticket, request) = if let Some((t, _, r)) = self.queue.pop_front() {
                 (JobKind::Forward, t, r)
+            } else if let Some((t, _, r)) = self.mesh_queue.pop_front() {
+                (JobKind::Mesh, t, r)
             } else {
                 let (t, _, r) = self.world_queue.pop_front().expect("a job waits");
                 (JobKind::World, t, r)
@@ -473,6 +510,7 @@ impl Lane {
         match kind {
             JobKind::Forward => self.queue.push_front((ticket, now, request)),
             JobKind::World => self.world_queue.push_front((ticket, now, request)),
+            JobKind::Mesh => self.mesh_queue.push_front((ticket, now, request)),
         }
         self.failed(slot, "a job could not be posted to it", now)
     }
@@ -942,6 +980,86 @@ mod tests {
         let failed_world = lane.failed(0, "worker trap", 7.0);
         let Action::Say(msg) = &failed_world[1] else { panic!("{failed_world:?}") };
         assert!(msg.contains("world streaming worker"), "{msg}");
+        assert!(msg.contains("the job it was computing is dropped"), "{msg}");
+    }
+
+    #[test]
+    fn mesh_jobs_respect_forward_priority_and_reserve_slot() {
+        let (mut lane, _) = Lane::with_workers(4);
+        for slot in 0..4 {
+            lane.ready(slot);
+        }
+        // Queue world, mesh, and forward jobs together:
+        // Forward takes priority, then World and Mesh alternate fairly while reserving 1 slot for Forward.
+        let w0 = lane.send_kind(JobKind::World, vec![10], 0.0);
+        let m0 = lane.send_kind(JobKind::Mesh, vec![20], 0.0);
+        let m1 = lane.send_kind(JobKind::Mesh, vec![21], 0.0);
+        let m2 = lane.send_kind(JobKind::Mesh, vec![22], 0.0);
+        let fwd = lane.send(vec![1], 0.0);
+        let actions = lane.pump(0.0, &any, &any_world);
+        assert_eq!(actions.len(), 3, "1 Forward + 2 bg jobs (slot 3 reserved for urgent Forward)");
+        assert!(matches!(
+            actions[0],
+            Action::Post { slot: 0, kind: JobKind::Forward, ticket, world_hash: None, .. } if ticket == fwd
+        ));
+        assert!(matches!(
+            actions[1],
+            Action::Post { slot: 1, kind: JobKind::World, ticket, world_hash: None, .. } if ticket == w0
+        ));
+        assert!(matches!(
+            actions[2],
+            Action::Post { slot: 2, kind: JobKind::Mesh, ticket, world_hash: None, .. } if ticket == m0
+        ));
+
+        // Urgent Forward job claims reserved slot 3 immediately.
+        let urgent = lane.send(vec![2], 1.0);
+        let next = lane.pump(1.0, &any, &any_world);
+        assert!(matches!(
+            next[..],
+            [Action::Post { slot: 3, kind: JobKind::Forward, ticket, .. }] if ticket == urgent
+        ));
+
+        // Cancelling a queued Mesh job drops it before dispatch; once slot 0 (`fwd`) and slot 2
+        // (`m0`) finish, slot 0 takes `m1` while slot 2 stays reserved for urgent `Forward`.
+        lane.cancel(m2);
+        lane.answered(0, fwd, vec![]);
+        lane.answered(2, m0, vec![99]);
+        assert_eq!(lane.take(m0), Some(vec![99]));
+        let after_cancel = lane.pump(2.0, &any, &any_world);
+        assert!(matches!(
+            after_cancel[..],
+            [Action::Post { slot: 0, kind: JobKind::Mesh, ticket, .. }] if ticket == m1
+        ));
+
+        // Neither World nor Mesh can starve under heavy backlog of the other.
+        lane.answered(1, w0, vec![]);
+        lane.answered(3, urgent, vec![]);
+        let heavy_mesh_0 = lane.send_kind(JobKind::Mesh, vec![30], 3.0);
+        let heavy_mesh_1 = lane.send_kind(JobKind::Mesh, vec![31], 3.0);
+        let heavy_mesh_2 = lane.send_kind(JobKind::Mesh, vec![32], 3.0);
+        let world_under_load = lane.send_kind(JobKind::World, vec![40], 3.0);
+        let world_under_load_2 = lane.send_kind(JobKind::World, vec![41], 3.0);
+        let balanced = lane.pump(3.0, &any, &any_world);
+        let world_dispatched =
+            balanced.iter().filter(|a| matches!(a, Action::Post { kind: JobKind::World, .. })).count();
+        let mesh_dispatched =
+            balanced.iter().filter(|a| matches!(a, Action::Post { kind: JobKind::Mesh, .. })).count();
+        assert!(world_dispatched >= 1 && mesh_dispatched >= 1, "{balanced:?}");
+        for (slot, t) in [
+            (1, heavy_mesh_0),
+            (3, heavy_mesh_1),
+            (1, heavy_mesh_2),
+            (2, world_under_load),
+            (3, world_under_load_2),
+        ] {
+            let _ = (slot, t);
+        }
+
+        // Worker failure during a Mesh job emits meshing wording and drops the job cleanly.
+        let failed_mesh = lane.failed(0, "oom", 4.0);
+        assert_eq!(lane.take(m1), Some(Vec::new()));
+        let Action::Say(msg) = &failed_mesh[1] else { panic!("{failed_mesh:?}") };
+        assert!(msg.contains("world meshing worker"), "{msg}");
         assert!(msg.contains("the job it was computing is dropped"), "{msg}");
     }
 

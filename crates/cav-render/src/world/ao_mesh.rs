@@ -24,6 +24,7 @@ use std::cell::RefCell;
 
 use cav_core::voxel::world::{CHUNK_CELLS, CHUNK_SIDE, ChunkCells, cell_index};
 
+use super::mesh_wire::NeighbourSkirt;
 use super::{Mesh, emit_quad, facing_layer, is_solid_chunk, transpose32};
 use crate::ao;
 
@@ -129,6 +130,8 @@ struct AoScratch {
     occ: Box<[[u64; PAD]; PAD]>,
     /// Lazily transposed occupancy for `±x` (`axis == 0`) faces: `occ_x[x + 1][z + 1]` holds bit `y + 1`.
     occ_x: Box<[[u64; PAD]; PAD]>,
+    /// Lazily transposed occupancy for `±y` (`axis == 1`) faces: `occ_y[y + 1][x + 1]` holds bit `z + 1`.
+    occ_y: Box<[[u64; PAD]; PAD]>,
     /// Exposed cells for the active face (`exposed[z][y]` has bit `x` set).
     exposed: Box<[[u32; 32]; 32]>,
     /// Transposed exposed cells per `z`-layer for `±x` faces (`exposed_t[z][x]` has bit `y` set).
@@ -143,6 +146,7 @@ impl AoScratch {
             padded: vec![0u8; PAD * PAD * PAD].into_boxed_slice().try_into().expect("PAD^3"),
             occ: vec![[0u64; PAD]; PAD].into_boxed_slice().try_into().expect("PAD rows"),
             occ_x: vec![[0u64; PAD]; PAD].into_boxed_slice().try_into().expect("PAD rows"),
+            occ_y: vec![[0u64; PAD]; PAD].into_boxed_slice().try_into().expect("PAD rows"),
             exposed: vec![[0u32; 32]; 32].into_boxed_slice().try_into().expect("32 rows"),
             exposed_t: vec![[0u32; 32]; 32].into_boxed_slice().try_into().expect("32 rows"),
             grids: vec![[0u32; 32]; 32].into_boxed_slice().try_into().expect("32 slice rows"),
@@ -204,6 +208,19 @@ pub fn greedy_mesh_chunk_ao_with_sway_into(
     out: &mut Mesh,
     sway_out: &mut Vec<u8>,
 ) {
+    let skirts = std::array::from_fn(|face| NeighbourSkirt::from_cells(neighbours[face], face, &[], false));
+    greedy_mesh_chunk_ao_with_sway_skirts_into(cells, &skirts, slot, sway_grid, out, sway_out);
+}
+
+/// [`greedy_mesh_chunk_ao_with_sway_into`] using pre-extracted 1-voxel [`NeighbourSkirt`]s.
+pub(crate) fn greedy_mesh_chunk_ao_with_sway_skirts_into(
+    cells: &ChunkCells,
+    skirts: &[NeighbourSkirt; 6],
+    slot: u16,
+    sway_grid: Option<&[u8]>,
+    out: &mut Mesh,
+    sway_out: &mut Vec<u8>,
+) {
     out.vertices.clear();
     out.indices.clear();
     out.ao = true;
@@ -216,8 +233,8 @@ pub fn greedy_mesh_chunk_ao_with_sway_into(
     }
     let mut face_skip = 0u8;
     if is_solid_chunk(cells) {
-        for (face, nb) in neighbours.iter().enumerate() {
-            if nb.is_some_and(is_solid_chunk) {
+        for (face, skirt) in skirts.iter().enumerate() {
+            if skirt.is_solid() {
                 face_skip |= 1u8 << face;
             }
         }
@@ -227,7 +244,7 @@ pub fn greedy_mesh_chunk_ao_with_sway_into(
     }
     AO_SCRATCH.with(|cell| {
         let mut scratch = cell.borrow_mut();
-        let AoScratch { padded, occ, occ_x, exposed, exposed_t, grids } = &mut *scratch;
+        let AoScratch { padded, occ, occ_x, occ_y, exposed, exposed_t, grids } = &mut *scratch;
         let uniform_mat = (cells.palette.len() == 1).then(|| cells.palette[0].saturating_add(1));
         occ.fill([0u64; PAD]);
         let mut occ_z_mask = 0u32;
@@ -283,50 +300,14 @@ pub fn greedy_mesh_chunk_ao_with_sway_into(
         }
         // Populate all touched face-neighbour layers even when `face_skip` hides that face,
         // because orthogonal faces along the chunk rim still sample neighbour solidity for AO.
-        for (face, nb) in neighbours.iter().enumerate() {
-            if !touch_rim[face] {
-                continue;
-            }
-            let Some(nb) = nb else { continue };
-            let axis = face / 2;
-            let layer = facing_layer(face);
-            for leaf in &nb.leaves {
-                let lo = cav_core::voxel::morton::decode(leaf.key);
-                let side = 1u32 << leaf.level;
-                if layer < lo[axis] || layer >= lo[axis] + side {
-                    continue;
-                }
-                match axis {
-                    0 => {
-                        let bit = if face == 0 { 1u64 } else { 1u64 << 33 };
-                        for z in lo[2]..(lo[2] + side).min(CHUNK_SIDE) {
-                            for y in lo[1]..(lo[1] + side).min(CHUNK_SIDE) {
-                                occ[(z + 1) as usize][(y + 1) as usize] |= bit;
-                            }
-                        }
-                    }
-                    1 => {
-                        let rim_y = if face == 2 { 0usize } else { 33 };
-                        let span_x = side.min(CHUNK_SIDE - lo[0]);
-                        let x_bits = (u64::MAX >> (64 - span_x)) << (lo[0] + 1);
-                        for z in lo[2]..(lo[2] + side).min(CHUNK_SIDE) {
-                            occ[(z + 1) as usize][rim_y] |= x_bits;
-                        }
-                    }
-                    _ => {
-                        let rim_z = if face == 4 { 0usize } else { 33 };
-                        let span_x = side.min(CHUNK_SIDE - lo[0]);
-                        let x_bits = (u64::MAX >> (64 - span_x)) << (lo[0] + 1);
-                        for y in lo[1]..(lo[1] + side).min(CHUNK_SIDE) {
-                            occ[rim_z][(y + 1) as usize] |= x_bits;
-                        }
-                    }
-                }
+        for (face, skirt) in skirts.iter().enumerate() {
+            if touch_rim[face] {
+                skirt.apply_total(occ, face);
             }
         }
 
-        let mut open_buf = [0u64; PAD];
         let mut occ_x_ready = false;
+        let mut occ_y_ready = false;
         let fast_uniform_zero_ao = uniform_mat.is_some() && sway_grid.is_none();
         for face in 0..6usize {
             if (face_skip >> face) & 1 != 0 {
@@ -450,6 +431,49 @@ pub fn greedy_mesh_chunk_ao_with_sway_into(
                     zm &= zm - 1;
                     exposed_t[z] = transpose32(exposed[z]);
                 }
+            } else if axis == 1 && !occ_y_ready {
+                occ_y.fill([0u64; PAD]);
+                for oy_i in 0..PAD {
+                    let mut any_col = 0u64;
+                    for occ_z in occ.iter() {
+                        any_col |= occ_z[oy_i];
+                    }
+                    if any_col == 0 {
+                        continue;
+                    }
+                    let col: [u32; 32] = std::array::from_fn(|z| (occ[z + 1][oy_i] >> 1) as u32);
+                    let t = transpose32(col);
+                    for x in 0..32usize {
+                        occ_y[oy_i][x + 1] = u64::from(t[x]) << 1;
+                    }
+                    if (any_col & 1) != 0 {
+                        let mut b = 0u64;
+                        for (oz_i, occ_z) in occ.iter().enumerate() {
+                            b |= (occ_z[oy_i] & 1) << oz_i;
+                        }
+                        occ_y[oy_i][0] = b;
+                    }
+                    if (any_col & (1u64 << 33)) != 0 {
+                        let mut b = 0u64;
+                        for (oz_i, occ_z) in occ.iter().enumerate() {
+                            b |= ((occ_z[oy_i] >> 33) & 1) << oz_i;
+                        }
+                        occ_y[oy_i][33] = b;
+                    }
+                    let mut rim_lo = (occ[0][oy_i] >> 1) & 0xFFFF_FFFF;
+                    while rim_lo != 0 {
+                        let x = rim_lo.trailing_zeros() as usize;
+                        rim_lo &= rim_lo - 1;
+                        occ_y[oy_i][x + 1] |= 1;
+                    }
+                    let mut rim_hi = (occ[33][oy_i] >> 1) & 0xFFFF_FFFF;
+                    while rim_hi != 0 {
+                        let x = rim_hi.trailing_zeros() as usize;
+                        rim_hi &= rim_hi - 1;
+                        occ_y[oy_i][x + 1] |= 1u64 << 33;
+                    }
+                }
+                occ_y_ready = true;
             }
             let (pad_u, pad_v) = match axis {
                 0 => (PAD, PAD * PAD),
@@ -503,18 +527,7 @@ pub fn greedy_mesh_chunk_ao_with_sway_into(
                 let open_coord = slice + if positive { 2 } else { 0 };
                 let open_rows: &[u64; PAD] = match axis {
                     0 => &occ_x[open_coord],
-                    1 => {
-                        open_buf.fill(0);
-                        for (oz_i, occ_z) in occ.iter().enumerate() {
-                            let mut w = occ_z[open_coord];
-                            while w != 0 {
-                                let ox = w.trailing_zeros() as usize;
-                                w &= w - 1;
-                                open_buf[ox] |= 1u64 << oz_i;
-                            }
-                        }
-                        &open_buf
-                    }
+                    1 => &occ_y[open_coord],
                     _ => &occ[open_coord],
                 };
 
