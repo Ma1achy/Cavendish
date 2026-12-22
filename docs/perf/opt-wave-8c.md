@@ -45,4 +45,4 @@ Measured natively in `--release` before Wave 8C edits (`e058037d`) and after Wav
 | `alpine-valley` | 234 chunks, 209 bricks | 12.077 | **0.065** | **185.8×** | -99.5% |
 | `aegean-village` | 224 chunks, 179 bricks | 8.351 | **0.058** | **144.0×** | -99.3% |
 
-*(Note: End-to-end GPU frame timings for fused `AutoLightVolume` encoder submission and indirect end-of-frame Hi-Z skip are left for coordinator GPU tier verification after review.)*
+*(Note: In `opt_wave8c_bench_shell_ui`, `set_background_streaming(false)` forces synchronous world chunk/cut builds inside `Engine::poll()` on `aegean-village` and `alpine-valley`, accounting for the remaining ~54–65 ms/frame in that headless harness; in interactive runtime `background_streaming` is `true`, leaving pure `Shell::ui` panel cost at ~0.85 ms as measured on settled `sway-garden`. In `opt_wave8c_bench_shadow_occupancy_snapshot`, the microbenchmark measures read-only snapshot overhead; during active streaming, the first mutation after a snapshot performs one CoW `BTreeMap` clone inside `Streaming` while subsequent batch mutations and static/launch snapshots remain O(1).)*
