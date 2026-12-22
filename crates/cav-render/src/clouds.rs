@@ -2126,9 +2126,11 @@ impl CloudsGpu {
                 let wk = c2.last_weather_key.clone().expect("set above");
                 let mid_alt = f64::from(cpu_c2.base_altitude_m + 0.5 * cpu_c2.thickness_m);
                 let vel = wind.velocity_at_altitude_m(mid_alt);
+                let scaled_vel = [vel[0] * spec.wind_scale, vel[1] * spec.wind_scale];
                 c2.pending_dome_slices = slices_norm;
                 c2.pending_time_s = time.seconds();
-                c2.pending_wind_speed_mps = (vel[0] * vel[0] + vel[1] * vel[1]).sqrt() as f32;
+                c2.pending_wind_speed_mps =
+                    (scaled_vel[0] * scaled_vel[0] + scaled_vel[1] * scaled_vel[1]).sqrt() as f32;
                 c2.pending_hard_key = Some(DomeHardKey::of(
                     wk.clone(),
                     slices_norm,
