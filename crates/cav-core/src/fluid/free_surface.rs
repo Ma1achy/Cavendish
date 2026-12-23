@@ -2026,6 +2026,27 @@ impl ClsvofGrid {
     }
 
     #[inline]
+    pub(crate) fn is_liquid_cell(&self, c: usize) -> bool {
+        self.is_liquid(c)
+    }
+
+    pub(crate) fn check_diffusion_cfl(&self, dt: f64) -> Result<(), FluidError> {
+        self.check_diffusion_stability(dt)
+    }
+
+    pub(crate) fn advect_diffuse_momentum_step(&mut self, dt: f64) {
+        self.advect_diffuse_momentum(dt);
+    }
+
+    pub(crate) fn extrapolate_velocity_into_air_band(&mut self, layers: usize) {
+        self.extrapolate_velocity_into_air(layers);
+    }
+
+    pub(crate) fn reconstruct_plic_planes_now(&mut self) {
+        self.reconstruct_all_plic_planes();
+    }
+
+    #[inline]
     fn face_vel_x(&self, i: usize, j: usize, k: usize) -> f64 {
         let idx = self.dims.u_idx(i, j, k);
         if i == 0 || i == self.dims.nx || self.mask.ax[idx] <= 0.0 { 0.0 } else { self.u[idx] }
