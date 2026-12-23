@@ -97,11 +97,11 @@ static NEXT_WORLD_GPU_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::Atom
 /// Maximum simultaneous live per-pane handover streams tracked on one [`WorldGpu`].
 const MAX_HANDOVER_STREAMS: usize = 16;
 
-/// Smooth 60 FPS interactive `AutoLightVolume` budget (`OPT-8F`). `complete == true` lifts caps.
-const INTERACTIVE_LIGHT_CELLS_BUDGET: u64 = 512;
-const INTERACTIVE_LIGHT_RAY_CAP: u64 = 24_000;
-const INTERACTIVE_LIGHT_CEILING: u64 = 1_200_000;
-const INTERACTIVE_LIGHT_TIME_CAP_MS: f64 = 4.0;
+/// Smooth 60 FPS interactive `AutoLightVolume` budget (`OPT-8I`). `complete == true` lifts caps.
+const INTERACTIVE_LIGHT_CELLS_BUDGET: u64 = 64;
+const INTERACTIVE_LIGHT_RAY_CAP: u64 = 8_000;
+const INTERACTIVE_LIGHT_CEILING: u64 = 400_000;
+const INTERACTIVE_LIGHT_TIME_CAP_MS: f64 = 2.0;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct ReadyReportKey {
@@ -4532,7 +4532,7 @@ impl AutoLightCpu {
     ) -> AutoLightOccStep {
         let prev_snapshot = Arc::clone(&self.occ.read().unwrap_or_else(std::sync::PoisonError::into_inner));
         let (changed_boxes, diff_keys) =
-            diff_occupancy_voxel_boxes_with_keys(&prev_snapshot, &frame.chunks, &frame.bricks, 64);
+            diff_occupancy_voxel_boxes_with_keys(&prev_snapshot, &frame.chunks, &frame.bricks, 512);
         let next_spec_key = self.spec_hash_if_changed(world_spec);
         let spec_changed = next_spec_key.is_some();
         if let Some(cur_spec_key) = next_spec_key {
@@ -7277,11 +7277,12 @@ impl WorldGpu {
             vol.set_strata(1);
             vol.set_fast_partial_vis(true);
             vol.set_finest_first(true);
-            vol.set_ramp(false);
-            vol.set_prior_rays_per_cell(256.0);
+            vol.set_ramp(true);
+            vol.set_prior_rays_per_cell(2048.0);
             vol.set_ray_cap(Some(INTERACTIVE_LIGHT_RAY_CAP));
             vol.set_ceiling(INTERACTIVE_LIGHT_CEILING);
             vol.set_time_cap(Some(INTERACTIVE_LIGHT_TIME_CAP_MS));
+            vol.set_interactive_backpressure(true);
             if vol.set_scene(gpu, &flat).is_err() {
                 self.auto_light = Some((frame.world, AutoLightState::Empty));
                 self.auto_light_pending = false;
@@ -7379,6 +7380,7 @@ impl WorldGpu {
                 active.volume.set_ray_cap(None);
                 active.volume.set_time_cap(None);
                 active.volume.set_guards(false);
+                active.volume.set_interactive_backpressure(false);
                 let _ = gpu.checked(|| {
                     for _ in 0..200_000 {
                         let mut encoder =
@@ -7397,11 +7399,12 @@ impl WorldGpu {
                     }
                 });
                 active.volume.set_guards(true);
-                active.volume.set_ramp(false);
-                active.volume.set_prior_rays_per_cell(256.0);
+                active.volume.set_ramp(true);
+                active.volume.set_prior_rays_per_cell(2048.0);
                 active.volume.set_ray_cap(Some(INTERACTIVE_LIGHT_RAY_CAP));
                 active.volume.set_ceiling(INTERACTIVE_LIGHT_CEILING);
                 active.volume.set_time_cap(Some(INTERACTIVE_LIGHT_TIME_CAP_MS));
+                active.volume.set_interactive_backpressure(true);
             } else {
                 let _ = gpu.checked(|| {
                     active.volume.update_lazy(gpu, target_rel, INTERACTIVE_LIGHT_CELLS_BUDGET, &solid);

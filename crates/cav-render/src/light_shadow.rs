@@ -337,6 +337,12 @@ impl ShadowWindows {
         self.grids[level].dirty_z()
     }
 
+    /// Dirty macro-occupancy Z-slab bitmask of `level` since the last [`Self::clean`], plus the
+    /// up-to-date `64^3`-bit (`8,192 u32`) macro-occupancy bitset.
+    pub fn sync_macro(&mut self, level: usize) -> (&[u32], u64) {
+        self.grids[level].sync_macro()
+    }
+
     /// Marks `level`'s words uploaded.
     pub fn clean(&mut self, level: usize) {
         self.dirty[level] = false;
@@ -406,6 +412,8 @@ pub struct RayCap {
     decayed_work_per_cell: f64,
     /// The least time any frame timed took (a frame's own fixed cost: one thread's longest cell).
     floor_ms: f64,
+    /// Most recent non-zero GPU pass duration (ms) observed for a non-empty air-cell batch.
+    last_ms: Option<f64>,
     /// Whether the last plan was cut short by the cap or the ceiling.
     limited: bool,
 }
@@ -429,6 +437,7 @@ impl RayCap {
             decayed_rays_per_cell: 0.0,
             decayed_work_per_cell: 0.0,
             floor_ms: f64::MAX,
+            last_ms: None,
             limited: false,
         }
     }
@@ -569,6 +578,10 @@ impl RayCap {
     }
 
     /// Records what a past frame cost.
+    ///
+    /// Batches with `m.cells == 0` (including 100%-solid early-out dispatches where zero air cells
+    /// were shaded) are ignored so zero-ray dispatches never poison `RayCap` estimates or lower
+    /// `floor_ms`.
     pub fn observe(&mut self, m: &Measured) {
         if m.cells == 0 {
             return;
@@ -585,6 +598,7 @@ impl RayCap {
         self.cells_history.push(m.cells);
         self.clipped_recent.push(m.clipped > 0);
         if m.ms > 0.0 {
+            self.last_ms = Some(m.ms);
             if m.ms < self.floor_ms {
                 self.floor_ms = m.ms;
                 for &(ms, cells) in &self.times {
@@ -619,6 +633,32 @@ impl RayCap {
     #[must_use]
     pub fn clipped(&self) -> bool {
         self.clipped_recent.iter().any(|&c| c)
+    }
+
+    /// Whether interactive dispatch should wait for an in-flight GPU stats readback before
+    /// submitting another `cs_fill` pass.
+    ///
+    /// - Before the first air-cell readback lands (`history.is_empty()`), any in-flight pass
+    ///   (`in_flight >= 1`) holds off further dispatches so the GPU queue never stacks blind
+    ///   probe work.
+    /// - If the last timed pass exceeded `time_cap`, `in_flight >= 1` waits so `RayCap` can adapt
+    ///   before more work is queued.
+    /// - Even when calibrated and fast, caps in-flight readbacks to `<= 2`.
+    #[must_use]
+    pub fn should_wait_for_readback(&self, in_flight: usize) -> bool {
+        if in_flight == 0 {
+            return false;
+        }
+        if in_flight >= 2 {
+            return true;
+        }
+        if self.history.is_empty() {
+            return true;
+        }
+        match (self.time_cap, self.last_ms) {
+            (Some(cap_ms), Some(last_ms)) => last_ms > cap_ms,
+            _ => false,
+        }
     }
 }
 
@@ -777,6 +817,17 @@ impl StatsReadback {
             signal.store(if r.is_ok() { 2 } else { 3 }, Ordering::Release);
         });
         self.next = (i + 1) % SLOTS;
+    }
+
+    /// Number of read-back slots currently awaiting GPU `map_async` completion.
+    #[must_use]
+    pub fn in_flight(&self) -> usize {
+        self.signals.iter().filter(|s| s.load(Ordering::Acquire) == 1).count()
+    }
+
+    /// Non-blocking poll to drive pending `map_async` callbacks.
+    pub fn poll(&self, gpu: &Gpu) {
+        let _ = gpu.device.poll(wgpu::PollType::Poll);
     }
 
     /// The counts that have arrived, oldest slot first; never waits (a non-blocking poll).

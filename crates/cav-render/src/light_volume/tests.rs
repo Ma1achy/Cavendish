@@ -735,3 +735,54 @@ fn light_fade_wgsl_is_valid_wgsl() {
     let broken = fade_source().replace("textureLoad(prev_tex", "textureLoad(missing_tex");
     assert!(validate(&broken).is_err(), "control: invalid texture identifier must fail");
 }
+
+#[test]
+fn light_volume_wgsl_validates_in_core_web_and_storage_limit() {
+    let src = compute_source();
+    let module = naga::front::wgsl::parse_str(src).unwrap_or_else(|e| panic!("{}", e.emit_to_string(src)));
+    naga::valid::Validator::new(naga::valid::ValidationFlags::all(), naga::valid::Capabilities::empty())
+        .validate(&module)
+        .expect("light_volume.wgsl must validate under core WebGPU Capabilities::empty()");
+    let storage_count = module
+        .global_variables
+        .iter()
+        .filter(|(_, g)| matches!(g.space, naga::AddressSpace::Storage { .. }))
+        .count();
+    assert!(storage_count <= 8, "core WebGPU allows <= 8 storage buffers per stage, got {storage_count}");
+}
+
+#[test]
+fn packed_ray_cache_tag_and_hash_parity() {
+    let pack = |dx: i32, dy: i32, dz: i32, hit: bool| -> Option<(u32, usize)> {
+        if !(-512..512).contains(&dx) || !(-512..512).contains(&dy) || !(-512..512).contains(&dz) {
+            return None;
+        }
+        let tag =
+            ((dx + 512) as u32 | (((dy + 512) as u32) << 10) | (((dz + 512) as u32) << 20)) | 0x4000_0000;
+        let hx = (dx as u32).wrapping_mul(73_856_093);
+        let hy = (dy as u32).wrapping_mul(19_349_663);
+        let hz = (dz as u32).wrapping_mul(83_492_791);
+        let slot = ((hx ^ hy ^ hz) & 15) as usize;
+        Some((tag | (u32::from(hit) << 31), slot))
+    };
+
+    let mut seen_tags = std::collections::HashSet::new();
+    for &dx in &[-512, -1, 0, 1, 511] {
+        for &dy in &[-512, -1, 0, 1, 511] {
+            for &dz in &[-512, -1, 0, 1, 511] {
+                for hit in [false, true] {
+                    let (entry, slot) = pack(dx, dy, dz, hit).expect("in [-512, 511]");
+                    assert!(slot < 16);
+                    let tag = entry & 0x7FFF_FFFF;
+                    assert_ne!(tag, 0, "valid bit prevents collision with empty slot 0");
+                    assert_eq!((entry >> 31) != 0, hit);
+                    if !hit {
+                        assert!(seen_tags.insert(tag), "duplicate tag for ({dx}, {dy}, {dz})");
+                    }
+                }
+            }
+        }
+    }
+    assert!(pack(-513, 0, 0, false).is_none());
+    assert!(pack(0, 512, 0, true).is_none());
+}
