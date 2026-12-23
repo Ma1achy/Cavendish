@@ -1,7 +1,7 @@
 use std::time::Instant;
 
 use super::coupling::{
-    CoupledFreeSurfaceSolver, CoupledRigidBody, CouplingControl, CouplingParams, invert_6x6_spd,
+    CoupledFreeSurfaceSolver, CoupledRigidBody, CouplingControl, CouplingParams, CouplingSlip, invert_6x6_spd,
 };
 use super::free_surface::{ClsvofGrid, FreeSurfaceParams};
 use super::stamp::BodyShape;
@@ -430,7 +430,7 @@ fn run_tc5_momentum_and_righting_torque() -> (f64, f64, f64, f64, f64) {
     let mut prev_ke = solver_a.total_kinetic_energy().2;
     let mut worst_mom_err = 0.0_f64;
 
-    for step_i in 0..10 {
+    for _ in 0..10 {
         let rep = solver_a.step(dt).unwrap();
         assert!(rep.total_kinetic_energy_j <= prev_ke + 1e-12);
         prev_ke = rep.total_kinetic_energy_j;
@@ -438,42 +438,6 @@ fn run_tc5_momentum_and_righting_torque() -> (f64, f64, f64, f64, f64) {
             - rep.projection_wall_impulse
             - rep.projection_surface_impulse;
         let step_imp_err = diff.length() / p0_norm;
-        if step_imp_err > 1e-11 {
-            let dims = solver_a.fluid.dims;
-            let h2 = dims.h * dims.h;
-            let mut max_gcl = 0.0_f64;
-            let mut bad_cell = (0, 0, 0);
-            for k in 0..dims.nz {
-                for j in 0..dims.ny {
-                    for i in 0..dims.nx {
-                        let c = dims.cell_idx(i, j, k);
-                        if !solver_a.fluid.is_liquid_cell(c) {
-                            continue;
-                        }
-                        let ax_l = if i == 0 { 0.0 } else { solver_a.fluid.mask.ax[dims.u_idx(i, j, k)] };
-                        let ax_r = if i + 1 == dims.nx {
-                            0.0
-                        } else {
-                            solver_a.fluid.mask.ax[dims.u_idx(i + 1, j, k)]
-                        };
-                        let jx = solver_a.jacobians[0]
-                            .entries
-                            .iter()
-                            .find(|&&(cc, _)| cc == c)
-                            .map_or(0.0, |&(_, r)| r[0]);
-                        let gcl = (h2 * (ax_r - ax_l) + jx).abs();
-                        if i > 0 && i + 1 < dims.nx && gcl > max_gcl {
-                            max_gcl = gcl;
-                            bad_cell = (i, j, k);
-                        }
-                    }
-                }
-            }
-            eprintln!(
-                "TC5(a) step {step_i}: err={step_imp_err:.3e}, diff={diff:?}, pcg_res={:.3e}, max_gcl={max_gcl:.3e} at {bad_cell:?}",
-                rep.pcg_residual_inf
-            );
-        }
         worst_mom_err = worst_mom_err.max(step_imp_err);
     }
     assert!(worst_mom_err <= 1e-11, "TC5(a) mom_err={worst_mom_err:.3e} > 1e-11");
@@ -554,8 +518,22 @@ fn run_tc5_momentum_and_righting_torque() -> (f64, f64, f64, f64, f64) {
         CouplingParams::default(),
     )
     .unwrap();
-    let rep_tilt = s_tilt.step(dt).unwrap();
-    let _ = rep_tilt;
+    let tau_roll_t0 = s_tilt.jacobians[0].f_ref[3];
+    let gamma_w = 1000.0 * 9.81;
+    let w_x = 4.0 * h;
+    let b_half = 3.0 * h;
+    let d_half = 1.5 * h;
+    let tau_roll_exact = -gamma_w
+        * w_x
+        * roll_rad.sin()
+        * (2.0 * b_half.powi(3) / 3.0 - b_half * d_half * d_half
+            + b_half.powi(3) * roll_rad.tan().powi(2) / 3.0);
+    let tau_rel_err = (tau_roll_t0 - tau_roll_exact).abs() / tau_roll_exact.abs();
+    assert!(
+        tau_rel_err <= 1e-4,
+        "TC5(c) initial tau_roll mismatch: measured={tau_roll_t0:.6}, analytic={tau_roll_exact:.6} (rel={tau_rel_err:.3e})"
+    );
+    let _ = s_tilt.step(dt).unwrap();
     let tau_roll = s_tilt.jacobians[0].f_ref[3];
     let omega_x = s_tilt.bodies[0].angular_velocity.x;
     assert!(
@@ -564,7 +542,60 @@ fn run_tc5_momentum_and_righting_torque() -> (f64, f64, f64, f64, f64) {
     );
     assert!(omega_x * roll_rad < 0.0, "TC5(c) angular velocity must restore roll: omega_x={omega_x}");
 
-    // Remove unused diagnostic print on TC5(a) if clean, and check SkipCouplingControl on TC5(a)/(b):
+    // (d) Isotropic CouplingSlip::NoSlip verification across X, Y, Z in a symmetric enclosed cube.
+    let run_noslip_axis = |axis: usize, slip: CouplingSlip| -> (f64, f64, f64, f64) {
+        let mut b = CoupledRigidBody::new(
+            BodyShape::Box { half_extents: Vec3::new(1.5 * h, 1.5 * h, 1.5 * h) },
+            Vec3::new(4.0 * h, 4.0 * h, 4.0 * h),
+            1000.0,
+        );
+        let v0 = 0.2;
+        match axis {
+            0 => b.velocity.x = v0,
+            1 => b.velocity.y = v0,
+            _ => b.velocity.z = v0,
+        }
+        let fl = make_tank_fluid(8, 8, 8, h, 9.0 * h, 0.0, 5e-2);
+        let mut s =
+            CoupledFreeSurfaceSolver::new(fl, None, vec![b], CouplingParams { slip, ..Default::default() })
+                .unwrap();
+        let ke0 = s.total_kinetic_energy().2;
+        let rep = s.step(dt).unwrap();
+        let v_final = match axis {
+            0 => s.bodies[0].velocity.x,
+            1 => s.bodies[0].velocity.y,
+            _ => s.bodies[0].velocity.z,
+        };
+        (
+            v_final,
+            rep.total_kinetic_energy_j - ke0,
+            rep.max_coupled_div,
+            s.bodies[0].angular_velocity.length(),
+        )
+    };
+    let (vx_ns, ke_d_x, div_x, w_x_ns) = run_noslip_axis(0, CouplingSlip::NoSlip);
+    let (vy_ns, ke_d_y, div_y, w_y_ns) = run_noslip_axis(1, CouplingSlip::NoSlip);
+    let (vz_ns, ke_d_z, div_z, w_z_ns) = run_noslip_axis(2, CouplingSlip::NoSlip);
+    let (vx_fs, _, _, _) = run_noslip_axis(0, CouplingSlip::FreeSlip);
+    assert!(
+        (vx_ns - vy_ns).abs() <= 1e-12 && (vx_ns - vz_ns).abs() <= 1e-12,
+        "NoSlip must be isotropic across X/Y/Z: vx={vx_ns:.12}, vy={vy_ns:.12}, vz={vz_ns:.12}"
+    );
+    assert!(
+        vx_ns < vx_fs,
+        "NoSlip viscous drag must slow body vs FreeSlip: no_slip={vx_ns:.6} >= free_slip={vx_fs:.6}"
+    );
+    assert!(
+        ke_d_x <= 1e-12 && ke_d_y <= 1e-12 && ke_d_z <= 1e-12,
+        "NoSlip must remain energy-monotone: dKE=({ke_d_x:.3e}, {ke_d_y:.3e}, {ke_d_z:.3e})"
+    );
+    assert!(div_x <= 1e-11 && div_y <= 1e-11 && div_z <= 1e-11, "NoSlip coupled divergence exceeded 1e-11");
+    assert!(
+        w_x_ns <= 1e-12 && w_y_ns <= 1e-12 && w_z_ns <= 1e-12,
+        "NoSlip symmetric translation induced spurious spin"
+    );
+
+    // Paired failing controls on TC5 momentum & divergence:
     let mut s_coupled_ref = CoupledFreeSurfaceSolver::new(
         make_tank_fluid(10, 10, 10, h, 8.5 * h, 0.0, 0.0),
         None,
@@ -572,7 +603,17 @@ fn run_tc5_momentum_and_righting_torque() -> (f64, f64, f64, f64, f64) {
         CouplingParams { advect_fluid_momentum: false, ..Default::default() },
     )
     .unwrap();
-    let rep_ref = s_coupled_ref.step(dt).unwrap();
+    let mut s_oneway = CoupledFreeSurfaceSolver::new(
+        make_tank_fluid(10, 10, 10, h, 8.5 * h, 0.0, 0.0),
+        None,
+        vec![moving_body],
+        CouplingParams {
+            control: CouplingControl::OneWayExplicitControl,
+            advect_fluid_momentum: false,
+            ..Default::default()
+        },
+    )
+    .unwrap();
 
     let mut s_skip = CoupledFreeSurfaceSolver::new(
         make_tank_fluid(10, 10, 10, h, 8.5 * h, 0.0, 0.0),
@@ -585,54 +626,60 @@ fn run_tc5_momentum_and_righting_torque() -> (f64, f64, f64, f64, f64) {
         },
     )
     .unwrap();
+    let mut s_skip_sink = CoupledFreeSurfaceSolver::new(
+        make_tank_fluid(10, 10, 10, h, 8.5 * h, 9.81, 0.0),
+        None,
+        vec![sink_body],
+        CouplingParams { control: CouplingControl::SkipCouplingControl, ..Default::default() },
+    )
+    .unwrap();
+    let rep_skip_sink = s_skip_sink.step(dt).unwrap();
+    let p_body_skip_sink = {
+        let mv = m_sink_0.mul(&s_skip_sink.bodies[0].generalised_velocity());
+        Vec3::new(mv[0], mv[1], mv[2])
+    };
+    let lhs_skip_sink = rep_skip_sink.projection_fluid_delta_momentum + p_body_skip_sink;
+    let rhs_skip_sink =
+        f_net_sink * dt + rep_skip_sink.projection_wall_impulse + rep_skip_sink.projection_surface_impulse;
+    let skip_sink_imp_err = (lhs_skip_sink - rhs_skip_sink).length() / (f_net_sink.length() * dt);
+
+    let rep_ref_1 = s_coupled_ref.step(dt).unwrap();
     let rep_skip = s_skip.step(dt).unwrap();
-    let skip_bal_err = (rep_skip.projection_fluid_delta_momentum - rep_ref.projection_fluid_delta_momentum)
-        .length()
-        / p0_norm;
+    let skip_bal_err =
+        ((rep_skip.projection_fluid_delta_momentum - rep_ref_1.projection_fluid_delta_momentum).length()
+            / p0_norm)
+            .max(skip_sink_imp_err);
     assert!(
-        skip_bal_err > 1e-2 && rep_skip.max_coupled_div > 1e-2,
-        "SkipCouplingControl failed to diverge from coupled impulse: err={skip_bal_err:.3e}, div={:.3e}",
+        skip_bal_err > 1e-2 && skip_sink_imp_err > 1e-2 && rep_skip.max_coupled_div > 1e-2,
+        "SkipCouplingControl failed to fail TC5 impulse/div: err={skip_bal_err:.3e}, sink_err={skip_sink_imp_err:.3e}, div={:.3e}",
         rep_skip.max_coupled_div
     );
 
-    let mut s_oneway = CoupledFreeSurfaceSolver::new(
-        make_tank_fluid(10, 10, 10, h, 8.5 * h, 0.0, 0.0),
-        None,
-        vec![moving_body],
-        CouplingParams {
-            control: CouplingControl::OneWayExplicitControl,
-            advect_fluid_momentum: false,
-            ..Default::default()
-        },
-    )
-    .unwrap();
-    let mut oneway_bad_body = moving_body;
-    oneway_bad_body.density_kg_m3 = 100.0;
-    s_oneway.bodies[0] = oneway_bad_body;
-    s_oneway.refresh_geometry().unwrap();
-    let ke0_ow = s_oneway.total_kinetic_energy().2;
-    let mut ow_max_ratio = 1.0_f64;
-    for _ in 0..8 {
-        match s_oneway.step(dt) {
-            Ok(r) => {
-                ow_max_ratio = ow_max_ratio.max(r.total_kinetic_energy_j / ke0_ow);
-            }
-            Err(_) => {
-                ow_max_ratio = ow_max_ratio.max(s_oneway.total_kinetic_energy().2 / ke0_ow);
-                break;
-            }
-        }
+    let rep_ow_1 = s_oneway.step(dt).unwrap();
+    let mut ow_max_div = rep_ow_1.max_coupled_div;
+    for _ in 1..10 {
+        let _ = s_coupled_ref.step(dt).unwrap();
+        let rep_ow = s_oneway.step(dt).unwrap();
+        ow_max_div = ow_max_div.max(rep_ow.max_coupled_div);
     }
-    assert!(ow_max_ratio > 2.0, "OneWayExplicitControl failed to destabilise: {ow_max_ratio:.3}");
+    let ow_body_mom_err =
+        (s_oneway.total_body_momentum() - s_coupled_ref.total_body_momentum()).length() / p0_norm;
+    let ow_fluid_mom_err =
+        (s_oneway.staggered_fluid_momentum() - s_coupled_ref.staggered_fluid_momentum()).length() / p0_norm;
+    let ow_mom_err = ow_body_mom_err.max(ow_fluid_mom_err);
+    assert!(
+        ow_mom_err > 1e-2 && ow_max_div > 1e-2,
+        "OneWayExplicitControl failed to fail TC5: body_mom_err={ow_body_mom_err:.3e}, fluid_mom_err={ow_fluid_mom_err:.3e}, max_div={ow_max_div:.3e}"
+    );
 
-    (worst_mom_err, max_imp_err, tau_roll, skip_bal_err, ow_max_ratio)
+    (worst_mom_err, max_imp_err, tau_roll_t0, skip_bal_err, ow_mom_err)
 }
 
 #[test]
 fn tc5_momentum_conservation_return_flows_and_righting_torque() {
-    let (mom_err, imp_err, tau_roll, skip_err, ow_ratio) = run_tc5_momentum_and_righting_torque();
+    let (mom_err, imp_err, tau_roll_t0, skip_err, ow_err) = run_tc5_momentum_and_righting_torque();
     eprintln!(
-        "TC5: mom_err={mom_err:.3e}, imp_err={imp_err:.3e}, tau_roll={tau_roll:.4}, skip_err={skip_err:.3e}, oneway_ratio={ow_ratio:.3e}"
+        "TC5: mom_err={mom_err:.3e}, imp_err={imp_err:.3e}, tau_roll_t0={tau_roll_t0:.4}, skip_err={skip_err:.3e}, oneway_mom_err={ow_err:.3e}"
     );
 }
 

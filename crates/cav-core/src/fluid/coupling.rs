@@ -382,6 +382,7 @@ pub struct CoupledFreeSurfaceSolver {
     visited_cells: Vec<bool>,
     body_vel_star: Vec<[f64; 6]>,
     body_vel_next: Vec<[f64; 6]>,
+    body_drag_gamma: Vec<f64>,
 }
 
 impl CoupledFreeSurfaceSolver {
@@ -469,6 +470,7 @@ impl CoupledFreeSurfaceSolver {
             visited_cells: vec![false; n_cells],
             body_vel_star,
             body_vel_next: vec![[0.0; 6]; k_bodies],
+            body_drag_gamma: vec![0.0; k_bodies],
         };
         solver.rebuild_jacobians();
         Ok(solver)
@@ -707,7 +709,6 @@ impl CoupledFreeSurfaceSolver {
     pub fn apply_coupled_operator(&self, x: &[f64], out: &mut [f64]) {
         apply_coupled_op_slices(
             &self.fluid,
-            &self.bodies,
             &self.mass_matrices,
             &self.jacobians,
             &self.active,
@@ -723,12 +724,10 @@ impl CoupledFreeSurfaceSolver {
     pub fn prepare_coupled_system(&mut self, dt: f64) -> usize {
         let dims = self.fluid.dims;
         let (nx, ny, nz) = (dims.nx, dims.ny, dims.nz);
-        let n_cells = dims.cell_count();
         let h = dims.h;
         let g_vec = self.fluid.params.effective_gravity_vec();
         let ref_point = self.fluid.params.effective_ref_point();
         let theta_min = self.fluid.params.theta_min;
-        let rho_w = self.fluid.params.rho_water;
         let control = self.params.control;
         let inv_dt_h = 1.0 / (dt * h);
 
@@ -824,27 +823,9 @@ impl CoupledFreeSurfaceSolver {
             }
         }
 
-        // Accumulate rigid-body RHS flux (-1/(dt*h) J_b V_b*) and diagonal rank-6 preconditioner
-        // in pre-allocated `self.r` (temporary diagonal holder) so `self.diag` stays pure A_fluid
-        // diagonal for `apply_fluid_laplacian` while `self.z` / `self.r` are used cleanly below.
-        // Wait: we store `diag_precond` in `self.r` temporarily? Better: add a dedicated field or
-        // subtract rank-6? Actually `apply_fluid_laplacian` uses `self.diag[c]`! So keep `self.diag`
-        // as pure `A_fluid` diagonal, and put `diag_precond` in `self.theta_u`? No, let's compute
-        // `diag_precond` into `self.z` after `r`? Even cleaner: store `diag_precond` in a dedicated
-        // pre-allocated buffer `diag_precond`? Let's check: we can store `diag_precond` in `self.p_kin`?
-        // No, `self.p_kin` holds the initial guess! Let's store `diag_precond` in `self.fluid.div`
-        // temporarily or better yet, add `diag_precond: Vec<f64>`? No, we already own `self`! Wait:
-        // we are writing `coupling.rs` right now, we can just keep `diag_fluid` vs `diag_precond`
-        // cleanly or compute `diag_precond` into `self.excess_vol` (which is length `n_cells` and
-        // unused during PCG)! Let's check: `self.excess_vol` is `vec![0.0; n_cells]` — zero extra
-        // fields or allocations, or we can just have `diag_precond`! Having a clear field name
-        // `diag_precond` in `CoupledFreeSurfaceSolver` is cleaner and only 1 `Vec<f64>` allocated in `new()`.
-        // Let's use `self.excess_vol`? No, clear field names are always better; let's check our struct
-        // definition above — we can update it right here since this is our first write of `coupling.rs`!
-        let _ = n_cells;
-
+        // Accumulate rigid-body RHS flux `-(1/(dt*h)) * J_b V_b*` while keeping `self.diag` as
+        // the pure `A_fluid` diagonal (the rank-6 Jacobi diagonal is built in `self.excess_vol`).
         if control != CouplingControl::SkipCouplingControl {
-            let density_scale = if control == CouplingControl::DensityPlus10PctControl { 1.1 } else { 1.0 };
             for (b_idx, jac) in self.jacobians.iter().enumerate() {
                 let v_star = if control == CouplingControl::OneWayExplicitControl {
                     self.bodies[b_idx].generalised_velocity()
@@ -858,7 +839,6 @@ impl CoupledFreeSurfaceSolver {
                     }
                 }
             }
-            let _ = (rho_w, density_scale);
         }
 
         // Identify enclosed liquid components (no Dirichlet free-surface face) for nullspace projection.
@@ -876,7 +856,17 @@ impl CoupledFreeSurfaceSolver {
         self.fluid.check_diffusion_cfl(dt)?;
 
         // 1. Rebuild consistent cut-cell mass matrices and wet boundary-patch Jacobians at pose n.
-        self.refresh_geometry()?;
+        // Stamp updated mask and mass matrices at pose n+1 before pore reconciliation;
+        // Jacobians are rebuilt afterwards once reconciled `fill` and `phi_ls` are final.
+        let stamp = stamp_coupled_bodies_with_control(
+            self.fluid.dims,
+            self.base_mask.as_ref(),
+            &self.bodies,
+            self.params.slip,
+            self.params.control,
+        )?;
+        self.fluid.mask = stamp.mask;
+        self.mass_matrices = stamp.mass_matrices;
 
         // 2. Fluid momentum advection + viscosity (and tangential no-slip drag if CouplingSlip::NoSlip).
         if self.params.advect_fluid_momentum {
@@ -914,7 +904,7 @@ impl CoupledFreeSurfaceSolver {
         let max_coupled_div = self.compute_coupled_divergence();
         let (fluid_ke, body_ke, total_ke) = self.total_kinetic_energy();
 
-        // 6. Advance CLSVOF fill and rigid-body poses conservatively.
+        // 6. Advance CLSVOF fill and rigid-body poses conservatively, then rebuild level set & Jacobians.
         let mut pore_redistributed_kg = 0.0_f64;
         if self.params.advance_poses_and_vof {
             let _ = self.check_coupled_cfl(dt)?;
@@ -922,7 +912,6 @@ impl CoupledFreeSurfaceSolver {
             zero_closed_face_velocities(&mut self.fluid);
             self.advect_pore_vof_conservative(dt);
             pore_redistributed_kg = self.advance_bodies_and_reconcile_pores(dt)?;
-            self.fluid.recompute_level_set();
         }
         self.fluid.step_count += 1;
 
@@ -1003,7 +992,9 @@ impl CoupledFreeSurfaceSolver {
                     i_mat[2][0] * omega.x + i_mat[2][1] * omega.y + i_mat[2][2] * omega.z,
                 );
                 let cross = omega.cross(iw);
-                let t_gyro = [0.0, 0.0, 0.0, cross.x, cross.y, cross.z];
+                let r_cm = mass.centre_of_mass - body.position;
+                let cent = omega.cross(omega.cross(r_cm)) * mass.mass_kg;
+                let t_gyro = [cent.x, cent.y, cent.z, cross.x, cross.y, cross.z];
                 gyro = mass.inv_mul(&t_gyro);
                 if density_scale != 1.0 {
                     for val in &mut gyro {
@@ -1036,81 +1027,90 @@ impl CoupledFreeSurfaceSolver {
         }
     }
 
-    /// Applies momentum-conserving tangential viscous drag between fluid faces touching body cells
-    /// and rigid bodies when `CouplingSlip::NoSlip` is enabled.
+    /// Applies isotropic, momentum- and energy-consistent tangential viscous drag across `u`,
+    /// `v`, and `w` faces adjacent to dynamic body cells when `CouplingSlip::NoSlip` is enabled.
     fn apply_noslip_tangential_drag(&mut self, dt: f64) {
         let nu = self.fluid.params.nu;
-        if nu <= 0.0 || self.bodies.is_empty() {
+        let k_bodies = self.bodies.len();
+        if nu <= 0.0 || k_bodies == 0 {
             return;
         }
         let dims = self.fluid.dims;
-        let (nx, ny, nz) = (dims.nx, dims.ny, dims.nz);
         let h = dims.h;
         let rho_w = self.fluid.params.rho_water;
+        let theta_min = self.fluid.params.theta_min;
         let cell_vol = h * h * h;
-        let drag_coeff = (nu * dt / (h * h)).clamp(0.0, 0.25);
+        let alpha = (nu * dt / (h * h)).clamp(0.0, 0.25);
+        let base_solid = self.base_mask.as_ref().map(|bm| bm.solid.as_slice());
 
-        let is_body_cell = |c: usize| -> bool {
-            self.fluid.mask.solid[c] != 0 && !self.base_mask.as_ref().is_some_and(|bm| bm.solid[c] != 0)
-        };
-        let nearest_body = |pos: Vec3, bodies: &[CoupledRigidBody]| -> usize {
-            let mut best = 0usize;
-            let mut best_d = f64::INFINITY;
-            for (idx, b) in bodies.iter().enumerate() {
-                let d = b.sdf_world(pos);
-                if d < best_d {
-                    best_d = d;
-                    best = idx;
-                }
-            }
-            best
-        };
+        // Pass 1 (Jacobi reduced-mass bound): accumulate `sum_f m_f (c_f^T M_b^{-1} c_f)` per body
+        // so `gamma_b = alpha / (1 + weight_sum_b)` guarantees unconditional KE monotonicity and
+        // order-independent X/Y/Z isotropy.
+        self.body_drag_gamma.resize(k_bodies, 0.0);
+        self.body_drag_gamma.fill(0.0);
+        {
+            let mask = &self.fluid.mask;
+            let phi_ls = &self.fluid.phi_ls;
+            let bodies = &self.bodies;
+            let masses = &self.mass_matrices;
+            let gamma_acc = &mut self.body_drag_gamma;
+            visit_noslip_faces_mut(
+                dims,
+                mask,
+                phi_ls,
+                base_solid,
+                theta_min,
+                &mut self.fluid.u,
+                &mut self.fluid.v,
+                &mut self.fluid.w,
+                |axis, _u_face, pos, w_ke| {
+                    let (b_idx, c_vec) = nearest_body_drag_dir(bodies, pos, axis);
+                    let m_f = rho_w * cell_vol * w_ke;
+                    let inv_m_c = masses[b_idx].inv_mul(&c_vec);
+                    gamma_acc[b_idx] += m_f * dot6(&c_vec, &inv_m_c);
+                },
+            );
+        }
+        for g in &mut self.body_drag_gamma {
+            *g = alpha / (1.0 + *g);
+        }
 
-        // Tangential drag on x-faces whose y/z neighbours are body solid cells.
-        for k in 0..nz {
-            let zf = dims.origin.z + (k as f64 + 0.5) * h;
-            for j in 0..ny {
-                let yf = dims.origin.y + (j as f64 + 0.5) * h;
-                for i in 1..nx {
-                    let idx = dims.u_idx(i, j, k);
-                    let a = self.fluid.mask.ax[idx];
-                    if a <= 0.0 {
-                        continue;
-                    }
-                    let c_l = dims.cell_idx(i - 1, j, k);
-                    let c_r = dims.cell_idx(i, j, k);
-                    if !self.fluid.is_liquid_cell(c_l) && !self.fluid.is_liquid_cell(c_r) {
-                        continue;
-                    }
-                    let mut adj_solid = false;
-                    for &(dj, dk) in &[(-1isize, 0isize), (1, 0), (0, -1), (0, 1)] {
-                        let nj = j as isize + dj;
-                        let nk = k as isize + dk;
-                        if nj >= 0 && nj < ny as isize && nk >= 0 && nk < nz as isize {
-                            let cl2 = dims.cell_idx(i - 1, nj as usize, nk as usize);
-                            let cr2 = dims.cell_idx(i, nj as usize, nk as usize);
-                            if is_body_cell(cl2) || is_body_cell(cr2) {
-                                adj_solid = true;
-                                break;
-                            }
-                        }
-                    }
-                    if !adj_solid {
-                        continue;
-                    }
-                    let pos = Vec3::new(dims.origin.x + i as f64 * h, yf, zf);
-                    let b_idx = nearest_body(pos, &self.bodies);
-                    let v_body_x = self.bodies[b_idx].velocity_at(pos).x;
-                    let du = drag_coeff * (v_body_x - self.fluid.u[idx]);
-                    self.fluid.u[idx] += du;
-                    let impulse = -rho_w * a * cell_vol * du;
-                    let r = pos - self.bodies[b_idx].position;
-                    let wrench = [impulse, 0.0, 0.0, 0.0, r.z * impulse, -r.y * impulse];
-                    let dv = self.mass_matrices[b_idx].inv_mul(&wrench);
+        // Pass 2: apply synchronous tangential drag on fluid faces and accumulate opposite wrenches.
+        self.body_vel_next.resize(k_bodies, [0.0; 6]);
+        self.body_vel_next.fill([0.0; 6]);
+        {
+            let mask = &self.fluid.mask;
+            let phi_ls = &self.fluid.phi_ls;
+            let bodies = &self.bodies;
+            let vel_star = &self.body_vel_star;
+            let gamma_b = &self.body_drag_gamma;
+            let wrenches = &mut self.body_vel_next;
+            visit_noslip_faces_mut(
+                dims,
+                mask,
+                phi_ls,
+                base_solid,
+                theta_min,
+                &mut self.fluid.u,
+                &mut self.fluid.v,
+                &mut self.fluid.w,
+                |axis, u_face, pos, w_ke| {
+                    let (b_idx, c_vec) = nearest_body_drag_dir(bodies, pos, axis);
+                    let u_body = dot6(&c_vec, &vel_star[b_idx]);
+                    let du = gamma_b[b_idx] * (u_body - *u_face);
+                    *u_face += du;
+                    let impulse = -(rho_w * cell_vol * w_ke) * du;
                     for m in 0..6 {
-                        self.body_vel_star[b_idx][m] += dv[m];
+                        wrenches[b_idx][m] += impulse * c_vec[m];
                     }
-                }
+                },
+            );
+        }
+
+        for b_idx in 0..k_bodies {
+            let dv = self.mass_matrices[b_idx].inv_mul(&self.body_vel_next[b_idx]);
+            for m in 0..6 {
+                self.body_vel_star[b_idx][m] += dv[m];
             }
         }
     }
@@ -1186,8 +1186,6 @@ impl CoupledFreeSurfaceSolver {
         }
         let n_cells = self.fluid.dims.cell_count();
         let h = self.fluid.dims.h;
-        let dt_inv_scale = (h * h) / (1.0_f64); // tolerance reference
-        let _ = dt_inv_scale;
 
         // Build Jacobi preconditioner diagonal (fluid diagonal + rank-6 body diagonal) in `excess_vol`
         // (reused as pre-allocated `diag_precond` scratch, zero heap allocs).
@@ -1280,7 +1278,6 @@ impl CoupledFreeSurfaceSolver {
             // Matrix-free operator apply using `self.d` -> `self.q_vec` (zero heap allocation).
             apply_coupled_op_slices(
                 &self.fluid,
-                &self.bodies,
                 &self.mass_matrices,
                 &self.jacobians,
                 &self.active,
@@ -1392,12 +1389,11 @@ impl CoupledFreeSurfaceSolver {
             let mut v_next = self.body_vel_star[b_idx];
             if control != CouplingControl::SkipCouplingControl {
                 let jtp = jac.transpose_mul(&self.p_kin);
-                let mut dv = mass.inv_mul(&jtp);
+                let dv = mass.inv_mul(&jtp);
                 let factor = dt * rho_w / density_scale;
                 for m in 0..6 {
                     v_next[m] += factor * dv[m];
                 }
-                let _ = &mut dv;
             }
             self.body_vel_next[b_idx] = v_next;
             body.set_generalised_velocity(v_next);
@@ -1946,9 +1942,43 @@ impl CoupledFreeSurfaceSolver {
         total_moved
     }
 
-    fn bfs_redistribute_pore(&mut self, start: usize, mut amount: f64, is_excess: bool) -> f64 {
+    fn open_bfs_neighbours(
+        &self,
+        c: usize,
+        start: usize,
+        allow_solid_start_exit: bool,
+    ) -> [Option<usize>; 6] {
         let dims = self.fluid.dims;
         let (nx, ny, nz) = (dims.nx, dims.ny, dims.nz);
+        let i = c % nx;
+        let j = (c / nx) % ny;
+        let k = c / (nx * ny);
+        let solid_exit = allow_solid_start_exit && c == start && self.fluid.mask.solid[c] != 0;
+
+        let open_x = |u_idx: usize| -> bool {
+            self.fluid.mask.ax[u_idx] > 0.0
+                || (solid_exit && self.base_mask.as_ref().is_none_or(|bm| bm.ax[u_idx] > 0.0))
+        };
+        let open_y = |v_idx: usize| -> bool {
+            self.fluid.mask.ay[v_idx] > 0.0
+                || (solid_exit && self.base_mask.as_ref().is_none_or(|bm| bm.ay[v_idx] > 0.0))
+        };
+        let open_z = |w_idx: usize| -> bool {
+            self.fluid.mask.az[w_idx] > 0.0
+                || (solid_exit && self.base_mask.as_ref().is_none_or(|bm| bm.az[w_idx] > 0.0))
+        };
+
+        [
+            (i > 0 && open_x(dims.u_idx(i, j, k))).then(|| dims.cell_idx(i - 1, j, k)),
+            (i + 1 < nx && open_x(dims.u_idx(i + 1, j, k))).then(|| dims.cell_idx(i + 1, j, k)),
+            (j > 0 && open_y(dims.v_idx(i, j, k))).then(|| dims.cell_idx(i, j - 1, k)),
+            (j + 1 < ny && open_y(dims.v_idx(i, j + 1, k))).then(|| dims.cell_idx(i, j + 1, k)),
+            (k > 0 && open_z(dims.w_idx(i, j, k))).then(|| dims.cell_idx(i, j, k - 1)),
+            (k + 1 < nz && open_z(dims.w_idx(i, j, k + 1))).then(|| dims.cell_idx(i, j, k + 1)),
+        ]
+    }
+
+    fn bfs_redistribute_pore(&mut self, start: usize, mut amount: f64, is_excess: bool) -> f64 {
         self.visited_cells.fill(false);
         self.bfs_queue.clear();
         self.visited_cells[start] = true;
@@ -1959,17 +1989,7 @@ impl CoupledFreeSurfaceSolver {
             if amount <= 1e-16 {
                 break;
             }
-            let i = c % nx;
-            let j = (c / nx) % ny;
-            let k = c / (nx * ny);
-            let nbs = [
-                (i > 0).then(|| dims.cell_idx(i - 1, j, k)),
-                (i + 1 < nx).then(|| dims.cell_idx(i + 1, j, k)),
-                (j > 0).then(|| dims.cell_idx(i, j - 1, k)),
-                (j + 1 < ny).then(|| dims.cell_idx(i, j + 1, k)),
-                (k > 0).then(|| dims.cell_idx(i, j, k - 1)),
-                (k + 1 < nz).then(|| dims.cell_idx(i, j, k + 1)),
-            ];
+            let nbs = self.open_bfs_neighbours(c, start, is_excess);
             for nb in nbs.into_iter().flatten() {
                 if self.visited_cells[nb] || self.fluid.mask.solid[nb] != 0 {
                     continue;
@@ -2027,7 +2047,17 @@ impl CoupledFreeSurfaceSolver {
             }
         }
 
-        self.refresh_geometry()?;
+        // Stamp updated mask and mass matrices at pose n+1 before pore reconciliation;
+        // Jacobians are rebuilt afterwards once reconciled `fill` and `phi_ls` are final.
+        let stamp = stamp_coupled_bodies_with_control(
+            self.fluid.dims,
+            self.base_mask.as_ref(),
+            &self.bodies,
+            self.params.slip,
+            self.params.control,
+        )?;
+        self.fluid.mask = stamp.mask;
+        self.mass_matrices = stamp.mass_matrices;
 
         // Maintain energy-monotone face velocity scaling when apertures expand behind moving bodies.
         for (u, (&a_old, &a_new)) in
@@ -2131,6 +2161,8 @@ impl CoupledFreeSurfaceSolver {
         self.fluid.ledger.remainder_kg = self.fluid.ledger.current_kg
             - self.fluid.ledger.initial_kg
             - self.fluid.ledger.divergence_account_kg;
+        self.fluid.recompute_level_set();
+        self.rebuild_jacobians();
 
         Ok(moved_kg)
     }
@@ -2138,8 +2170,6 @@ impl CoupledFreeSurfaceSolver {
     /// Pulls `amount` of pore liquid volume conservatively from the nearest free-surface cells
     /// (open liquid cells adjacent to a partially-filled or air cell) to keep submerged wakes wet.
     fn bfs_pull_from_free_surface(&mut self, start: usize, mut amount: f64) -> f64 {
-        let dims = self.fluid.dims;
-        let (nx, ny, nz) = (dims.nx, dims.ny, dims.nz);
         self.visited_cells.fill(false);
         self.bfs_queue.clear();
         self.visited_cells[start] = true;
@@ -2150,17 +2180,7 @@ impl CoupledFreeSurfaceSolver {
             if amount <= 1e-16 {
                 break;
             }
-            let i = c % nx;
-            let j = (c / nx) % ny;
-            let k = c / (nx * ny);
-            let nbs = [
-                (i > 0).then(|| dims.cell_idx(i - 1, j, k)),
-                (i + 1 < nx).then(|| dims.cell_idx(i + 1, j, k)),
-                (j > 0).then(|| dims.cell_idx(i, j - 1, k)),
-                (j + 1 < ny).then(|| dims.cell_idx(i, j + 1, k)),
-                (k > 0).then(|| dims.cell_idx(i, j, k - 1)),
-                (k + 1 < nz).then(|| dims.cell_idx(i, j, k + 1)),
-            ];
+            let nbs = self.open_bfs_neighbours(c, start, false);
             for nb in nbs.into_iter().flatten() {
                 if self.visited_cells[nb] || self.fluid.mask.solid[nb] != 0 {
                     continue;
@@ -2369,10 +2389,181 @@ fn zero_closed_face_velocities(fluid: &mut ClsvofGrid) {
     }
 }
 
+#[inline]
+fn face_ke_weight_raw(solid: &[u8], phi_ls: &[f64], c_l: usize, c_r: usize, a: f64, theta_min: f64) -> f64 {
+    let act_l = solid[c_l] == 0 && phi_ls[c_l] < 0.0;
+    let act_r = solid[c_r] == 0 && phi_ls[c_r] < 0.0;
+    match (act_l, act_r) {
+        (true, true) => a,
+        (true, false) => {
+            let abs_l = phi_ls[c_l].abs();
+            let abs_a = phi_ls[c_r].abs();
+            a * (abs_l / (abs_l + abs_a).max(1e-30)).clamp(theta_min, 1.0)
+        }
+        (false, true) => {
+            let abs_l = phi_ls[c_r].abs();
+            let abs_a = phi_ls[c_l].abs();
+            a * (abs_l / (abs_l + abs_a).max(1e-30)).clamp(theta_min, 1.0)
+        }
+        (false, false) => 0.0,
+    }
+}
+
+#[inline]
+fn nearest_body_drag_dir(bodies: &[CoupledRigidBody], pos: Vec3, axis: usize) -> (usize, [f64; 6]) {
+    let mut best_idx = 0usize;
+    let mut best_d = f64::INFINITY;
+    for (idx, body) in bodies.iter().enumerate() {
+        let d = body.sdf_world(pos);
+        if d < best_d {
+            best_d = d;
+            best_idx = idx;
+        }
+    }
+    let r = pos - bodies[best_idx].position;
+    let c_vec = match axis {
+        0 => [1.0, 0.0, 0.0, 0.0, r.z, -r.y],
+        1 => [0.0, 1.0, 0.0, -r.z, 0.0, r.x],
+        _ => [0.0, 0.0, 1.0, r.y, -r.x, 0.0],
+    };
+    (best_idx, c_vec)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn visit_noslip_faces_mut(
+    dims: FluidDims,
+    mask: &SolidMask,
+    phi_ls: &[f64],
+    base_solid: Option<&[u8]>,
+    theta_min: f64,
+    u: &mut [f64],
+    v: &mut [f64],
+    w: &mut [f64],
+    mut visitor: impl FnMut(usize, &mut f64, Vec3, f64),
+) {
+    let (nx, ny, nz) = (dims.nx, dims.ny, dims.nz);
+    let h = dims.h;
+    let is_body_cell = |c: usize| -> bool { mask.solid[c] != 0 && !base_solid.is_some_and(|bs| bs[c] != 0) };
+    let offsets = [(-1isize, 0isize), (1, 0), (0, -1), (0, 1)];
+
+    // x-faces (`u`) touching body cells across y or z.
+    for k in 0..nz {
+        let zf = dims.origin.z + (k as f64 + 0.5) * h;
+        for j in 0..ny {
+            let yf = dims.origin.y + (j as f64 + 0.5) * h;
+            for i in 1..nx {
+                let idx = dims.u_idx(i, j, k);
+                let a = mask.ax[idx];
+                if a <= 0.0 {
+                    continue;
+                }
+                let w_ke = face_ke_weight_raw(
+                    &mask.solid,
+                    phi_ls,
+                    dims.cell_idx(i - 1, j, k),
+                    dims.cell_idx(i, j, k),
+                    a,
+                    theta_min,
+                );
+                if w_ke <= 0.0 {
+                    continue;
+                }
+                if offsets.iter().any(|&(dj, dk)| {
+                    let nj = j as isize + dj;
+                    let nk = k as isize + dk;
+                    nj >= 0
+                        && nj < ny as isize
+                        && nk >= 0
+                        && nk < nz as isize
+                        && (is_body_cell(dims.cell_idx(i - 1, nj as usize, nk as usize))
+                            || is_body_cell(dims.cell_idx(i, nj as usize, nk as usize)))
+                }) {
+                    visitor(0, &mut u[idx], Vec3::new(dims.origin.x + i as f64 * h, yf, zf), w_ke);
+                }
+            }
+        }
+    }
+
+    // y-faces (`v`) touching body cells across x or z.
+    for k in 0..nz {
+        let zf = dims.origin.z + (k as f64 + 0.5) * h;
+        for j in 1..ny {
+            let yf = dims.origin.y + j as f64 * h;
+            for i in 0..nx {
+                let idx = dims.v_idx(i, j, k);
+                let a = mask.ay[idx];
+                if a <= 0.0 {
+                    continue;
+                }
+                let w_ke = face_ke_weight_raw(
+                    &mask.solid,
+                    phi_ls,
+                    dims.cell_idx(i, j - 1, k),
+                    dims.cell_idx(i, j, k),
+                    a,
+                    theta_min,
+                );
+                if w_ke <= 0.0 {
+                    continue;
+                }
+                if offsets.iter().any(|&(di, dk)| {
+                    let ni = i as isize + di;
+                    let nk = k as isize + dk;
+                    ni >= 0
+                        && ni < nx as isize
+                        && nk >= 0
+                        && nk < nz as isize
+                        && (is_body_cell(dims.cell_idx(ni as usize, j - 1, nk as usize))
+                            || is_body_cell(dims.cell_idx(ni as usize, j, nk as usize)))
+                }) {
+                    visitor(1, &mut v[idx], Vec3::new(dims.origin.x + (i as f64 + 0.5) * h, yf, zf), w_ke);
+                }
+            }
+        }
+    }
+
+    // z-faces (`w`) touching body cells across x or y.
+    for k in 1..nz {
+        let zf = dims.origin.z + k as f64 * h;
+        for j in 0..ny {
+            let yf = dims.origin.y + (j as f64 + 0.5) * h;
+            for i in 0..nx {
+                let idx = dims.w_idx(i, j, k);
+                let a = mask.az[idx];
+                if a <= 0.0 {
+                    continue;
+                }
+                let w_ke = face_ke_weight_raw(
+                    &mask.solid,
+                    phi_ls,
+                    dims.cell_idx(i, j, k - 1),
+                    dims.cell_idx(i, j, k),
+                    a,
+                    theta_min,
+                );
+                if w_ke <= 0.0 {
+                    continue;
+                }
+                if offsets.iter().any(|&(di, dj)| {
+                    let ni = i as isize + di;
+                    let nj = j as isize + dj;
+                    ni >= 0
+                        && ni < nx as isize
+                        && nj >= 0
+                        && nj < ny as isize
+                        && (is_body_cell(dims.cell_idx(ni as usize, nj as usize, k - 1))
+                            || is_body_cell(dims.cell_idx(ni as usize, nj as usize, k)))
+                }) {
+                    visitor(2, &mut w[idx], Vec3::new(dims.origin.x + (i as f64 + 0.5) * h, yf, zf), w_ke);
+                }
+            }
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn apply_coupled_op_slices(
     fluid: &ClsvofGrid,
-    bodies: &[CoupledRigidBody],
     mass_matrices: &[CutCellMassMatrix],
     jacobians: &[CouplingJacobian],
     active: &[bool],
@@ -2457,9 +2648,8 @@ fn apply_coupled_op_slices(
     let scale = fluid.params.rho_water / dims.h;
     let density_scale = if control == CouplingControl::DensityPlus10PctControl { 1.1 } else { 1.0 };
     let non_sym = control == CouplingControl::NonSymmetricJacobianControl;
-    let _ = bodies;
 
-    for (b_idx, (jac, mass)) in jacobians.iter().zip(mass_matrices.iter()).enumerate() {
+    for (jac, mass) in jacobians.iter().zip(mass_matrices.iter()) {
         let mut q = [0.0_f64; 6];
         for &(cell, row) in &jac.entries {
             if active[cell] {
@@ -2475,7 +2665,6 @@ fn apply_coupled_op_slices(
                 *wk /= density_scale;
             }
         }
-        let _ = b_idx;
         for &(cell, row) in &jac.entries {
             if active[cell] {
                 let mut contrib = dot6(&row, &w);
