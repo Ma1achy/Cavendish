@@ -27,8 +27,10 @@ use super::octree_projection::{OctreeFluidState, OctreeMgHierarchy, OctreePoisso
 use super::response::{FluidResponseMap, FluidResponseSpec, collect_flight_nodes, eval_cell_response};
 use super::{FluidError, FluidResponseControl};
 use crate::Vec3;
-use crate::forward::Reading;
-use crate::voxel::kernel::cube_potential;
+use crate::forward::{Channel, Reading, Sign};
+use crate::voxel::kernel::{
+    CLOSED_FORM_ROUNDING, DIFFERENCE_EPSILON, MAX_SPLIT_DEPTH, cube_difference, cube_potential,
+};
 use crate::voxel::morton::{block, child};
 
 /// Paired failing control-arm selector for goal-oriented octree refinement (`TASK-S9-03`, `TASK-S9-05`).
@@ -89,7 +91,7 @@ impl OctreeResponseMap {
     /// # Errors
     /// Returns [`FluidError::InvalidParams`] if `spec` is invalid.
     pub fn build(grid: &OctreeGrid, spec: FluidResponseSpec) -> Result<Self, FluidError> {
-        Self::build_internal(grid, spec, &[], true, false)
+        Self::build_internal(grid, spec, &[], true, false, None)
     }
 
     /// Builds an instantaneous tower response map without computing spatial gradients `grad_r`
@@ -98,7 +100,7 @@ impl OctreeResponseMap {
     /// # Errors
     /// Returns [`FluidError::InvalidParams`] if `spec` is invalid.
     pub fn build_readout(grid: &OctreeGrid, spec: FluidResponseSpec) -> Result<Self, FluidError> {
-        Self::build_internal(grid, spec, &[], false, false)
+        Self::build_internal(grid, spec, &[], false, false, None)
     }
 
     /// Builds an instantaneous tower response map using explicit flight-time panel `breaks_s`.
@@ -110,7 +112,7 @@ impl OctreeResponseMap {
         spec: FluidResponseSpec,
         breaks_s: &[f64],
     ) -> Result<Self, FluidError> {
-        Self::build_internal(grid, spec, breaks_s, true, false)
+        Self::build_internal(grid, spec, breaks_s, true, false, None)
     }
 
     /// Builds an instantaneous tower response map including spatial gradients `grad_r` and
@@ -119,7 +121,7 @@ impl OctreeResponseMap {
     /// # Errors
     /// Returns [`FluidError::InvalidParams`] if `spec` is invalid.
     pub fn build_with_dipole(grid: &OctreeGrid, spec: FluidResponseSpec) -> Result<Self, FluidError> {
-        Self::build_internal(grid, spec, &[], true, true)
+        Self::build_internal(grid, spec, &[], true, true, None)
     }
 
     /// Builds a readout tower response map with converged first-order dipole moments
@@ -128,7 +130,7 @@ impl OctreeResponseMap {
     /// # Errors
     /// Returns [`FluidError::InvalidParams`] if `spec` is invalid.
     pub fn build_readout_with_dipole(grid: &OctreeGrid, spec: FluidResponseSpec) -> Result<Self, FluidError> {
-        Self::build_internal(grid, spec, &[], false, true)
+        Self::build_internal(grid, spec, &[], false, true, None)
     }
 
     /// Builds a dipole-equipped tower response map using explicit flight-time panel `breaks_s`.
@@ -140,7 +142,7 @@ impl OctreeResponseMap {
         spec: FluidResponseSpec,
         breaks_s: &[f64],
     ) -> Result<Self, FluidError> {
-        Self::build_internal(grid, spec, breaks_s, true, true)
+        Self::build_internal(grid, spec, breaks_s, true, true, None)
     }
 
     /// Returns `true` when first-order dipole weights are populated for all leaves.
@@ -155,8 +157,18 @@ impl OctreeResponseMap {
         breaks_s: &[f64],
         compute_grad: bool,
         compute_dipole: bool,
+        reuse: Option<(&OctreeGrid, &Self)>,
     ) -> Result<Self, FluidError> {
         spec.validate()?;
+        let valid_reuse = reuse.filter(|&(og, om)| {
+            og.dims == grid.dims
+                && om.dims == grid.dims
+                && om.spec == spec
+                && om.mass_weights_rad_kg.len() == og.leaf_count()
+                && om.grad_r_rad_per_kg_m.len() == og.leaf_count()
+                && om.leaf_volumes_m3.len() == og.leaf_count()
+                && (!compute_dipole || om.has_dipole_weights())
+        });
         let nodes = collect_flight_nodes(&spec.instrument, breaks_s);
         let n = grid.leaf_count();
         let mut mass_weights_rad_kg = Vec::with_capacity(n);
@@ -165,9 +177,25 @@ impl OctreeResponseMap {
             if compute_dipole { Vec::with_capacity(n) } else { Vec::new() };
         let mut grad_r_rad_per_kg_m = Vec::with_capacity(n);
         let mut leaf_volumes_m3 = Vec::with_capacity(n);
-        let dipole_ctx = if compute_dipole { Some(DipoleContext::new(spec, &nodes)) } else { None };
+        let mut dipole_ctx: Option<DipoleContext<'_>> = None;
 
         for &leaf in grid.leaves() {
+            if let Some((og, om)) = valid_reuse
+                && let Some(old_idx) = og.index_table().get(leaf.key, leaf.level)
+            {
+                mass_weights_rad_kg.push(om.mass_weights_rad_kg[old_idx]);
+                density_weights_rad_per_kg_m3.push(om.density_weights_rad_per_kg_m3[old_idx]);
+                if compute_dipole {
+                    dipole_weights_rad_m_per_kg_m3.push(om.dipole_weights_rad_m_per_kg_m3[old_idx]);
+                }
+                grad_r_rad_per_kg_m.push(if compute_grad {
+                    om.grad_r_rad_per_kg_m[old_idx]
+                } else {
+                    Vec3::ZERO
+                });
+                leaf_volumes_m3.push(om.leaf_volumes_m3[old_idx]);
+                continue;
+            }
             let centre = leaf.centre(&grid.dims);
             let h = leaf.pitch(&grid.dims);
             let vol = h * h * h;
@@ -235,8 +263,9 @@ impl OctreeResponseMap {
             };
 
             let w_rho = w_mass * vol;
-            if let Some(ref ctx) = dipole_ctx {
-                dipole_weights_rad_m_per_kg_m3.push(ctx.eval_leaf_dipole(centre, h, w_rho));
+            if compute_dipole {
+                let ctx = dipole_ctx.get_or_insert_with(|| DipoleContext::new(spec, &nodes));
+                dipole_weights_rad_m_per_kg_m3.push(ctx.eval_leaf_dipole(centre, h));
             }
             mass_weights_rad_kg.push(w_mass);
             density_weights_rad_per_kg_m3.push(w_rho);
@@ -576,7 +605,29 @@ impl MultiTowerResponseMap {
         for &spec in specs {
             tower_maps.push(OctreeResponseMap::build(grid, spec)?);
         }
+        Self::from_tower_maps(grid, tower_maps, mode)
+    }
 
+    fn remap_to_grid(&self, old_grid: &OctreeGrid, new_grid: &OctreeGrid) -> Result<Self, FluidError> {
+        let mut tower_maps = Vec::with_capacity(self.tower_maps.len());
+        for tm in &self.tower_maps {
+            tower_maps.push(OctreeResponseMap::build_internal(
+                new_grid,
+                tm.spec,
+                &[],
+                true,
+                tm.has_dipole_weights(),
+                Some((old_grid, tm)),
+            )?);
+        }
+        Self::from_tower_maps(new_grid, tower_maps, self.mode.clone())
+    }
+
+    fn from_tower_maps(
+        grid: &OctreeGrid,
+        tower_maps: Vec<OctreeResponseMap>,
+        mode: ResponseCombineMode,
+    ) -> Result<Self, FluidError> {
         let n = grid.leaf_count();
         let leaf_volumes_m3 = tower_maps[0].leaf_volumes_m3.clone();
         let mut effective_density_weights = vec![0.0_f64; n];
@@ -1027,9 +1078,11 @@ struct DipoleContext<'a> {
     spec: FluidResponseSpec,
     nodes: &'a [(f64, f64, f64, f64)],
     singularities: Vec<Vec3>,
-    gl4: GlRule,
     gl5: GlRule,
     gl6: GlRule,
+    gl7: GlRule,
+    gl8: GlRule,
+    gl10: GlRule,
 }
 
 impl<'a> DipoleContext<'a> {
@@ -1042,7 +1095,32 @@ impl<'a> DipoleContext<'a> {
                 singularities.push(Vec3::new(spec.tower.x, spec.tower.y, spec.tower.z + h_sep + upper));
             }
         }
-        Self { spec, nodes, singularities, gl4: GlRule::new(4), gl5: GlRule::new(5), gl6: GlRule::new(6) }
+        Self {
+            spec,
+            nodes,
+            singularities,
+            gl5: GlRule::new(5),
+            gl6: GlRule::new(6),
+            gl7: GlRule::new(7),
+            gl8: GlRule::new(8),
+            gl10: GlRule::new(10),
+        }
+    }
+
+    fn rule_for_dist(&self, dist: f64, h: f64) -> Option<&GlRule> {
+        if dist >= 16.0 * h {
+            Some(&self.gl5)
+        } else if dist >= 6.0 * h {
+            Some(&self.gl6)
+        } else if dist >= 3.5 * h {
+            Some(&self.gl7)
+        } else if dist >= 2.0 * h {
+            Some(&self.gl8)
+        } else if dist >= 1.1 * h {
+            Some(&self.gl10)
+        } else {
+            None
+        }
     }
 
     fn box_dist_to_singularities(&self, centre: Vec3, h: f64) -> f64 {
@@ -1060,66 +1138,121 @@ impl<'a> DipoleContext<'a> {
     fn eval_dipole_gl(&self, centre: Vec3, h: f64, rule: &GlRule) -> Vec3 {
         let half = 0.5 * h;
         let dip_scale = half * half * half * half;
-        let heights = [0.0, self.spec.instrument.ifo_separation];
         let phase_scale = self.spec.instrument.phase_scale();
-        let mut m_sum = Vec3::ZERO;
-        for (&xi, &wx) in rule.nodes.iter().zip(rule.weights.iter()) {
+        let h1_sep = self.spec.instrument.ifo_separation;
+        let (use_lower, use_upper, s0, s1) = match self.spec.channel {
+            Channel::Lower => (true, false, 1.0_f64, 0.0_f64),
+            Channel::Upper => (false, true, 0.0_f64, 1.0_f64),
+            Channel::Gradiometer => match self.spec.instrument.sign {
+                Sign::LowerMinusUpper => (true, true, 1.0_f64, -1.0_f64),
+                Sign::UpperMinusLower => (true, true, -1.0_f64, 1.0_f64),
+            },
+        };
+
+        let n = rule.nodes.len();
+        let mut dx2_arr = [0.0_f64; 10];
+        let mut dy2_arr = [0.0_f64; 10];
+        let mut wx_xi = [0.0_f64; 10];
+        let mut wy_eta = [0.0_f64; 10];
+        for i in 0..n {
+            let xi = rule.nodes[i];
             let dx = centre.x + half * xi - self.spec.tower.x;
-            let dx2 = dx * dx;
-            for (&eta, &wy) in rule.nodes.iter().zip(rule.weights.iter()) {
-                let dy = centre.y + half * eta - self.spec.tower.y;
-                let across = dx2 + dy * dy;
-                let wxy = wx * wy;
-                for (&zeta, &wz) in rule.nodes.iter().zip(rule.weights.iter()) {
-                    let dz = centre.z + half * zeta - self.spec.tower.z;
-                    let mut sum0 = 0.0_f64;
-                    let mut sum1 = 0.0_f64;
-                    for &(_, weight, lower, upper) in self.nodes {
-                        let b0 = heights[0] + lower - dz;
-                        let a0 = heights[0] + upper - dz;
-                        let d0 = -((across + a0 * a0).sqrt().recip() - (across + b0 * b0).sqrt().recip());
-                        let b1 = heights[1] + lower - dz;
-                        let a1 = heights[1] + upper - dz;
-                        let d1 = -((across + a1 * a1).sqrt().recip() - (across + b1 * b1).sqrt().recip());
-                        sum0 += weight * d0;
-                        sum1 += weight * d1;
+            let dy = centre.y + half * xi - self.spec.tower.y;
+            dx2_arr[i] = dx * dx;
+            dy2_arr[i] = dy * dy;
+            wx_xi[i] = rule.weights[i] * xi;
+            wy_eta[i] = rule.weights[i] * xi;
+        }
+
+        let mut stack_buf = [(0.0_f64, 0.0_f64, 0.0_f64, 0.0_f64, 0.0_f64, 0.0_f64); 64];
+        let mut heap_buf = if self.nodes.len() > 64 {
+            vec![(0.0, 0.0, 0.0, 0.0, 0.0, 0.0); self.nodes.len()]
+        } else {
+            Vec::new()
+        };
+        let z_terms: &mut [(f64, f64, f64, f64, f64, f64)] =
+            if self.nodes.len() <= 64 { &mut stack_buf[..self.nodes.len()] } else { &mut heap_buf };
+
+        let mut mx = 0.0_f64;
+        let mut my = 0.0_f64;
+        let mut mz = 0.0_f64;
+
+        for k in 0..n {
+            let zeta = rule.nodes[k];
+            let wz = rule.weights[k];
+            let dz = centre.z + half * zeta - self.spec.tower.z;
+            for (slot, &(_, weight, lower, upper)) in z_terms.iter_mut().zip(self.nodes.iter()) {
+                let w_gap = weight * phase_scale * (upper - lower);
+                let b0 = lower - dz;
+                let a0 = upper - dz;
+                let b1 = h1_sep + lower - dz;
+                let a1 = h1_sep + upper - dz;
+                *slot = (a0 * a0, b0 * b0, s0 * w_gap * (b0 + a0), a1 * a1, b1 * b1, s1 * w_gap * (b1 + a1));
+            }
+
+            let mut mx_k = 0.0_f64;
+            let mut my_k = 0.0_f64;
+            let mut mz_k = 0.0_f64;
+            for i in 0..n {
+                let dx2 = dx2_arr[i];
+                let wx = rule.weights[i];
+                let wxi = wx_xi[i];
+                for j in 0..n {
+                    let across = dx2 + dy2_arr[j];
+                    let mut r_val = 0.0_f64;
+                    if use_lower {
+                        for &(a0_sq, b0_sq, num0, _, _, _) in &*z_terms {
+                            let ra0 = (across + a0_sq).sqrt();
+                            let rb0 = (across + b0_sq).sqrt();
+                            r_val += num0 / (ra0 * rb0 * (ra0 + rb0));
+                        }
                     }
-                    let r_val = Reading { lower: phase_scale * sum0, upper: phase_scale * sum1 }
-                        .channel(self.spec.channel, self.spec.instrument.sign);
-                    let w = wxy * wz * r_val;
-                    m_sum = m_sum + Vec3::new(xi * w, eta * w, zeta * w);
+                    if use_upper {
+                        for &(_, _, _, a1_sq, b1_sq, num1) in &*z_terms {
+                            let ra1 = (across + a1_sq).sqrt();
+                            let rb1 = (across + b1_sq).sqrt();
+                            r_val += num1 / (ra1 * rb1 * (ra1 + rb1));
+                        }
+                    }
+                    let wy = rule.weights[j];
+                    mx_k += wxi * wy * r_val;
+                    my_k += wx * wy_eta[j] * r_val;
+                    mz_k += wx * wy * r_val;
                 }
             }
+            mx += wz * mx_k;
+            my += wz * my_k;
+            mz += (wz * zeta) * mz_k;
         }
-        m_sum * dip_scale
+        Vec3::new(mx * dip_scale, my * dip_scale, mz * dip_scale)
     }
 
-    fn eval_leaf_dipole(&self, centre: Vec3, h: f64, _w_rho: f64) -> Vec3 {
+    fn eval_leaf_dipole(&self, centre: Vec3, h: f64) -> Vec3 {
         let dist = self.box_dist_to_singularities(centre, h);
-        if dist >= 10.0 * h {
-            return self.eval_dipole_gl(centre, h, &self.gl4);
-        }
-        if dist >= 5.0 * h {
-            return self.eval_dipole_gl(centre, h, &self.gl5);
-        }
-        if dist >= 2.8 * h {
-            return self.eval_dipole_gl(centre, h, &self.gl6);
+        if let Some(rule) = self.rule_for_dist(dist, h) {
+            return self.eval_dipole_gl(centre, h, rule);
         }
         self.eval_dipole_closed_form(centre, h)
     }
 
     /// Exact closed-form evaluation of `int_Omega R(x) (x - c) dV` for near-tower / singular leaves
-    /// via the Divergence Theorem `int_Omega (x - s)/r dV = oint r n dS` and `cube_potential`.
+    /// via the Divergence Theorem `int_Omega (x - s)/r dV = oint r n dS` and `cube_potential`,
+    /// falling back to adaptive octant superposition when small `upper - lower` gaps would lose
+    /// digits to closed-form cancellation.
     fn eval_dipole_closed_form(&self, centre: Vec3, h: f64) -> Vec3 {
         let heights = [0.0, self.spec.instrument.ifo_separation];
         let mut sum = [Vec3::ZERO; 2];
         for &(_, weight, lower, upper) in self.nodes {
+            let gap = lower - upper;
+            if gap == 0.0 {
+                continue;
+            }
             for (idx, &h_sep) in heights.iter().enumerate() {
                 let s_below =
                     Vec3::new(self.spec.tower.x, self.spec.tower.y, self.spec.tower.z + h_sep + lower);
                 let s_above =
                     Vec3::new(self.spec.tower.x, self.spec.tower.y, self.spec.tower.z + h_sep + upper);
-                let dip = point_inv_r_dipole(centre, h, s_below) - point_inv_r_dipole(centre, h, s_above);
+                let dip = self.pair_dipole_within(centre, h, s_below, s_above, gap, 0);
                 sum[idx] = sum[idx] + dip * weight;
             }
         }
@@ -1132,10 +1265,103 @@ impl<'a> DipoleContext<'a> {
             .channel(self.spec.channel, self.spec.instrument.sign);
         Vec3::new(x, y, z)
     }
+
+    fn eval_pair_dipole_gl(
+        &self,
+        centre: Vec3,
+        h: f64,
+        s_below: Vec3,
+        s_above: Vec3,
+        gap: f64,
+        rule: &GlRule,
+    ) -> Vec3 {
+        let half = 0.5 * h;
+        let dip_scale = half * half * half * half;
+        let mut m_sum = Vec3::ZERO;
+        for (&xi, &wx) in rule.nodes.iter().zip(rule.weights.iter()) {
+            let dx = centre.x + half * xi - self.spec.tower.x;
+            let dx2 = dx * dx;
+            for (&eta, &wy) in rule.nodes.iter().zip(rule.weights.iter()) {
+                let dy = centre.y + half * eta - self.spec.tower.y;
+                let across = dx2 + dy * dy;
+                let wxy = wx * wy;
+                for (&zeta, &wz) in rule.nodes.iter().zip(rule.weights.iter()) {
+                    let z = centre.z + half * zeta;
+                    let b = s_below.z - z;
+                    let a = s_above.z - z;
+                    let ra = (across + a * a).sqrt();
+                    let rb = (across + b * b).sqrt();
+                    let val = (-gap) * (b + a) / (ra * rb * (ra + rb));
+                    let w = wxy * wz * val;
+                    m_sum = m_sum + Vec3::new(xi * w, eta * w, zeta * w);
+                }
+            }
+        }
+        m_sum * dip_scale
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn pair_dipole_within(
+        &self,
+        centre: Vec3,
+        h: f64,
+        s_below: Vec3,
+        s_above: Vec3,
+        gap: f64,
+        depth: u32,
+    ) -> Vec3 {
+        let box_dist_pt = |s: Vec3| -> f64 {
+            let half = 0.5 * h;
+            let dx = ((s.x - centre.x).abs() - half).max(0.0);
+            let dy = ((s.y - centre.y).abs() - half).max(0.0);
+            let dz = ((s.z - centre.z).abs() - half).max(0.0);
+            (dx * dx + dy * dy + dz * dz).sqrt()
+        };
+        let dist = box_dist_pt(s_below).min(box_dist_pt(s_above));
+        if let Some(rule) = self.rule_for_dist(dist, h) {
+            return self.eval_pair_dipole_gl(centre, h, s_below, s_above, gap, rule);
+        }
+
+        let (dip_b, size_b) = point_inv_r_dipole_and_size(centre, h, s_below);
+        let (dip_a, size_a) = point_inv_r_dipole_and_size(centre, h, s_above);
+        let nearer = (centre - s_below).length().min((centre - s_above).length());
+        let rho = nearer.max(h);
+        let vol = h * h * h;
+        let scale = vol * (h / rho) * (gap.abs() / rho).min(1.0);
+        let rounding = CLOSED_FORM_ROUNDING * f64::EPSILON * (size_b + size_a);
+        if depth >= MAX_SPLIT_DEPTH || rounding <= DIFFERENCE_EPSILON * scale {
+            return dip_b - dip_a;
+        }
+
+        let h_c = 0.5 * h;
+        let v_c = h_c * h_c * h_c;
+        let q = 0.25 * h;
+        let mut total = Vec3::ZERO;
+        for o in 0..8usize {
+            let dx = if (o & 1) == 0 { -q } else { q };
+            let dy = if (o & 2) == 0 { -q } else { q };
+            let dz = if (o & 4) == 0 { -q } else { q };
+            let d = Vec3::new(dx, dy, dz);
+            let c_m = centre + d;
+            let w_m = v_c
+                * cube_difference(
+                    1.0,
+                    h_c,
+                    [s_below.x - c_m.x, s_below.y - c_m.y],
+                    s_below.z - c_m.z,
+                    s_above.z - c_m.z,
+                    gap,
+                );
+            let m_m = self.pair_dipole_within(c_m, h_c, s_below, s_above, gap, depth + 1);
+            total = total + m_m + d * w_m;
+        }
+        total
+    }
 }
 
-/// Evaluates `int_Omega (x - c) / |x - s| dV` over cube `centre + [-h/2, h/2]^3` in closed form.
-fn point_inv_r_dipole(centre: Vec3, h: f64, s: Vec3) -> Vec3 {
+/// Evaluates `int_Omega (x - c) / |x - s| dV` over cube `centre + [-h/2, h/2]^3` in closed form,
+/// alongside a rounding-size bound for cancellation detection (`TASK-S9-05`).
+fn point_inv_r_dipole_and_size(centre: Vec3, h: f64, s: Vec3) -> (Vec3, f64) {
     let half = 0.5 * h;
     let d = centre - s;
     let xs = [d.x - half, d.x + half];
@@ -1143,29 +1369,34 @@ fn point_inv_r_dipole(centre: Vec3, h: f64, s: Vec3) -> Vec3 {
     let zs = [d.z - half, d.z + half];
 
     let mut surf = Vec3::ZERO;
+    let mut size = 0.0_f64;
     for (i, &x) in xs.iter().enumerate() {
         for (j, &y) in ys.iter().enumerate() {
             for (k, &z) in zs.iter().enumerate() {
                 let sign = if (i + j + k) % 2 == 1 { 1.0 } else { -1.0 };
                 let r = (x * x + y * y + z * z).sqrt();
-                let fx = face_antideriv_r(y, z, x, r);
-                let fy = face_antideriv_r(z, x, y, r);
-                let fz = face_antideriv_r(x, y, z, r);
+                let (fx, sx) = face_antideriv_r_and_size(y, z, x, r);
+                let (fy, sy) = face_antideriv_r_and_size(z, x, y, r);
+                let (fz, sz) = face_antideriv_r_and_size(x, y, z, r);
                 surf = surf + Vec3::new(fx, fy, fz) * sign;
+                size += sx + sy + sz;
             }
         }
     }
 
     let vol = h * h * h;
     let int_inv_r = -cube_potential(vol, h, d);
-    surf + (s - centre) * int_inv_r
+    let offset = s - centre;
+    let mono_size = offset.length() * (vol / d.length().max(h));
+    (surf + offset * int_inv_r, size + mono_size)
 }
 
-/// Exact antiderivative `F(u, v; a)` satisfying `d^2 F / (du dv) = sqrt(a^2 + u^2 + v^2)`.
+/// Exact antiderivative `F(u, v; a)` satisfying `d^2 F / (du dv) = sqrt(a^2 + u^2 + v^2)` and
+/// the sum of term magnitudes for cancellation rounding estimation.
 #[inline]
-fn face_antideriv_r(u: f64, v: f64, a: f64, r: f64) -> f64 {
+fn face_antideriv_r_and_size(u: f64, v: f64, a: f64, r: f64) -> (f64, f64) {
     if r == 0.0 {
-        return 0.0;
+        return (0.0, 0.0);
     }
     let a2 = a * a;
     let u2 = u * u;
@@ -1181,7 +1412,9 @@ fn face_antideriv_r(u: f64, v: f64, a: f64, r: f64) -> f64 {
     let c_v = (1.0 / 6.0) * v * (v2 + 3.0 * a2);
     let t_ln_u = if c_v == 0.0 { 0.0 } else { c_v * safe_ln(u, a2 + v2) };
     let t_atan = if a == 0.0 { 0.0 } else { (1.0 / 3.0) * a * a2 * ((u * v) / (a * r)).atan() };
-    t_uvr + t_ln_v + t_ln_u - t_atan
+    let val = t_uvr + t_ln_v + t_ln_u - t_atan;
+    let size = t_uvr.abs() + t_ln_v.abs() + t_ln_u.abs() + t_atan.abs();
+    (val, size)
 }
 
 /// Evaluates the conservative sub-cell average of continuous field `f(x)` over `leaf` (exact
@@ -1488,6 +1721,7 @@ pub fn regrid_fluid_state_by_response(
         let etas: Vec<f64> = indicators.iter().map(|b| b.eta_rad).collect();
 
         // Phase A: conservative coarsening of homogeneous sibling groups (all-fluid or all-solid).
+        let pre_coarsen_grid = cur_grid.clone();
         let (next_g, next_sc, next_sol, merged_here) = coarsen_homogeneous_pass(
             cur_grid,
             cur_scalar,
@@ -1502,10 +1736,10 @@ pub fn regrid_fluid_state_by_response(
         cur_solid = next_sol;
         total_coarsened += merged_here;
 
-        // Re-evaluate indicators after coarsening if any merge occurred.
+        // Re-evaluate indicators after coarsening if any merge occurred (reusing untouched leaves).
         let indicators = if merged_here > 0 {
             let dr2 = density_anomaly_from_scalar(&cur_grid, &cur_scalar, &cur_solid, state, raw_theta_mode);
-            let resp2 = MultiTowerResponseMap::build(&cur_grid, specs, mode.clone())?;
+            let resp2 = resp.remap_to_grid(&pre_coarsen_grid, &cur_grid)?;
             compute_goal_indicators_with_solid(&cur_grid, &resp2, &dr2, Some(&cur_solid), config.control)?
         } else {
             indicators
@@ -1589,6 +1823,20 @@ pub fn regrid_fluid_state_with_ledger(
     dt: f64,
     step: usize,
 ) -> Result<(OctreeFluidState, GoalRefinementReport, RegridEvent), FluidError> {
+    let (next_state, report, event, _) =
+        regrid_fluid_state_with_ledger_cached(state, specs, mode, config, dt, step, None)?;
+    Ok((next_state, report, event))
+}
+
+pub(super) fn regrid_fluid_state_with_ledger_cached(
+    state: &OctreeFluidState,
+    specs: &[FluidResponseSpec],
+    mode: ResponseCombineMode,
+    config: GoalRefinementConfig,
+    dt: f64,
+    step: usize,
+    pre_map: Option<&OctreeResponseMap>,
+) -> Result<(OctreeFluidState, GoalRefinementReport, RegridEvent, Option<OctreeResponseMap>), FluidError> {
     if specs.is_empty() {
         return Err(FluidError::InvalidParams(
             "regrid_fluid_state_with_ledger requires at least one FluidResponseSpec".into(),
@@ -1603,10 +1851,30 @@ pub fn regrid_fluid_state_with_ledger(
             specs.len()
         )));
     }
-    let phi_before = evaluate_fluid_state_signal(state, specs, &mode, config.control)?;
+    let monopole_only = config.control == GoalRefinementControl::MonopoleOnlyReadoutControl;
+    let phi_before =
+        if let (Some(map), true) = (pre_map, specs.len() == 1 && mode == ResponseCombineMode::MaxAbs) {
+            map.contribute_fluid_state_with_control(state, config.control)?.total_phase_rad
+        } else {
+            evaluate_fluid_state_signal(state, specs, &mode, config.control)?
+        };
     let mass_before = state.scalar_mass();
     let (next_state, report) = regrid_fluid_state_by_response(state, specs, mode.clone(), config, dt)?;
-    let phi_after = evaluate_fluid_state_signal(&next_state, specs, &mode, config.control)?;
+    let (phi_after, post_map) = if specs.len() == 1 && mode == ResponseCombineMode::MaxAbs {
+        let reuse = pre_map.map(|m| (&state.op.grid, m));
+        let map = OctreeResponseMap::build_internal(
+            &next_state.op.grid,
+            specs[0],
+            &[],
+            false,
+            !monopole_only,
+            reuse,
+        )?;
+        let phi = map.contribute_fluid_state_with_control(&next_state, config.control)?.total_phase_rad;
+        (phi, Some(map))
+    } else {
+        (evaluate_fluid_state_signal(&next_state, specs, &mode, config.control)?, None)
+    };
     let mass_after = next_state.scalar_mass();
     let event = RegridEvent {
         step,
@@ -1618,7 +1886,7 @@ pub fn regrid_fluid_state_with_ledger(
         phi_after,
         delta_phi_regrid: phi_after - phi_before,
     };
-    Ok((next_state, report, event))
+    Ok((next_state, report, event, post_map))
 }
 
 fn evaluate_fluid_state_signal(

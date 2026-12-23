@@ -52,35 +52,35 @@ Let $(\mathcal{T}, \mathcal{F})$ be a 2:1 balanced octree (`OctreeGrid`, `Octree
   - Added `OctreeFluidState::perturbation_scalar_mass` computing $\sum_{\text{fluid}} V_i (\theta_i - \theta_{\text{ref}}(z_i))$ across fluid leaves.
 - **Piecewise-linear dipole readout, perturbation transfer & `RegridEvent` ledger (`crates/cav-core/src/fluid/octree_refine.rs`, re-exported from `crates/cav-core/src/fluid/mod.rs`):**
   - Extended `OctreeResponseMap` with `dipole_weights_rad_m_per_kg_m3: Vec<Vec3>`, `build_with_dipole`, `build_readout_with_dipole`, `build_with_dipole_and_breaks`, `has_dipole_weights`, `dot_density_anomaly_linear`, `contribute_density_anomaly_linear`, `contribute_fluid_state_linear`, and `contribute_fluid_state_with_control`, leaving existing monopole readout paths (`dot_density_anomaly`, `contribute_fluid_state`) untouched to preserve `0.000e0` `GR1`/`PR2` parity.
-  - Evaluated $\mathbf{m}^{(1)}_\ell = \int_{\Omega_\ell} R(\mathbf{x})(\mathbf{x} - \mathbf{c}_\ell)\,dV$ to machine precision via far-field Gauss–Legendre quadrature (`GL4`/`GL5`/`GL6` for analytic boxes) and exact Divergence-Theorem closed-form integration (`oint r n dS + (s - c) int (1/r) dV` via `cube_potential`) for near-tower and singular cells.
+  - Evaluated $\mathbf{m}^{(1)}_\ell = \int_{\Omega_\ell} R(\mathbf{x})(\mathbf{x} - \mathbf{c}_\ell)\,dV$ to machine precision via far-field Gauss–Legendre quadrature (`GL5`/`GL6`/`GL7`/`GL8`/`GL10` across `[16h, 6h, 3.5h, 2.0h, 1.1h]` thresholds using the cancellation-free `(upper - lower) * (b + a) / (ra * rb * (ra + rb))` difference kernel) and Divergence-Theorem closed-form integration (`oint r n dS + (s - c) int (1/r) dV` via `cube_potential`) with small-gap adaptive octant splitting (`point_inv_r_dipole_and_size` + `pair_dipole_within`) for near-tower and singular cells, alongside untouched-leaf cache reuse across regrids (`OctreeResponseMap::build_internal` / `MultiTowerResponseMap::remap_to_grid`).
   - Updated `regrid_fluid_state_by_response` (and `#[cfg(test)] regrid_fluid_state_to_target`) to transfer perturbation $\theta' = \theta - \theta_{\text{ref}}(z)$ conservatively across coarsening and prolongation, reconstructing $\theta_i = \theta_{\text{ref}}(z_i) + \theta'_i$ on the target grid; wired `GoalRefinementControl::{MonopoleOnlyReadoutControl, RawThetaTransferControl, PiecewiseConstantProlongControl}`.
   - Added `RegridEvent` ledger struct and `regrid_fluid_state_with_ledger` returning pre/post `leaf_count`, `mass`, `phi`, and `delta_phi_regrid`.
 - **Verification suite (`crates/cav-core/src/fluid/octree_regrid_continuity_tests.rs`):**
-  - Implemented `rs1`–`rs4` and `cav_validate::case!` `validation_octree_no_step_on_regrid` (`"fluid.octree_no_step_on_regrid"`), verifying zero `unsafe` and zero `wasm32` conditional compilation.
+  - Implemented `rs1`–`rs4` and `cav_validate::case!` `validation_octree_no_step_on_regrid` (`"fluid.octree_no_step_on_regrid"`), verifying crossover boundaries (`0.5h`–`14.5h`), small-gap `breaks_s`, solid-wall-adjacent splitting, genuine `Option<f64>` uniform-reference trajectory parity for both air and water, zero `unsafe`, and zero `wasm32` conditional compilation.
 
 ## 3. Verification Results
 
 ### Measured results (`cav-core::fluid::octree_regrid_continuity_tests`, 5 tests passed)
-- **RS1 (`rs1_constant_and_affine_regrid_continuity_and_controls`, `2.331 s`):**
-  - Octant dipole identity (`m_p` vs `sum_m (w_m d_m + m_m)`): `dipole_split_rel = 3.284e-15` (`<= 1e-13`).
-  - Constant field monopole jump across multi-level refine/shift/coarsen cycles: `const_rel = 0.000e0` (`<= 1e-12`).
-  - Affine field dipole-augmented jump: `affine_rel = 1.574e-14` (`<= 1e-12`), `solid_affine_rel = 5.463e-15` (`<= 1e-12`), `mass_rel = 2.220e-14` (`<= 1e-13`).
-  - Paired failing controls: `MonopoleOnlyReadoutControl` `monopole_ctrl = 3.790e-2` (`> 1e-4`); `PiecewiseConstantProlongControl` `pwc_ctrl = 3.857e-2` (`> 1e-2`).
-- **RS2 (`rs2_nonlinear_hydrostatic_regrid_silence_and_control`, `3.045 s`):**
+- **RS1 (`rs1_constant_and_affine_regrid_continuity_and_controls`, `3.985 s`):**
+  - Octant dipole identity (`m_p` vs `sum_m (w_m d_m + m_m)` across near-tower singularity, GL crossover boundaries up to `14.5h`, and small-gap `breaks_s`): `dipole_split_rel = 2.668e-14` (`<= 1e-13`).
+  - Constant field monopole jump across multi-level refine/shift/coarsen cycles: `const_rel = 9.843e-16` (`<= 1e-12`).
+  - Affine field dipole-augmented jump (including T-junctions beside solid obstacle `[6, 8]^3`): `affine_rel = 1.574e-14` (`<= 1e-12`), `solid_affine_rel = 2.390e-15` (`<= 1e-12`), `mass_rel = 1.665e-14` (`<= 1e-13`).
+  - Paired failing controls: `MonopoleOnlyReadoutControl` (via `contribute_fluid_state_with_control`) `monopole_ctrl = 1.816e0` (`> 1e-4`); `PiecewiseConstantProlongControl` `pwc_ctrl = 8.708e-1` (`> 1e-2`).
+- **RS2 (`rs2_nonlinear_hydrostatic_regrid_silence_and_control`, `2.745 s`):**
   - Multi-level graded 2:1 octree (`HydrostaticReference::{Quadratic, Profile}`) through forced refine + live AMR coarsen + 20 post-regrid steps each: `||u||_inf = 1.852e-18` m/s (`<= 1e-12`), `max |div u| = 3.086e-18` 1/s (`<= 1e-12`), `|phi+ - phi-| = 2.527e-19` rad (`<= 1e-12`), `drift = 2.500e-19` rad (`<= 1e-12`), `theta'` `pert_mass = 3.553e-15` (`<= 1e-13`).
   - Paired failing control `RawThetaTransferControl`: `raw_bad_u = 5.773e-4` m/s (`> 1e-5`), `raw_bad_jump = 2.745e-3` rad (`> 1e-9`).
-- **RS3 (`rs3_dynamic_buoyant_plume_crossing_levels_and_controls`, `15.285 s`):**
+- **RS3 (`rs3_dynamic_buoyant_plume_crossing_levels_and_controls`, `7.299 s`):**
   - Buoyant thermal plume over `40` steps with `4` live regrids (`refined = 10`, `coarsened = 12`): `jump_ratio = 2.333e-2` (`<= 0.1`), `mass_err = 7.973e-16` (`<= 1e-13`), `max_div_after = 6.574e-14` (`<= 1e-11`), uniform-reference trajectory error `traj_err = 1.847e-2` (`<= 5e-2`).
   - Paired failing controls: `NonConservativeRegridControl` (`mass_err = 3.990e-2 > 1e-3`, `jump_ratio = 2.172e1 > 1.0`); `PiecewiseConstantProlongControl` (`pwc_jump = 3.776e-2 > 1.5 * 2.333e-2`).
-- **RS4 (`rs4_multi_fluid_air_water_and_regrid_ledger_integrity`, `40.979 s`):**
-  - **Air** ($\rho_0 = 1.225$, $\beta = 3.4\times 10^{-3}$): `rs1=(aff=1.574e-14, mono_ctrl=3.790e-2, pwc_ctrl=3.857e-2)`, `rs2=(u=1.852e-18, jump=2.527e-19, raw_u=5.773e-4)`, `rs3=(jump_ratio=2.333e-2, pwc_jump=3.776e-2)`.
-  - **Water** ($\rho_0 = 1000.0$, $\beta = 2.1\times 10^{-4}$): `rs1=(aff=2.498e-14, mono_ctrl=3.790e-2, pwc_ctrl=3.857e-2)`, `rs2=(u=1.144e-19, jump=1.274e-17, raw_u=3.574e-5)`, `rs3=(jump_ratio=2.197e-2, pwc_jump=3.906e-2)`.
+- **RS4 (`rs4_multi_fluid_air_water_and_regrid_ledger_integrity`, `23.612 s`):**
+  - **Air** ($\rho_0 = 1.225$, $\beta = 3.4\times 10^{-3}$): `rs1=(aff=1.574e-14, solid=2.390e-15, mono_ctrl=1.816e0, pwc_ctrl=8.708e-1)`, `rs2=(u=1.852e-18, jump=2.527e-19, raw_u=5.773e-4)`, `rs3=(jump_ratio=2.333e-2, mass_err=7.973e-16, div=6.574e-14, traj=1.847e-2, pwc_jump=3.776e-2)`.
+  - **Water** ($\rho_0 = 1000.0$, $\beta = 2.1\times 10^{-4}$): `rs1=(aff=1.452e-14, solid=8.451e-15, mono_ctrl=1.816e0, pwc_ctrl=8.708e-1)`, `rs2=(u=1.144e-19, jump=1.274e-17, raw_u=3.574e-5)`, `rs3=(jump_ratio=2.197e-2, mass_err=6.803e-16, div=6.126e-14, traj=1.839e-2, pwc_jump=3.906e-2)`.
   - `RegridEvent` ledger entries matched pre/post `leaf_count`, `mass`, and `phi` to `<= 1e-14`.
-- **RS5 (`validation_octree_no_step_on_regrid` / `"fluid.octree_no_step_on_regrid"`, `21.327 s`):**
+- **RS5 (`validation_octree_no_step_on_regrid` / `"fluid.octree_no_step_on_regrid"`, `14.204 s`):**
   - Passed (`RS1`–`RS4` gates and paired failing controls verified for both air and water).
 
 ### Verification ledger (via `cargo-s25.ps1`)
 - **Formatting:** `cargo fmt --check` — passed (exit `0`).
 - **Clippy:** `cargo clippy -p cav-core --tests -- -D warnings` — passed (exit `0`).
-- **`cav-core::fluid::octree_regrid_continuity_tests` (`cargo nextest run -p cav-core -E 'test(octree_regrid_continuity_tests)' --no-capture`):** `5 passed; 0 failed` (`596` skipped) in `82.984 s`.
-- **`cav-core` fluid quick suite (`cargo test -p cav-core --lib fluid -- --skip slow_ --skip gpu_`):** `56 passed; 0 failed; 0 ignored` (`534` filtered out) in `44.54 s` (`+5` quick tests).
+- **`cav-core::fluid::octree_regrid_continuity_tests` (`cargo nextest run -p cav-core -E 'test(octree_regrid_continuity_tests)' --no-capture`):** `5 passed; 0 failed` (`0` slow, `596` skipped) in `51.859 s`.
+- **`cav-core` fluid quick suite (`cargo test -p cav-core --lib fluid -- --skip slow_ --skip gpu_`):** `56 passed; 0 failed; 0 ignored` (`534` filtered out) in `27.05 s`.
