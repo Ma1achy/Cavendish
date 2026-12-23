@@ -1523,6 +1523,21 @@ impl Renderer {
         self.set_fluid_vis(None);
     }
 
+    /// Attaches (or clears) a generic uniform-grid free-surface snapshot for 3D surface mesh
+    /// rendering (`Smooth` Surface Nets or `Voxel` faces; `0 B` VRAM when disabled).
+    pub fn set_fluid_free_surface(
+        &self,
+        data: Option<std::sync::Arc<cav_core::fluid::FluidFreeSurfaceData>>,
+    ) {
+        self.fluid_vis.lock().unwrap_or_else(std::sync::PoisonError::into_inner).set_free_surface(data);
+    }
+
+    /// Attaches (or clears) an adaptive [`cav_core::fluid::OctreeGrid`] for the debug wireframe
+    /// overlay (`0 B` VRAM when disabled).
+    pub fn set_fluid_octree(&self, grid: Option<std::sync::Arc<cav_core::fluid::OctreeGrid>>) {
+        self.fluid_vis.lock().unwrap_or_else(std::sync::PoisonError::into_inner).set_octree(grid);
+    }
+
     /// Attaches (or clears) a single default tower [`cav_core::fluid::FluidResponseMap`] for
     /// rendering `TowerResponse` and `PhaseContribution` fluid slices/volumes (`TASK-S8-03`).
     pub fn set_fluid_response(&self, response: Option<std::sync::Arc<cav_core::fluid::FluidResponseMap>>) {
@@ -2209,6 +2224,7 @@ impl Renderer {
                     frame.view.projection,
                     world_id,
                     resolved_look,
+                    effective_look.is_data_layers(),
                     &frame.view.overlay.fluid,
                     sun_direction,
                     frame.time,
@@ -2692,6 +2708,7 @@ impl Renderer {
         projection: cav_sim::Projection,
         world_id: u64,
         look: crate::look::ResolvedLook,
+        is_data_look: bool,
         fluid_spec: &cav_sim::fluid_vis::FluidVisSpec,
         sun_direction: [f32; 3],
         time: cav_core::time::Time,
@@ -2997,12 +3014,43 @@ impl Renderer {
         let fluid_volume_on = fluid_source_present
             && (fluid_spec.volume.enabled || fv_ignore_toggle)
             && (look.fluid_volume || fv_ctrl == cav_core::fluid::vis::FluidVisControl::ForceVolumeOnDataLook);
-        fluid_guard.update_target_activity(target.id(), fluid_slice_on, fluid_volume_on);
-        let fluid_slice_bytes_uploaded = if fluid_slice_on {
+        let fluid_surface_on =
+            fluid_spec.free_surface && (fluid_source_present || fluid_guard.free_surface.is_some());
+        let fluid_octree_on = fluid_spec.octree_grid && fluid_guard.octree.is_some();
+        fluid_guard.update_target_activity(
+            target.id(),
+            fluid_slice_on,
+            fluid_volume_on,
+            fluid_surface_on.then_some(fluid_spec.render_mode),
+            fluid_octree_on,
+        );
+        let fluid_data_look = is_data_look;
+        let mut fluid_slice_bytes_uploaded = if fluid_slice_on {
             fluid_guard.prepare_slice(gpu, self.samples, self.depth_format, camera, target.size, fluid_spec)
         } else {
             0
         };
+        if fluid_surface_on {
+            fluid_slice_bytes_uploaded += fluid_guard.prepare_surface(
+                gpu,
+                self.samples,
+                self.depth_format,
+                camera,
+                target.size,
+                fluid_spec,
+                fluid_data_look,
+            );
+        }
+        if fluid_octree_on {
+            fluid_slice_bytes_uploaded += fluid_guard.prepare_octree_wire(
+                gpu,
+                self.samples,
+                self.depth_format,
+                camera,
+                target.size,
+                fluid_spec,
+            );
+        }
         let mut fluid_slice_draws = 0u64;
         if let (Some(ps_opt), Some(piece)) = (piece_shadow_lock.as_deref_mut(), piece_draw.as_ref())
             && let Some(bounds) = piece.bounds
@@ -3138,6 +3186,23 @@ impl Renderer {
                     fluid_slice_draws += 1;
                     pass.set_bind_group(0, &sb.bind_group, &[]);
                 }
+                if fluid_surface_on
+                    && fluid_guard.draw_surface_in_pass(
+                        gpu,
+                        &mut pass,
+                        hdr_state.map(|_| self.samples),
+                        fluid_spec.render_mode,
+                    )
+                {
+                    fluid_slice_draws += 1;
+                    pass.set_bind_group(0, &sb.bind_group, &[]);
+                }
+                if fluid_octree_on
+                    && fluid_guard.draw_octree_wire_in_pass(gpu, &mut pass, hdr_state.map(|_| self.samples))
+                {
+                    fluid_slice_draws += 1;
+                    pass.set_bind_group(0, &sb.bind_group, &[]);
+                }
                 lines_start = timing.mark(&mut pass);
                 if let Some(bytes) = line_bytes
                     && let Some(lines) = &sb.lines.buffer
@@ -3221,6 +3286,21 @@ impl Renderer {
             world_gpu.draw_with_aerial(world_pipes, &mut pass2, draw, aerial_group, &mut inert_timing);
             if fluid_slice_on
                 && fluid_guard.draw_slice_in_pass(gpu, &mut pass2, hdr_state.map(|_| self.samples))
+            {
+                fluid_slice_draws += 1;
+            }
+            if fluid_surface_on
+                && fluid_guard.draw_surface_in_pass(
+                    gpu,
+                    &mut pass2,
+                    hdr_state.map(|_| self.samples),
+                    fluid_spec.render_mode,
+                )
+            {
+                fluid_slice_draws += 1;
+            }
+            if fluid_octree_on
+                && fluid_guard.draw_octree_wire_in_pass(gpu, &mut pass2, hdr_state.map(|_| self.samples))
             {
                 fluid_slice_draws += 1;
             }

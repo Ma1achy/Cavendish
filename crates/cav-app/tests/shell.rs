@@ -2155,7 +2155,8 @@ fn fluid_overlays_popover_and_console_toggles_work() {
 
     rig.click_button("fluid slice @1");
     assert!(rig.shell.engine.view(0).overlay.fluid.slice.enabled);
-    // Opening the Overlays popover shows the fluid slice position slider when slice is enabled.
+    // Re-opening the Overlays popover shows the fluid slice position slider when slice is enabled.
+    rig.click(pos2(10.0, 450.0));
     let opener = rig.shell.layout().button("header overlays 1").expect("overlays header");
     rig.click(opener.center());
     assert!(
@@ -2183,6 +2184,56 @@ fn fluid_overlays_popover_and_console_toggles_work() {
     assert_eq!(rig.shell.engine.view(0).overlay.fluid.tower, 1);
 
     rig.shell.run("fluid off").unwrap();
+    assert!(!rig.shell.engine.view(0).overlay.fluid.any_enabled());
+}
+
+#[test]
+fn fluid_render_mode_surface_and_octree_toggles_work() {
+    let mut rig = Rig::new([1440, 900]);
+    assert_eq!(
+        rig.shell.engine.view(0).overlay.fluid.render_mode,
+        cav_sim::fluid_vis::FluidRenderMode::Smooth
+    );
+    assert!(!rig.shell.engine.view(0).overlay.fluid.free_surface);
+    assert!(!rig.shell.engine.view(0).overlay.fluid.octree_grid);
+
+    // Click Overlays popover controls for Voxel mode, Surface, and Octree Grid.
+    rig.click_button("fluid mode voxel @1");
+    assert_eq!(
+        rig.shell.engine.view(0).overlay.fluid.render_mode,
+        cav_sim::fluid_vis::FluidRenderMode::Voxel
+    );
+    rig.click_button("fluid surface @1");
+    assert!(rig.shell.engine.view(0).overlay.fluid.free_surface);
+    rig.click_button("fluid octree @1");
+    assert!(rig.shell.engine.view(0).overlay.fluid.octree_grid);
+    // With surface/octree enabled, switching render mode via menu rows still updates cleanly.
+    rig.click_button("fluid mode smooth @1");
+    assert_eq!(
+        rig.shell.engine.view(0).overlay.fluid.render_mode,
+        cav_sim::fluid_vis::FluidRenderMode::Smooth
+    );
+    rig.click_button("fluid mode voxel @1");
+    assert_eq!(
+        rig.shell.engine.view(0).overlay.fluid.render_mode,
+        cav_sim::fluid_vis::FluidRenderMode::Voxel
+    );
+
+    // Overlays popover stays open; verify the interactive footer controls are laid out and toggle cleanly.
+    assert!(rig.shell.layout().button("fluid mode smooth btn 1").is_some());
+    assert!(rig.shell.layout().button("fluid mode voxel btn 1").is_some());
+    assert!(rig.shell.layout().button("fluid surface toggle 1").is_some());
+    assert!(rig.shell.layout().button("fluid octree toggle 1").is_some());
+
+    rig.click_button("fluid mode smooth btn 1");
+    assert_eq!(
+        rig.shell.engine.view(0).overlay.fluid.render_mode,
+        cav_sim::fluid_vis::FluidRenderMode::Smooth
+    );
+    rig.click_button("fluid surface toggle 1");
+    assert!(!rig.shell.engine.view(0).overlay.fluid.free_surface);
+    rig.click_button("fluid octree toggle 1");
+    assert!(!rig.shell.engine.view(0).overlay.fluid.octree_grid);
     assert!(!rig.shell.engine.view(0).overlay.fluid.any_enabled());
 }
 

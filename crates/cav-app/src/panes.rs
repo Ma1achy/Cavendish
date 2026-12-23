@@ -66,6 +66,26 @@ pub trait PaneSurface {
         false
     }
 
+    /// Installs (or clears) a generic uniform-grid free-surface snapshot for 3D surface mesh
+    /// rendering (`Smooth` or `Voxel`), returning `true` when cached pane textures must redraw.
+    fn set_fluid_free_surface(
+        &mut self,
+        _rev: u64,
+        _data: Option<std::sync::Arc<cav_core::fluid::FluidFreeSurfaceData>>,
+    ) -> bool {
+        false
+    }
+
+    /// Installs (or clears) an adaptive [`cav_core::fluid::OctreeGrid`] for the debug wireframe
+    /// overlay, returning `true` when cached pane textures must redraw.
+    fn set_fluid_octree(
+        &mut self,
+        _rev: u64,
+        _grid: Option<std::sync::Arc<cav_core::fluid::OctreeGrid>>,
+    ) -> bool {
+        false
+    }
+
     /// Installs (or clears) per-tower gravitational response maps for `TowerResponse` /
     /// `PhaseContribution` fluid slices/volumes across panes (`TASK-S8-03`), returning `true` when
     /// cached pane textures must redraw.
@@ -182,6 +202,8 @@ pub struct GpuPanes {
     problems: [Option<String>; cav_engine::MAX_PANES],
     last_audio_overlay: Option<cav_sim::AudioOverlayFrame>,
     last_fluid_rev: Option<u64>,
+    last_fluid_free_surface_rev: Option<u64>,
+    last_fluid_octree_rev: Option<u64>,
     last_fluid_response_keys: std::collections::BTreeMap<usize, (u64, u64)>,
     frame_prep_ms: f64,
     frame_submit_ms: f64,
@@ -209,6 +231,8 @@ impl GpuPanes {
             problems: [const { None }; cav_engine::MAX_PANES],
             last_audio_overlay: None,
             last_fluid_rev: None,
+            last_fluid_free_surface_rev: None,
+            last_fluid_octree_rev: None,
             last_fluid_response_keys: std::collections::BTreeMap::new(),
             frame_prep_ms: 0.0,
             frame_submit_ms: 0.0,
@@ -328,6 +352,40 @@ impl PaneSurface for GpuPanes {
         }
         self.last_fluid_rev = key;
         self.renderer.set_fluid_vis(source);
+        for slot in self.slots.iter_mut().flatten() {
+            slot.generation = slot.generation.wrapping_sub(1);
+        }
+        true
+    }
+
+    fn set_fluid_free_surface(
+        &mut self,
+        rev: u64,
+        data: Option<std::sync::Arc<cav_core::fluid::FluidFreeSurfaceData>>,
+    ) -> bool {
+        let key = data.as_ref().map(|_| rev);
+        if self.last_fluid_free_surface_rev == key {
+            return false;
+        }
+        self.last_fluid_free_surface_rev = key;
+        self.renderer.set_fluid_free_surface(data);
+        for slot in self.slots.iter_mut().flatten() {
+            slot.generation = slot.generation.wrapping_sub(1);
+        }
+        true
+    }
+
+    fn set_fluid_octree(
+        &mut self,
+        rev: u64,
+        grid: Option<std::sync::Arc<cav_core::fluid::OctreeGrid>>,
+    ) -> bool {
+        let key = grid.as_ref().map(|_| rev);
+        if self.last_fluid_octree_rev == key {
+            return false;
+        }
+        self.last_fluid_octree_rev = key;
+        self.renderer.set_fluid_octree(grid);
         for slot in self.slots.iter_mut().flatten() {
             slot.generation = slot.generation.wrapping_sub(1);
         }

@@ -250,14 +250,14 @@ pub const COMMANDS: &[CommandDoc] = &[
     },
     CommandDoc {
         name: "overlay",
-        usage: "overlay <none | [leaves] [cut <level>] [tree [depth <a>..<b>] [fade deep|shallow] [faces] [alone]] [bands] [centroids] [audio-rays] [audio-probes] [fluid-slice] [fluid-volume] [fluid-streamlines] [octree|level|tower|ledger]> [@N]",
-        about: "draw over voxel bodies: each leaf's bounds by level, the cut a level of detail would take, and the whole octree (every node from the root down, coloured by depth; `fade` makes one end faint, `faces` adds see-through faces in x-ray, `alone` hides the bodies' cubes); `bands` colours the world's clipmap by level; `centroids` marks each cut cell's piece's centroid; `fluid-slice`, `fluid-volume`, and `fluid-streamlines` toggle fluid overlays; over the world (once it is read), `octree` outlines the world's octree by level, `level` tints the world by level (and, in a tower's LOD view, outlines the blocks it reads below the chunk), `tower` and `ledger` outline a tower's LOD view's nodes by the tower that set them and by their share of its ledger",
+        usage: "overlay <none | [leaves] [cut <level>] [tree [depth <a>..<b>] [fade deep|shallow] [faces] [alone]] [bands] [centroids] [audio-rays] [audio-probes] [fluid-slice] [fluid-volume] [fluid-streamlines] [fluid-surface] [fluid-octree] [octree|level|tower|ledger]> [@N]",
+        about: "draw over voxel bodies: each leaf's bounds by level, the cut a level of detail would take, and the whole octree (every node from the root down, coloured by depth; `fade` makes one end faint, `faces` adds see-through faces in x-ray, `alone` hides the bodies' cubes); `bands` colours the world's clipmap by level; `centroids` marks each cut cell's piece's centroid; `fluid-slice`, `fluid-volume`, `fluid-streamlines`, `fluid-surface`, and `fluid-octree` toggle fluid overlays; over the world (once it is read), `octree` outlines the world's octree by level, `level` tints the world by level (and, in a tower's LOD view, outlines the blocks it reads below the chunk), `tower` and `ledger` outline a tower's LOD view's nodes by the tower that set them and by their share of its ledger",
         example: "overlay tree depth 0..4 fade deep",
     },
     CommandDoc {
         name: "fluid",
-        usage: "fluid <off | field <theta|speed|pressure|vorticity|density|response|contribution> | tower <N> | slice <on|off|x|y|z> [frac] [field] | volume <on|off|field|sigma S|steps N|slab|no-slab> | streamlines <on|off|x|y|z> [frac] [rake U [V]] [steps N] [dt T] [colour speed|theta]> [@N]",
-        about: "configure fluid 2D axis-aligned slices, 3D volumetric ray marching (off in the data look), 3D RK4 velocity streamlines, and tower response/contribution maps for a pane",
+        usage: "fluid <off | mode <smooth|voxel> | field <theta|speed|pressure|vorticity|density|response|contribution|fill|levelset> | tower <N> | slice <on|off|x|y|z> [frac] [field] | volume <on|off|field|sigma S|steps N|slab|no-slab> | streamlines <on|off|x|y|z> [frac] [rake U [V]] [steps N] [dt T] [colour speed|theta] | surface [on|off] | octree [on|off]> [@N]",
+        about: "configure fluid rendering mode (`smooth` or `voxel`), 2D axis-aligned slices, 3D volumetric ray marching (off in the data look), 3D RK4 velocity streamlines, 3D free-surface meshes, octree grid wireframe overlays, and tower response/contribution maps for a pane",
         example: "fluid slice y 0.5 theta",
     },
     CommandDoc {
@@ -600,6 +600,12 @@ pub fn describe(command: &Command, active_pane: usize) -> String {
                 if overlay.fluid.streamlines.enabled {
                     words.push("fluid-streamlines".to_owned());
                 }
+                if overlay.fluid.free_surface {
+                    words.push("fluid-surface".to_owned());
+                }
+                if overlay.fluid.octree_grid {
+                    words.push("fluid-octree".to_owned());
+                }
                 if words.is_empty() {
                     words.push("none".to_owned());
                 }
@@ -618,8 +624,15 @@ pub fn describe(command: &Command, active_pane: usize) -> String {
                     let slab = if fluid.volume.uniform_slab { " slab" } else { "" };
                     let tower_clause =
                         if fluid.tower > 0 { format!("tower {} ", fluid.tower + 1) } else { String::new() };
+                    let mode_clause = if fluid.render_mode != cav_sim::fluid_vis::FluidRenderMode::Smooth {
+                        format!("mode {} ", fluid.render_mode.name())
+                    } else {
+                        String::new()
+                    };
+                    let surface_clause = if fluid.free_surface { " surface on" } else { "" };
+                    let octree_clause = if fluid.octree_grid { " octree on" } else { "" };
                     format!(
-                        "fluid {tower_clause}slice {} {} {} {} volume {} {} sigma {} steps {}{} streamlines {} {} {} rake {} {} steps {} dt {} colour {}{}",
+                        "fluid {tower_clause}{mode_clause}slice {} {} {} {} volume {} {} sigma {} steps {}{} streamlines {} {} {} rake {} {} steps {} dt {} colour {}{surface_clause}{octree_clause}{}",
                         on_off(fluid.slice.enabled),
                         axis_word(fluid.slice.axis),
                         fluid.slice.fraction,
@@ -1384,6 +1397,8 @@ impl Engine {
                         ("fluid-slice", _) => overlay.fluid.slice.enabled = true,
                         ("fluid-volume", _) => overlay.fluid.volume.enabled = true,
                         ("fluid-streamlines", _) => overlay.fluid.streamlines.enabled = true,
+                        ("fluid-surface", _) => overlay.fluid.free_surface = true,
+                        ("fluid-octree", _) => overlay.fluid.octree_grid = true,
                         ("octree" | "level" | "tower" | "ledger", _) => {
                             overlay.world =
                                 cav_sim::world::lod_view::WorldOverlay::parse(first).unwrap_or_default();
@@ -1997,7 +2012,7 @@ fn parse_fluid_command(
     mut fluid: cav_sim::fluid_vis::FluidVisSpec,
     args: &[&str],
 ) -> Result<cav_sim::fluid_vis::FluidVisSpec, String> {
-    use cav_sim::fluid_vis::{FluidFieldSpec, FluidStreamlineColourBy};
+    use cav_sim::fluid_vis::{FluidFieldSpec, FluidRenderMode, FluidStreamlineColourBy};
     let parse_axis = |w: &str| match w {
         "x" | "X" => Some(cav_sim::Axis::X),
         "y" | "Y" => Some(cav_sim::Axis::Y),
@@ -2011,8 +2026,12 @@ fn parse_fluid_command(
         }
         Ok(f)
     };
-    let is_clause_head =
-        |w: &str| matches!(w, "none" | "field" | "tower" | "slice" | "volume" | "streamlines");
+    let is_clause_head = |w: &str| {
+        matches!(
+            w,
+            "none" | "mode" | "field" | "tower" | "slice" | "volume" | "streamlines" | "surface" | "octree"
+        )
+    };
 
     let mut i = 0usize;
     while i < args.len() {
@@ -2021,7 +2040,56 @@ fn parse_fluid_command(
                 fluid.slice.enabled = false;
                 fluid.volume.enabled = false;
                 fluid.streamlines.enabled = false;
+                fluid.free_surface = false;
+                fluid.octree_grid = false;
                 i += 1;
+            }
+            "mode" => {
+                let Some(&word) = args.get(i + 1) else {
+                    return Err("expected `smooth` or `voxel` after `mode`".into());
+                };
+                let mode = FluidRenderMode::parse(word)
+                    .ok_or_else(|| format!("`{word}` is not a fluid render mode (`smooth` or `voxel`)"))?;
+                fluid.render_mode = mode;
+                i += 2;
+            }
+            "surface" => {
+                fluid.free_surface = true;
+                i += 1;
+                if let Some(&w) = args.get(i)
+                    && !is_clause_head(w)
+                {
+                    match w {
+                        "on" => {
+                            fluid.free_surface = true;
+                            i += 1;
+                        }
+                        "off" => {
+                            fluid.free_surface = false;
+                            i += 1;
+                        }
+                        other => return Err(format!("`{other}` is not `on` or `off` after `surface`")),
+                    }
+                }
+            }
+            "octree" => {
+                fluid.octree_grid = true;
+                i += 1;
+                if let Some(&w) = args.get(i)
+                    && !is_clause_head(w)
+                {
+                    match w {
+                        "on" => {
+                            fluid.octree_grid = true;
+                            i += 1;
+                        }
+                        "off" => {
+                            fluid.octree_grid = false;
+                            i += 1;
+                        }
+                        other => return Err(format!("`{other}` is not `on` or `off` after `octree`")),
+                    }
+                }
             }
             "tower" => {
                 let Some(&word) = args.get(i + 1) else {
@@ -2041,7 +2109,7 @@ fn parse_fluid_command(
                 };
                 let f = FluidFieldSpec::parse(word).ok_or_else(|| {
                     format!(
-                        "`{word}` is not a fluid field (theta, speed, pressure, vorticity, density, response, contribution)"
+                        "`{word}` is not a fluid field (theta, speed, pressure, vorticity, density, response, contribution, fill, levelset)"
                     )
                 })?;
                 fluid.slice.field = f;
@@ -2637,6 +2705,7 @@ mod tests {
                     pane: 0,
                     fluid: cav_sim::fluid_vis::FluidVisSpec {
                         tower: 0,
+                        render_mode: cav_sim::fluid_vis::FluidRenderMode::Smooth,
                         slice: cav_sim::fluid_vis::FluidSliceOverlaySpec {
                             enabled: true,
                             axis: cav_sim::Axis::Y,
@@ -2660,6 +2729,8 @@ mod tests {
                             dt: 0.02,
                             colour_by: cav_sim::fluid_vis::FluidStreamlineColourBy::Theta,
                         },
+                        free_surface: false,
+                        octree_grid: false,
                     },
                 }),
             ),
@@ -3022,6 +3093,23 @@ mod tests {
         let line_rc = describe(&cmd_rc, 0);
         assert_eq!(engine.parse(&line_rc), Ok(Request::Do(cmd_rc)));
         assert!(engine.run_line("fluid tower 0").is_err());
+
+        // Render mode, free surface, and octree grid toggle + describe round-trip cleanly.
+        engine.run_line("fluid mode voxel surface on octree on field fill").unwrap();
+        let ov_m = &engine.view(0).overlay.fluid;
+        assert_eq!(ov_m.render_mode, cav_sim::fluid_vis::FluidRenderMode::Voxel);
+        assert!(ov_m.free_surface);
+        assert!(ov_m.octree_grid);
+        assert_eq!(ov_m.slice.field, cav_sim::fluid_vis::FluidFieldSpec::FillFraction);
+        assert_eq!(ov_m.volume.field, cav_sim::fluid_vis::FluidFieldSpec::FillFraction);
+        let cmd_m = Command::View(ViewCommand::FluidVis { pane: 0, fluid: *ov_m });
+        assert_eq!(engine.parse(&describe(&cmd_m, 0)), Ok(Request::Do(cmd_m)));
+
+        engine.run_line("fluid mode smooth surface off octree off").unwrap();
+        assert_eq!(engine.view(0).overlay.fluid.render_mode, cav_sim::fluid_vis::FluidRenderMode::Smooth);
+        assert!(!engine.view(0).overlay.fluid.free_surface);
+        assert!(!engine.view(0).overlay.fluid.octree_grid);
+        assert!(engine.run_line("fluid mode invalid").is_err());
     }
 
     #[test]
