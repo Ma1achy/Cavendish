@@ -246,7 +246,7 @@ pub struct RigDrawBatch {
     pub first_instance: u32,
     /// Number of bone instances sharing `mesh_id` in this batch.
     pub instance_count: u32,
-    /// Vertex count (`6 * quad_count`) for this batch's shared bone mesh.
+    /// Vertex count (`4 * quad_count`) for this batch's shared bone mesh.
     pub vertex_count: u32,
 }
 
@@ -311,7 +311,7 @@ pub struct CpuPreparedRigFrame {
 /// GPU-ready rig draw state produced by [`RigGpu::prepare`] for the current scene pass.
 pub(crate) struct RigDraw<'a> {
     pub(crate) bind_group: &'a wgpu::BindGroup,
-    pub(crate) vertex_count: u32,
+    pub(crate) quad_count: u32,
     pub(crate) batches: &'a [RigDrawBatch],
     pub(crate) unculled: bool,
     pub(crate) bytes_uploaded: u64,
@@ -364,6 +364,7 @@ pub(crate) struct RigPipelines {
     pub(crate) opaque: wgpu::RenderPipeline,
     pub(crate) xray: wgpu::RenderPipeline,
     pub(crate) unculled: wgpu::RenderPipeline,
+    pub(crate) quad_cluster_indices: TrackedBuffer,
 }
 
 impl RigPipelines {
@@ -457,7 +458,16 @@ impl RigPipelines {
             wgpu::CompareFunction::GreaterEqual,
             false,
         );
-        Self { shader, bind_group_layout, pipeline_layout, opaque, xray, unculled }
+        let indices = crate::world::quad_cluster_index_array();
+        cav_prof::count!(work, "gpu.buffers_created", 1);
+        let quad_cluster_indices = tracked::buffer_init(
+            gpu,
+            GpuMemoryKind::Indirect,
+            "rig quad cluster indices",
+            bytemuck::cast_slice(&indices),
+            wgpu::BufferUsages::INDEX,
+        );
+        Self { shader, bind_group_layout, pipeline_layout, opaque, xray, unculled, quad_cluster_indices }
     }
 
     /// Builds the `Rgba16Float` HDR-route opaque rig pipeline on demand inside `HdrGpuState`.
@@ -2005,7 +2015,7 @@ impl RigGpu {
 
         let total_insts = self.scratch_instances.len();
         let total_verts = total_quads
-            .checked_mul(6)
+            .checked_mul(4)
             .and_then(|v| u32::try_from(v).ok())
             .ok_or_else(|| format!("rig batch vertex count overflow: {total_quads} quads"))?;
         self.scratch_batches.push(RigDrawBatch {
@@ -2093,7 +2103,6 @@ impl RigGpu {
 
         let mut bytes_uploaded = 0u64;
         let total_quads = self.stats.last_frame_quads_drawn as u32;
-        let total_verts = self.scratch_batches.first().map_or(0, |b| b.vertex_count);
         let needed_instances = (self.scratch_instances.len() as u32).max(INITIAL_RIG_INSTANCES);
         let needed_meshes = (self.slots.len() as u32).max(INITIAL_RIG_MESHES);
         let limits = gpu.device.limits();
@@ -2328,7 +2337,13 @@ impl RigGpu {
                 view.origin.z as f32,
                 if view.voxel_colour { 1.0 } else { 0.0 },
             ],
-            look: [view.ao_strength, if view.emitter_light { 1.0 } else { 0.0 }, view.pre_exposure, 0.0],
+            look: [
+                view.ao_strength,
+                if view.emitter_light { 1.0 } else { 0.0 },
+                view.pre_exposure,
+                // Pack into `[1.0, 2.0)` normal `f32` bits so subnormal FTZ cannot zero `look.w`.
+                f32::from_bits(0x3F80_0000 | (total_quads & 0x007F_FFFF)),
+            ],
         };
         if bufs.last_wind != Some(rig_wind) {
             let wind_bytes = bytemuck::bytes_of(&rig_wind);
@@ -2340,7 +2355,7 @@ impl RigGpu {
         let bufs = self.buffers.as_ref().expect("present");
         Ok(Some(RigDraw {
             bind_group: &bufs.bind_group,
-            vertex_count: total_verts,
+            quad_count: total_quads,
             batches: &self.scratch_batches,
             unculled: self.test_unculled_coplanar,
             bytes_uploaded,
@@ -2422,7 +2437,7 @@ pub(crate) fn draw_rig_batches<'a>(
     rig: &'a RigDraw<'a>,
     xray: bool,
 ) {
-    if rig.vertex_count == 0 {
+    if rig.quad_count == 0 {
         return;
     }
     let pipe = if rig.unculled {
@@ -2439,7 +2454,12 @@ pub(crate) fn draw_rig_batches<'a>(
     pass.set_bind_group(1, world_groups[0], &[]);
     pass.set_bind_group(2, world_groups[1], &[]);
     pass.set_bind_group(3, world_groups[2], &[]);
-    pass.draw(0..rig.vertex_count, 0..1);
+    pass.set_index_buffer(pipelines.quad_cluster_indices.slice(..), wgpu::IndexFormat::Uint16);
+    if rig.quad_count <= 64 {
+        pass.draw_indexed(0..(rig.quad_count * 6), 0, 0..1);
+    } else {
+        pass.draw_indexed(0..384, 0, 0..rig.quad_count.div_ceil(64));
+    }
 }
 
 fn create_rig_bind_group(
@@ -2706,7 +2726,7 @@ mod tests {
             frame_a.total_quads_drawn,
             "quad_refs must index every quad once"
         );
-        assert_eq!(frame_a.batches[0].vertex_count, (frame_a.total_quads_drawn * 6) as u32);
+        assert_eq!(frame_a.batches[0].vertex_count, (frame_a.total_quads_drawn * 4) as u32);
 
         // Verify every `quad_refs[q]` `[quad_idx, inst_idx]` targets the exact resident slot of
         // `frame_a.instances[inst_idx]`'s `mesh_id`.

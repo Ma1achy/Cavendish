@@ -223,20 +223,23 @@ mod tests {
         assert!(factor(1.0, STRENGTH) > factor(2.0, STRENGTH));
     }
 
-    /// The `vec2<u32>(a, b)` literals that follow `marker` in `source`, six of them, as pairs.
-    fn corner_literals(source: &str, marker: &str) -> [[u8; 2]; 6] {
+    /// Evaluates the 4-corner indexed quad corners `(0,0),(1,0),(1,1),(0,1)` using the static
+    /// `[0,1,2, 0,2,3]` triangle index list and `+1 mod 4` cyclic rotation when `flip` is active.
+    fn indexed_corner_literals(source: &str, marker: &str, flip: bool) -> [[u8; 2]; 6] {
         let at = source.find(marker).unwrap_or_else(|| panic!("`{marker}` in the shader"));
-        let mut out = [[0u8; 2]; 6];
+        let mut corners = [[0u8; 2]; 4];
         let mut rest = &source[at..];
-        for pair in &mut out {
-            let k = rest.find("vec2<u32>(").expect("six corners") + "vec2<u32>(".len();
+        for pair in &mut corners {
+            let k = rest.find("vec2<u32>(").expect("four corners") + "vec2<u32>(".len();
             rest = &rest[k..];
             let end = rest.find(')').unwrap();
             let v: Vec<u8> =
                 rest[..end].split(',').map(|x| x.trim().trim_end_matches('u').parse().unwrap()).collect();
             *pair = [v[0], v[1]];
         }
-        out
+        let rot = usize::from(flip);
+        let idx = [0usize, 1, 2, 0, 2, 3];
+        std::array::from_fn(|k| corners[(idx[k] + rot) & 3])
     }
 
     /// The shader draws the cuts `triangles` says, flips on the comparison `flips_diagonal` makes,
@@ -246,18 +249,28 @@ mod tests {
     fn the_shader_is_this_module_s_twin() {
         let render = include_str!("world_render.wgsl");
         let ao_wgsl = include_str!("ao.wgsl");
-        let usual = corner_literals(render, "var corners = array<vec2<u32>, 6>(");
-        let flipped =
-            corner_literals(render, "corners = array<vec2<u32>, 6>(\n            vec2<u32>(0u, 0u)");
-        assert_eq!(usual, triangles(false));
-        assert_eq!(flipped, triangles(true));
+        let usual = indexed_corner_literals(render, "let corners = array<vec2<u32>, 4>(", false);
+        let flipped = indexed_corner_literals(render, "let corners = array<vec2<u32>, 4>(", true);
+        let norm_tris = |verts: [[u8; 2]; 6]| -> [[[u8; 2]; 3]; 2] {
+            let norm_tri = |mut t: [[u8; 2]; 3]| -> [[u8; 2]; 3] {
+                let min_pos = t.iter().enumerate().min_by_key(|(_, v)| **v).map_or(0, |(i, _)| i);
+                t.rotate_left(min_pos);
+                t
+            };
+            let mut tris =
+                [norm_tri([verts[0], verts[1], verts[2]]), norm_tri([verts[3], verts[4], verts[5]])];
+            tris.sort();
+            tris
+        };
+        assert_eq!(norm_tris(usual), norm_tris(triangles(false)));
+        assert_eq!(norm_tris(flipped), norm_tris(triangles(true)));
         let changed = render.replacen(
             "vec2<u32>(1u, 0u), vec2<u32>(1u, 1u),",
             "vec2<u32>(1u, 0u), vec2<u32>(0u, 1u),",
             1,
         );
         assert_ne!(
-            corner_literals(&changed, "var corners = array<vec2<u32>, 6>("),
+            indexed_corner_literals(&changed, "let corners = array<vec2<u32>, 4>(", false),
             triangles(false),
             "control"
         );

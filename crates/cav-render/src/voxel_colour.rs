@@ -641,4 +641,86 @@ mod tests {
             .validate(&rig_mod)
             .expect("rig.wgsl naga validate");
     }
+
+    fn parse_lattice_table(src: &str, ident: &str) -> Vec<f32> {
+        let marker = format!("var<private> {ident}");
+        let start = src.find(&marker).unwrap_or_else(|| panic!("missing {marker}"));
+        let tail = &src[start..];
+        let body_start = tail.find("vec4<f32>(").expect("vec4 entries");
+        let end = tail[body_start..].find(");").expect("end of array");
+        let slice = &tail[body_start..body_start + end + 2];
+        let mut out = Vec::with_capacity(576);
+        for chunk in slice.split("vec4<f32>(").skip(1) {
+            let inner = chunk.split(')').next().expect("closing paren");
+            for num in inner.split(',') {
+                out.push(num.trim().parse::<f32>().expect("f32 literal"));
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn vc_smooth_noise3_lattice_tables_are_bit_identical_in_world_and_rig() {
+        let expected: Vec<f32> = {
+            let mut v = Vec::with_capacity(576);
+            for (period, seed) in [(8u32, 0x6B8B_4567_u32), (4u32, 0x327B_23C6_u32)] {
+                for z in 0..period {
+                    for y in 0..period {
+                        for x in 0..period {
+                            v.push(lattice_hash([x, y, z], seed));
+                        }
+                    }
+                }
+            }
+            v
+        };
+        assert_eq!(expected.len(), 576);
+
+        let vc_vals = parse_lattice_table(include_str!("voxel_colour.wgsl"), "VC_LATTICE");
+        let rig_vals = parse_lattice_table(include_str!("rig.wgsl"), "RIG_VC_LATTICE");
+        assert_eq!(vc_vals.len(), 576);
+        assert_eq!(rig_vals.len(), 576);
+
+        let exp_bits: Vec<u32> = expected.iter().copied().map(f32::to_bits).collect();
+        let vc_bits: Vec<u32> = vc_vals.iter().copied().map(f32::to_bits).collect();
+        let rig_bits: Vec<u32> = rig_vals.iter().copied().map(f32::to_bits).collect();
+        assert_eq!(vc_bits, exp_bits, "VC_LATTICE bit mismatch");
+        assert_eq!(rig_bits, exp_bits, "RIG_VC_LATTICE bit mismatch");
+
+        let table_noise = |p: [f32; 3], cell_m: f32, period: u32, base: usize| -> f32 {
+            let q = p.map(|v| v / cell_m);
+            let q_floor = q.map(f32::floor);
+            let f: [f32; 3] = std::array::from_fn(|a| (q[a] - q_floor[a]).clamp(0.0, 1.0));
+            let u = f.map(|t| t * t * (3.0 - 2.0 * t));
+            let p_i = period as i32;
+            let i0: [u32; 3] = std::array::from_fn(|a| (q_floor[a] as i32).rem_euclid(p_i) as u32);
+            let i1 = i0.map(|v| (v + 1) % period);
+            let at = |x: u32, y: u32, z: u32| vc_vals[base + ((z * period + y) * period + x) as usize];
+            let c000 = at(i0[0], i0[1], i0[2]);
+            let c100 = at(i1[0], i0[1], i0[2]);
+            let c010 = at(i0[0], i1[1], i0[2]);
+            let c110 = at(i1[0], i1[1], i0[2]);
+            let c001 = at(i0[0], i0[1], i1[2]);
+            let c101 = at(i1[0], i0[1], i1[2]);
+            let c011 = at(i0[0], i1[1], i1[2]);
+            let c111 = at(i1[0], i1[1], i1[2]);
+            let x00 = c000 + (c100 - c000) * u[0];
+            let x10 = c010 + (c110 - c010) * u[0];
+            let x01 = c001 + (c101 - c001) * u[0];
+            let x11 = c011 + (c111 - c011) * u[0];
+            let y0 = x00 + (x10 - x00) * u[1];
+            let y1 = x01 + (x11 - x01) * u[1];
+            y0 + (y1 - y0) * u[2]
+        };
+        for p in [[-13.7_f32, 42.3, -5.2], [0.0, 0.0, 0.0], [123.4, 255.9, 18.5]] {
+            assert_eq!(
+                table_noise(p, 32.0, 8, 0).to_bits(),
+                smooth_noise3(p, 32.0, 8, 0x6B8B_4567).to_bits()
+            );
+            assert_eq!(
+                table_noise(p, 64.0, 4, 512).to_bits(),
+                smooth_noise3(p, 64.0, 4, 0x327B_23C6).to_bits()
+            );
+        }
+    }
 }

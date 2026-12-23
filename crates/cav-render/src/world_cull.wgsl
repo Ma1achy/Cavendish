@@ -3,7 +3,8 @@
 // 64-item cluster compaction across all world LOD levels `0..11`; its CPU twin is `world::visible`.
 
 const CLUSTER_ITEMS: u32 = 64u;
-const QUAD_CLUSTER_VERTS: u32 = 384u;
+const QUAD_CLUSTER_INDICES: u32 = 384u;
+const QUAD_CLUSTER_VERTS: u32 = 256u;
 const SURF_CLUSTER_VERTS: u32 = 192u;
 
 const HIZ_FLAG_ENABLE: u32 = 1u;
@@ -69,7 +70,8 @@ struct VisibleDraw {
 @group(0) @binding(1) var<storage, read> draws: array<Draw>;
 @group(0) @binding(2) var<storage, read> cull_slots: array<Slot>;
 @group(0) @binding(3) var<storage, read_write> indirect: array<Indirect>;
-// [0..16): 3 DrawIndirectArgs (chunks @ 0, bricks @ 4, surfaces @ 8) + metadata [16..32).
+// [0..14): 2 DrawIndexedIndirectArgs (chunks @ 0, bricks @ 5) + 1 DrawIndirectArgs (surfaces @ 10);
+// metadata [16..32).
 @group(0) @binding(4) var<storage, read_write> compact_indirect: array<u32>;
 @group(0) @binding(5) var<storage, read_write> visible_draws: array<VisibleDraw>;
 @group(0) @binding(6) var<storage, read_write> draw_clusters: array<u32>;
@@ -381,21 +383,27 @@ fn write_scan_outputs(
     let n_brick_c = res_brick.y;
     let n_surf_c = res_surf.y;
 
-    // DrawIndirectArgs: (vertex_count, instance_count, first_vertex, first_instance)
-    compact_indirect[0] = n_chunk_c * QUAD_CLUSTER_VERTS;
-    compact_indirect[1] = select(0u, 1u, n_chunk_c > 0u);
+    // Chunks: DrawIndexedIndirectArgs (index_count, instance_count, first_index, base_vertex, first_instance)
+    compact_indirect[0] = select(0u, QUAD_CLUSTER_INDICES, n_chunk_c > 0u);
+    compact_indirect[1] = n_chunk_c;
     compact_indirect[2] = 0u;
     compact_indirect[3] = 0u;
+    compact_indirect[4] = 0u;
 
-    compact_indirect[4] = n_brick_c * QUAD_CLUSTER_VERTS;
-    compact_indirect[5] = select(0u, 1u, n_brick_c > 0u);
-    compact_indirect[6] = n_chunk_c * QUAD_CLUSTER_VERTS;
+    // Bricks: DrawIndexedIndirectArgs starting at cluster `n_chunk_c` via `base_vertex`
+    compact_indirect[5] = select(0u, QUAD_CLUSTER_INDICES, n_brick_c > 0u);
+    compact_indirect[6] = n_brick_c;
     compact_indirect[7] = 0u;
+    compact_indirect[8] = n_chunk_c * QUAD_CLUSTER_VERTS;
+    compact_indirect[9] = 0u;
 
-    compact_indirect[8] = n_surf_c * SURF_CLUSTER_VERTS;
-    compact_indirect[9] = select(0u, 1u, n_surf_c > 0u);
-    compact_indirect[10] = 0u;
-    compact_indirect[11] = 0u;
+    // Surfaces: DrawIndirectArgs (vertex_count, instance_count, first_vertex, first_instance)
+    compact_indirect[10] = n_surf_c * SURF_CLUSTER_VERTS;
+    compact_indirect[11] = select(0u, 1u, n_surf_c > 0u);
+    compact_indirect[12] = 0u;
+    compact_indirect[13] = 0u;
+    compact_indirect[14] = 0u;
+    compact_indirect[15] = 0u;
 
     // Metadata for cs_scatter_clusters
     compact_indirect[16] = res_chunk.x;
@@ -414,19 +422,39 @@ fn write_scan_outputs(
         compact_indirect[26] = total_vis;
         compact_indirect[27] = total_extra;
         compact_indirect[29] = total_c;
-        // Indirect workgroup counts for end-of-frame Hi-Z rebuild (16 mips starting at u32 word 4).
+        // Indirect workgroup counts for end-of-frame Hi-Z rebuild (resolve at word 4, followed by
+        // fused multi-mip downsample passes of up to 4 mips each at words 8, 12, 16, ...).
         // When Phase 2 rescued 0 clusters, zero-workgroup dispatch avoids redundant depth resolve
         // and pyramid downsampling because `gpu.hiz_phase1` already built the exact pyramid.
         let run_end_hiz = total_c > 0u;
         let base_w = max(cull.curr_hiz.x, 1u);
         let base_h = max(cull.curr_hiz.y, 1u);
-        for (var m = 0u; m < 16u; m = m + 1u) {
-            let off = 4u + m * 4u;
-            if run_end_hiz {
-                let mw = max(base_w >> m, 1u);
-                let mh = max(base_h >> m, 1u);
-                dispatch_indirect[off] = (mw + 7u) / 8u;
-                dispatch_indirect[off + 1u] = (mh + 7u) / 8u;
+        let max_mip = cull.curr_hiz.z;
+        if run_end_hiz {
+            dispatch_indirect[4] = (base_w + 7u) / 8u;
+            dispatch_indirect[5] = (base_h + 7u) / 8u;
+            dispatch_indirect[6] = 1u;
+        } else {
+            dispatch_indirect[4] = 0u;
+            dispatch_indirect[5] = 1u;
+            dispatch_indirect[6] = 1u;
+        }
+        dispatch_indirect[7] = 0u;
+        for (var p = 0u; p < 15u; p = p + 1u) {
+            let off = 8u + p * 4u;
+            let start_mip = 1u + p * 4u;
+            if run_end_hiz && (start_mip <= max_mip) {
+                let k = min(4u, (max_mip - start_mip) + 1u);
+                let end_mip = (start_mip + k) - 1u;
+                let mw = max(base_w >> end_mip, 1u);
+                let mh = max(base_h >> end_mip, 1u);
+                if k == 1u {
+                    dispatch_indirect[off] = (mw + 7u) / 8u;
+                    dispatch_indirect[off + 1u] = (mh + 7u) / 8u;
+                } else {
+                    dispatch_indirect[off] = mw;
+                    dispatch_indirect[off + 1u] = mh;
+                }
                 dispatch_indirect[off + 2u] = 1u;
             } else {
                 dispatch_indirect[off] = 0u;

@@ -44,25 +44,6 @@ fn dc_wrap_idx(i: i32, n: i32) -> i32 {
     return ((i % n) + n) % n;
 }
 
-fn dc_fast_aerial_transmittance(dir_z: f32, distance_m: f32) -> vec3<f32> {
-    let d = max(distance_m, 0.0);
-    if d <= 0.0 {
-        return vec3<f32>(1.0);
-    }
-    let ground_r = aerial.depth.w;
-    let h0 = max(aerial.depth.z, 0.0);
-    let r = ground_r + h0;
-    let dg0 = h0 * (2.0 * ground_r + h0);
-    let t = 0.5 * d;
-    let dg = max(0.0, dg0 + t * (2.0 * r * dir_z + t));
-    let h = dg / (sqrt(ground_r * ground_r + dg) + ground_r);
-    let dr = exp(-h * aerial.rayleigh.w);
-    let dm = exp(-h * aerial.mie_ext.w);
-    let doz = max(0.0, 1.0 - abs(h - aerial.ozone.w) * aerial.extra.x);
-    let ext = aerial.rayleigh.xyz * dr + aerial.mie_ext.xyz * dm + aerial.ozone.xyz * doz;
-    return exp(-ext * d);
-}
-
 fn dc_fast_aerial_inscatter(u: f32, v: f32, distance_m: f32) -> vec3<f32> {
     let d = max(distance_m, 0.0);
     if d <= 0.0 {
@@ -77,12 +58,13 @@ fn dc_fast_aerial_inscatter(u: f32, v: f32, distance_m: f32) -> vec3<f32> {
     let fx = clamp(px - f32(i0), 0.0, 1.0);
     let fy = clamp(py - f32(j0), 0.0, 1.0);
     let min_d = max(aerial.depth.x, 1.0e-6);
+    let inv_min_d = 1.0 / min_d;
     var raw = vec3<f32>(0.0);
     if d <= min_d {
-        let fz = clamp(d / min_d, 0.0, 1.0);
+        let fz = clamp(d * inv_min_d, 0.0, 1.0);
         raw = aerial_bilerp_slice(i0, j0, fx, fy, 0u) * fz;
     } else {
-        let pz = clamp(log(d / min_d) * aerial.depth.y * max_idx, 0.0, max_idx);
+        let pz = clamp(log2(d * inv_min_d) * aerial.depth.y * max_idx, 0.0, max_idx);
         let iz = min(u32(round(pz)), AERIAL_LUT_SIDE - 1u);
         raw = aerial_bilerp_slice(i0, j0, fx, fy, iz);
     }
@@ -205,13 +187,11 @@ fn fs_clouds_dome_comp(@builtin(position) clip: vec4<f32>) -> @location(0) vec4<
             if aerial.extra.y >= 0.5 {
                 u_air = 1.0 - u_air;
             }
-            var t_air = vec3<f32>(1.0);
+            let t_air = aerial_transmittance(rd.z, d_cloud);
             var l_air = vec3<f32>(0.0);
             if step >= 4 {
-                t_air = dc_fast_aerial_transmittance(rd.z, d_cloud);
                 l_air = dc_fast_aerial_inscatter(u_air, v_px, d_cloud);
             } else {
-                t_air = aerial_transmittance(rd.z, d_cloud);
                 l_air = aerial_inscatter(u_air, v_px, d_cloud);
             }
             l_cloud = l_cloud * t_air + l_air * (1.0 - t_cloud);

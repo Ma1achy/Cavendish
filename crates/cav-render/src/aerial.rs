@@ -32,8 +32,20 @@ use cav_gpu::{Gpu, wgpu};
 use crate::tracked::{self, GpuMemoryKind as K, TrackedBuffer, TrackedTexture};
 
 /// Midpoint spherical-shell integration steps for per-channel camera-to-surface transmittance
-/// (`AERIAL_TRANS_STEPS` in `aerial.wgsl`).
+/// (CPU reference & `atmosphere.wgsl::cs_aerial_transmittance`).
 pub const AERIAL_TRANS_STEPS: u32 = 4;
+
+/// Width (`log_d` axis) of the precomputed `128 × 64` `Rgba32Float` `aerial_transmittance` LUT.
+pub const AERIAL_TRANS_WIDTH: u32 = 128;
+/// Height (split-horizon `dir_z` axis) of the precomputed `128 × 64` `aerial_transmittance` LUT.
+pub const AERIAL_TRANS_HEIGHT: u32 = 64;
+/// Horizon concentration factor for the split-horizon `dir_z` mapping in `aerial_transmittance`.
+pub const AERIAL_TRANS_K: f32 = 1.0;
+/// Minimum distance (metres) of the logarithmic axis of `aerial_transmittance_lut`.
+pub const AERIAL_TRANS_MIN_D: f32 = 2.0;
+/// Minimum upper distance bound (metres) of `aerial_transmittance_lut`, covering both world
+/// (`32 km`) and cloud (`45 km`) rays.
+pub const AERIAL_TRANS_MAX_D_FLOOR: f32 = 45_000.0;
 
 /// Effective sky-dome integration distance (metres) for the analytical height-fog layer so
 /// distant peaks and the horizon sky dome match continuously without infinite-slab divergence
@@ -290,7 +302,7 @@ pub fn fetch_source() -> &'static str {
 pub struct AerialUniform {
     /// `[1 / width, 1 / height, on (1.0 or 0.0), lut_radiance_scale (π * exposure_scale)]`.
     pub viewport: [f32; 4],
-    /// `[min_distance_m, 1 / ln(max_distance_m / min_distance_m), observer_height_m, ground_radius_m]`.
+    /// `[min_distance_m, 1 / log2(max_distance_m / min_distance_m), observer_height_m, ground_radius_m]`.
     pub depth: [f32; 4],
     /// `[rayleigh_s.r, rayleigh_s.g, rayleigh_s.b, 1 / H_R]`, `m⁻¹`.
     pub rayleigh: [f32; 4],
@@ -298,7 +310,7 @@ pub struct AerialUniform {
     pub mie_ext: [f32; 4],
     /// `[ozone_a.r, ozone_a.g, ozone_a.b, ozone_centre_m]`, `m⁻¹` and `m`.
     pub ozone: [f32; 4],
-    /// `[1 / ozone_half_width_m, fault, 0.0, 0.0]`.
+    /// `[1 / ozone_half_width_m, fault, 1 / trans_min_d, 1 / log2(trans_max_d / trans_min_d)]`.
     pub extra: [f32; 4],
     /// `[sigma0 (m⁻¹), base_altitude_m (m), inv_scale_height (m⁻¹), max_opacity (0..1)]`.
     pub height_fog0: [f32; 4],
@@ -349,12 +361,14 @@ impl AerialUniform {
         let inv_h = 1.0 / (size[1].max(1) as f32);
         let max_d = max_distance_m.max(1.0);
         let min_d = AERIAL_MIN_DISTANCE_M.min(max_d * 0.5);
-        let inv_log = 1.0 / (max_d / min_d).ln().max(1.0e-6);
+        let inv_log2 = 1.0 / (max_d / min_d).log2().max(1.0e-6);
+        let trans_max_d = max_d.max(AERIAL_TRANS_MAX_D_FLOOR);
+        let trans_inv_log2 = 1.0 / (trans_max_d / AERIAL_TRANS_MIN_D).log2().max(1.0e-6);
         let h_atm = (atm.top_radius_m - atm.ground_radius_m) as f32;
         let h0 = observer_height_m.clamp(0.5, h_atm - 0.5);
         Self {
             viewport: [inv_w, inv_h, 1.0, lut_radiance_scale.max(0.0)],
-            depth: [min_d, inv_log, h0, atm.ground_radius_m as f32],
+            depth: [min_d, inv_log2, h0, atm.ground_radius_m as f32],
             rayleigh: [
                 atm.rayleigh_scattering_per_m[0] as f32,
                 atm.rayleigh_scattering_per_m[1] as f32,
@@ -373,7 +387,12 @@ impl AerialUniform {
                 atm.ozone_absorption_per_m[2] as f32,
                 atm.ozone_centre_height_m as f32,
             ],
-            extra: [(1.0 / atm.ozone_half_width_m) as f32, fault as f32, 0.0, 0.0],
+            extra: [
+                (1.0 / atm.ozone_half_width_m) as f32,
+                fault as f32,
+                1.0 / AERIAL_TRANS_MIN_D,
+                trans_inv_log2,
+            ],
             height_fog0: [0.0; 4],
             height_fog1: [0.0; 4],
             height_fog_ambient: [0.0; 4],
@@ -546,9 +565,91 @@ impl Aerial {
     }
 }
 
+/// CPU `f32` twin of the `128 × 64` `Rgba32Float` `aerial_transmittance` LUT
+/// (`atmosphere.wgsl::cs_aerial_transmittance` + `aerial.wgsl::aerial_transmittance`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct AerialTransmittanceLut {
+    /// `128 × 64` `[T_r, T_g, T_b]` texels in row-major `(y * 128 + x)` order.
+    pub texels: Vec<[f32; 3]>,
+    /// `1.0 / log2(trans_max_d / AERIAL_TRANS_MIN_D)`.
+    pub inv_log2_span: f32,
+}
+
+impl AerialTransmittanceLut {
+    /// Builds the `128 × 64` effective extinction (`tau_rgb / d`, `m⁻¹`) LUT identically to
+    /// `cs_aerial_transmittance`.
+    #[must_use]
+    pub fn build(atm: &Atmosphere, observer_height_m: f32, max_distance_m: f32) -> Self {
+        let ap = Aerial::new(atm, [1, 1], observer_height_m, 1.0);
+        let max_d = max_distance_m.max(1.0).max(AERIAL_TRANS_MAX_D_FLOOR);
+        let log2_span = (max_d / AERIAL_TRANS_MIN_D).log2().max(1.0e-6);
+        let half_h = AERIAL_TRANS_HEIGHT / 2;
+        let half_max = (half_h - 1) as f32;
+        let mut texels = Vec::with_capacity((AERIAL_TRANS_WIDTH * AERIAL_TRANS_HEIGHT) as usize);
+        for y in 0..AERIAL_TRANS_HEIGHT {
+            let dir_z = if y < half_h {
+                let s = 1.0 - (y as f32) / half_max;
+                -(s * AERIAL_TRANS_K) / (1.0 + AERIAL_TRANS_K - s)
+            } else {
+                let s = ((y - half_h) as f32) / half_max;
+                (s * AERIAL_TRANS_K) / (1.0 + AERIAL_TRANS_K - s)
+            };
+            for x in 0..AERIAL_TRANS_WIDTH {
+                let u = (x as f32) / ((AERIAL_TRANS_WIDTH - 1) as f32);
+                let d = AERIAL_TRANS_MIN_D * (u * log2_span).exp2();
+                let t = ap.transmittance(dir_z, d);
+                texels.push(t.map(|v| -v.max(1.0e-38).ln() / d));
+            }
+        }
+        Self { texels, inv_log2_span: 1.0 / log2_span }
+    }
+
+    /// Evaluates the 4-tap bilinear lookup + `exp(-ext_eff * d)` matching `aerial.wgsl::aerial_transmittance`.
+    #[must_use]
+    pub fn sample(&self, dir_z: f32, distance_m: f32) -> [f32; 3] {
+        let d = distance_m.max(0.0);
+        if d <= 0.0 {
+            return [1.0; 3];
+        }
+        let ad = dir_z.abs().min(1.0);
+        let s = (ad * (1.0 + AERIAL_TRANS_K)) / (ad + AERIAL_TRANS_K);
+        let half_h = AERIAL_TRANS_HEIGHT / 2;
+        let half_max = (half_h - 1) as f32;
+        let (py, j_base) = if dir_z < 0.0 { ((1.0 - s) * half_max, 0u32) } else { (s * half_max, half_h) };
+        let j_off = (py.floor() as u32).min(half_h - 2);
+        let j0 = j_base + j_off;
+        let fy = (py - (j_off as f32)).clamp(0.0, 1.0);
+
+        let at = |x: u32, y: u32| self.texels[(y * AERIAL_TRANS_WIDTH + x) as usize];
+        let d_ratio = d / AERIAL_TRANS_MIN_D;
+        let ext_eff: [f32; 3] = if d_ratio <= 1.0 {
+            let c0 = at(0, j0);
+            let c1 = at(0, j0 + 1);
+            std::array::from_fn(|ch| c0[ch] * (1.0 - fy) + c1[ch] * fy)
+        } else {
+            let max_ix = (AERIAL_TRANS_WIDTH - 1) as f32;
+            let px = (d_ratio.log2() * self.inv_log2_span * max_ix).clamp(0.0, max_ix);
+            let i0 = (px.floor() as u32).min(AERIAL_TRANS_WIDTH - 2);
+            let fx = (px - (i0 as f32)).clamp(0.0, 1.0);
+
+            let c00 = at(i0, j0);
+            let c10 = at(i0 + 1, j0);
+            let c01 = at(i0, j0 + 1);
+            let c11 = at(i0 + 1, j0 + 1);
+            std::array::from_fn(|ch| {
+                let top = c00[ch] * (1.0 - fx) + c10[ch] * fx;
+                let bot = c01[ch] * (1.0 - fx) + c11[ch] * fx;
+                top * (1.0 - fy) + bot * fy
+            })
+        };
+        ext_eff.map(|e| (-e * d).exp())
+    }
+}
+
 /// Bind-group layout of `@group(2)` on [`crate::world::WorldPipelines`]: [`AerialUniform`] at
-/// `@binding(0)` and the `32 × 32 × 32` `rgba32float` `AerialPerspectiveLut` (`Float { filterable:
-/// false }`) at `@binding(1)`.
+/// `@binding(0)`, the `32 × 32 × 32` `rgba32float` `AerialPerspectiveLut` (`Float { filterable:
+/// false }`) at `@binding(1)`, and the `128 × 64` `rgba32float` `aerial_transmittance_lut`
+/// (`Float { filterable: false }`) at `@binding(2)`.
 #[must_use]
 pub fn fetch_layout(device: &wgpu::Device) -> wgpu::BindGroupLayout {
     device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
@@ -574,17 +675,29 @@ pub fn fetch_layout(device: &wgpu::Device) -> wgpu::BindGroupLayout {
                 },
                 count: None,
             },
+            wgpu::BindGroupLayoutEntry {
+                binding: 2,
+                visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Texture {
+                    sample_type: wgpu::TextureSampleType::Float { filterable: false },
+                    view_dimension: wgpu::TextureViewDimension::D2,
+                    multisampled: false,
+                },
+                count: None,
+            },
         ],
     })
 }
 
-/// Creates a `@group(2)` aerial-perspective bind group over `uniform` and `aerial_lut_view`.
+/// Creates a `@group(2)` aerial-perspective bind group over `uniform`, `aerial_lut_view`, and
+/// `aerial_transmittance_view`.
 #[must_use]
 pub fn make_bind_group(
     device: &wgpu::Device,
     layout: &wgpu::BindGroupLayout,
     uniform: &TrackedBuffer,
     aerial_lut_view: &wgpu::TextureView,
+    aerial_transmittance_view: &wgpu::TextureView,
 ) -> wgpu::BindGroup {
     device.create_bind_group(&wgpu::BindGroupDescriptor {
         label: Some("aerial perspective"),
@@ -595,11 +708,15 @@ pub fn make_bind_group(
                 binding: 1,
                 resource: wgpu::BindingResource::TextureView(aerial_lut_view),
             },
+            wgpu::BindGroupEntry {
+                binding: 2,
+                resource: wgpu::BindingResource::TextureView(aerial_transmittance_view),
+            },
         ],
     })
 }
 
-/// Off bind group (`on = 0`) and its RAII ledgered dummy buffer/texture for data-look and
+/// Off bind group (`on = 0`) and its RAII ledgered dummy buffer/textures for data-look and
 /// `aerial_perspective == false` draws (plus `WorldGpu::aerial_near_only`'s seam control).
 #[derive(Debug)]
 pub struct AerialDummy {
@@ -607,10 +724,12 @@ pub struct AerialDummy {
     pub bind_group: wgpu::BindGroup,
     _uniform: TrackedBuffer,
     _texture: TrackedTexture,
+    _transmittance_texture: TrackedTexture,
 }
 
 impl AerialDummy {
-    /// Allocates the tiny `176 B` zeroed uniform and `1 × 1 × 1` `rgba32float` placeholder texture
+    /// Allocates the tiny `176 B` zeroed uniform, `1 × 1 × 1` `rgba32float` placeholder froxel
+    /// texture, and `1 × 1` white `(1, 1, 1, 1)` `rgba32float` transmittance fallback texture
     /// once per [`crate::world::WorldPipelines`], keeping every byte tracked in `GpuLedger`.
     #[must_use]
     pub fn new(gpu: &Gpu, layout: &wgpu::BindGroupLayout) -> Self {
@@ -636,25 +755,62 @@ impl AerialDummy {
                 view_formats: &[],
             },
         );
+        let transmittance_texture = tracked::texture(
+            gpu,
+            K::Other,
+            &wgpu::TextureDescriptor {
+                label: Some("aerial transmittance dummy"),
+                size: wgpu::Extent3d { width: 1, height: 1, depth_or_array_layers: 1 },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: wgpu::TextureFormat::Rgba32Float,
+                usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+                view_formats: &[],
+            },
+        );
+        let zero_tau: [f32; 4] = [0.0, 0.0, 0.0, 0.0];
+        gpu.queue.write_texture(
+            wgpu::TexelCopyTextureInfo {
+                texture: transmittance_texture.raw(),
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            bytemuck::bytes_of(&zero_tau),
+            wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(16), rows_per_image: Some(1) },
+            wgpu::Extent3d { width: 1, height: 1, depth_or_array_layers: 1 },
+        );
         let view = texture.raw().create_view(&wgpu::TextureViewDescriptor::default());
-        let bind_group = make_bind_group(&gpu.device, layout, &uniform, &view);
-        Self { bind_group, _uniform: uniform, _texture: texture }
+        let trans_view = transmittance_texture.raw().create_view(&wgpu::TextureViewDescriptor::default());
+        let bind_group = make_bind_group(&gpu.device, layout, &uniform, &view, &trans_view);
+        Self {
+            bind_group,
+            _uniform: uniform,
+            _texture: texture,
+            _transmittance_texture: transmittance_texture,
+        }
     }
 }
 
-/// Validates that `wgsl` keeps `AERIAL_SIDE` and [`AERIAL_TRANS_STEPS`] synchronised with Rust.
+/// Validates that `wgsl` keeps `AERIAL_SIDE`, `AERIAL_TRANS_W`, and `AERIAL_TRANS_H`
+/// synchronised with Rust.
 #[cfg(test)]
 fn wgsl_constants_agree(wgsl: &str) -> bool {
     use cav_core::atmosphere::AERIAL_SIDE;
-    [("AERIAL_LUT_SIDE", AERIAL_SIDE), ("AERIAL_TRANS_STEPS", AERIAL_TRANS_STEPS)].iter().all(
-        |(name, want)| {
-            wgsl.lines()
-                .find(|l| l.starts_with(&format!("const {name}:")))
-                .and_then(|l| l.split('=').nth(1))
-                .and_then(|v| v.trim().trim_end_matches(';').trim_end_matches('u').parse::<u32>().ok())
-                .is_some_and(|got| got == *want)
-        },
-    )
+    [
+        ("AERIAL_LUT_SIDE", AERIAL_SIDE),
+        ("AERIAL_TRANS_W", AERIAL_TRANS_WIDTH),
+        ("AERIAL_TRANS_H", AERIAL_TRANS_HEIGHT),
+    ]
+    .iter()
+    .all(|(name, want)| {
+        wgsl.lines()
+            .find(|l| l.starts_with(&format!("const {name}:")))
+            .and_then(|l| l.split('=').nth(1))
+            .and_then(|v| v.trim().trim_end_matches(';').trim_end_matches('u').parse::<u32>().ok())
+            .is_some_and(|got| got == *want)
+    })
 }
 
 #[cfg(test)]
@@ -1160,5 +1316,95 @@ mod tests {
         assert!(
             HeightFogParams::for_look(Some(&weather), true, true, true, &Daylight::BEAUTY, 10.0).is_some()
         );
+    }
+
+    #[test]
+    fn aerial_transmittance_lut_matches_spherical_march_within_1e4() {
+        let size = [320, 180];
+        for (label, atm, bound) in [
+            ("clear_50km", Atmosphere::clear_50km(), 1.0e-4_f32),
+            ("hillaire_default", Atmosphere::hillaire_default(), 1.0e-4_f32),
+            ("mist_0.0015", Atmosphere::clear_50km().with_fog_density(0.0015), 5.0e-4_f32),
+        ] {
+            for h0 in [1.75_f32, 120.0, 2500.0] {
+                let ap = Aerial::new(&atm, size, h0, UNIT_WHITE_PER_SR);
+                let lut = AerialTransmittanceLut::build(&atm, h0, DEFAULT_AERIAL_MAX_DISTANCE_M);
+                assert_eq!(lut.texels.len(), (AERIAL_TRANS_WIDTH * AERIAL_TRANS_HEIGHT) as usize);
+
+                let mut worst = 0.0_f32;
+                for &dir_z in &[-0.95_f32, -0.25, -0.02, -1e-4, 0.0, 1e-4, 0.02, 0.25, 0.95] {
+                    for &d in &[0.0_f32, 0.5, 10.0, 32.0, 100.0, 400.0, 1600.0] {
+                        let ref_t = ap.transmittance(dir_z, d);
+                        let lut_t = lut.sample(dir_z, d);
+                        for ch in 0..3 {
+                            let err = (lut_t[ch] - ref_t[ch]).abs();
+                            worst = worst.max(err);
+                            assert!(
+                                err < bound,
+                                "{label} h0={h0} dir_z={dir_z} d={d} ch={ch}: lut={:?} ref={:?} err={err:.3e}",
+                                lut_t,
+                                ref_t
+                            );
+                        }
+                    }
+                }
+                assert!(worst < bound, "{label} h0={h0} worst error {worst} >= {bound}");
+            }
+        }
+
+        // Heavy-fog short-distance regression check (gpu_ap5: fog_density = 0.15, d = 2..64 m):
+        let heavy_atm = Atmosphere::clear_50km().with_fog_density(0.15);
+        for h0 in [1.75_f32, 18.0] {
+            let ap_heavy = Aerial::new(&heavy_atm, size, h0, UNIT_WHITE_PER_SR);
+            let lut_heavy = AerialTransmittanceLut::build(&heavy_atm, h0, DEFAULT_AERIAL_MAX_DISTANCE_M);
+            for &dir_z in &[-0.95_f32, -0.25, 0.0, 0.25, 0.95] {
+                for &d in &[2.0_f32, 8.0, 16.0, 64.0] {
+                    let ref_t = ap_heavy.transmittance(dir_z, d);
+                    let lut_t = lut_heavy.sample(dir_z, d);
+                    for ch in 0..3 {
+                        let err = (lut_t[ch] - ref_t[ch]).abs();
+                        assert!(
+                            err <= 1.0e-4,
+                            "fog_density=0.15 h0={h0} dir_z={dir_z} d={d} ch={ch}: lut={lut_t:?} ref={ref_t:?} err={err:.3e}"
+                        );
+                    }
+                }
+            }
+        }
+
+        // AP-1 400 m horizon check via the precomputed 128x64 LUT.
+        let lut50 = AerialTransmittanceLut::build(
+            &Atmosphere::clear_50km(),
+            DEFAULT_OBSERVER_HEIGHT_M,
+            DEFAULT_AERIAL_MAX_DISTANCE_M,
+        );
+        let t50 = lut50.sample(0.0, 400.0);
+        for (c, &e) in t50.map(|t| 1.0 - t).iter().enumerate() {
+            assert!((0.02..=0.04).contains(&e), "AP-1 LUT clear 50km ch {c} at 400m = {e}");
+        }
+
+        // Verify aerial_transmittance in aerial.wgsl + clouds_dome_composite.wgsl has <= 1 exp, 0 sqrt, 0 loops.
+        let aerial_wgsl = fetch_source();
+        let fn_start = aerial_wgsl.find("fn aerial_transmittance(").expect("aerial_transmittance");
+        let fn_end = aerial_wgsl[fn_start..].find("fn aerial_bilerp_slice(").expect("next fn");
+        let fn_body = &aerial_wgsl[fn_start..fn_start + fn_end];
+        assert!(
+            fn_body.matches("exp(").count() <= 1 && !fn_body.contains("sqrt(") && !fn_body.contains("for ("),
+            "aerial_transmittance must have <= 1 exp, 0 sqrt, 0 loops"
+        );
+        let dome_wgsl = include_str!("clouds_dome_composite.wgsl");
+        assert!(!dome_wgsl.contains("dc_fast_aerial_transmittance"));
+        assert!(!dome_wgsl.contains("exp(") && !dome_wgsl.contains("log("));
+
+        // Verify inverseSqrt rewrite `(inv_b * inv_b * inv_b)` matches `1 / (base * sqrt(base))`.
+        for g in [0.0_f32, 0.35, 0.76, 0.85] {
+            for mu in [-1.0_f32, -0.5, 0.0, 0.7, 1.0] {
+                let base = (1.0 + g * g - 2.0 * g * mu).max(1.0e-5);
+                let ref_inv_pow = 1.0 / (base * base.sqrt());
+                let inv_b = 1.0 / base.sqrt();
+                let fast_inv_pow = inv_b * inv_b * inv_b;
+                assert!((fast_inv_pow - ref_inv_pow).abs() <= 1.0e-4 * ref_inv_pow.max(1.0));
+            }
+        }
     }
 }

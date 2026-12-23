@@ -26,14 +26,16 @@ use cav_core::atmosphere::{
 };
 use cav_gpu::Gpu;
 
+use crate::aerial::{AERIAL_TRANS_HEIGHT, AERIAL_TRANS_WIDTH};
 use crate::gpu_time::FrameTiming;
 use crate::tracked::{self, GpuMemoryKind as K, TrackedBuffer, TrackedTexture};
 
-/// Total bytes of the four `rgba32float` atmosphere lookup textures (`1 122 816 B ≈ 1.07 MiB`).
+/// Total bytes of the five `rgba32float` atmosphere lookup textures (`1 253 888 B ≈ 1.20 MiB`).
 pub const TOTAL_LUT_BYTES: u64 = ((TRANSMITTANCE_WIDTH * TRANSMITTANCE_HEIGHT
     + MULTI_SCATTER_SIDE * MULTI_SCATTER_SIDE
     + SKY_VIEW_WIDTH * SKY_VIEW_HEIGHT
-    + AERIAL_SIDE * AERIAL_SIDE * AERIAL_SIDE) as u64)
+    + AERIAL_SIDE * AERIAL_SIDE * AERIAL_SIDE
+    + AERIAL_TRANS_WIDTH * AERIAL_TRANS_HEIGHT) as u64)
     * 16;
 
 /// WGSL source of the four atmosphere LUT compute entry points.
@@ -158,19 +160,23 @@ pub struct AtmosphereGpu {
     multiscatter_pipeline: wgpu::ComputePipeline,
     sky_view_pipeline: wgpu::ComputePipeline,
     aerial_pipeline: wgpu::ComputePipeline,
+    aerial_trans_pipeline: wgpu::ComputePipeline,
     uniform: TrackedBuffer,
     transmittance: TrackedTexture,
     multi_scatter: TrackedTexture,
     sky_view: TrackedTexture,
     aerial_perspective: TrackedTexture,
+    _aerial_transmittance: TrackedTexture,
     transmittance_view: wgpu::TextureView,
     multi_scatter_view: wgpu::TextureView,
     sky_view_view: wgpu::TextureView,
     aerial_perspective_view: wgpu::TextureView,
+    aerial_transmittance_view: wgpu::TextureView,
     uniform_group: wgpu::BindGroup,
     trans_group: wgpu::BindGroup,
     ms_group: wgpu::BindGroup,
     sky_aerial_group: wgpu::BindGroup,
+    aerial_trans_group: wgpu::BindGroup,
     fault: u32,
 }
 
@@ -238,6 +244,10 @@ impl AtmosphereGpu {
                 storage_tex(6, wgpu::TextureViewDimension::D3),
             ],
         });
+        let aerial_trans_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("atmosphere aerial transmittance"),
+            entries: &[storage_tex(7, wgpu::TextureViewDimension::D2)],
+        });
 
         let make_pipeline = |label: &str, stage_layout: &wgpu::BindGroupLayout, entry: &str| {
             let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
@@ -260,6 +270,8 @@ impl AtmosphereGpu {
         let multiscatter_pipeline = make_pipeline("atmosphere multiscatter", &ms_layout, "cs_multiscatter");
         let sky_view_pipeline = make_pipeline("atmosphere sky view", &sky_aerial_layout, "cs_sky_view");
         let aerial_pipeline = make_pipeline("atmosphere aerial", &sky_aerial_layout, "cs_aerial");
+        let aerial_trans_pipeline =
+            make_pipeline("atmosphere aerial transmittance", &aerial_trans_layout, "cs_aerial_transmittance");
 
         let usage = wgpu::TextureUsages::STORAGE_BINDING
             | wgpu::TextureUsages::TEXTURE_BINDING
@@ -286,6 +298,8 @@ impl AtmosphereGpu {
             make_tex_2d("atmosphere transmittance", TRANSMITTANCE_WIDTH, TRANSMITTANCE_HEIGHT);
         let multi_scatter = make_tex_2d("atmosphere multiscatter", MULTI_SCATTER_SIDE, MULTI_SCATTER_SIDE);
         let sky_view = make_tex_2d("atmosphere sky view", SKY_VIEW_WIDTH, SKY_VIEW_HEIGHT);
+        let aerial_transmittance =
+            make_tex_2d("atmosphere aerial transmittance", AERIAL_TRANS_WIDTH, AERIAL_TRANS_HEIGHT);
         let aerial_perspective = tracked::texture(
             gpu,
             K::Other,
@@ -310,6 +324,8 @@ impl AtmosphereGpu {
         let sky_view_view = sky_view.raw().create_view(&wgpu::TextureViewDescriptor::default());
         let aerial_perspective_view =
             aerial_perspective.raw().create_view(&wgpu::TextureViewDescriptor::default());
+        let aerial_transmittance_view =
+            aerial_transmittance.raw().create_view(&wgpu::TextureViewDescriptor::default());
 
         let uniform = tracked::buffer(
             gpu,
@@ -368,25 +384,37 @@ impl AtmosphereGpu {
                 },
             ],
         });
+        let aerial_trans_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("atmosphere aerial transmittance"),
+            layout: &aerial_trans_layout,
+            entries: &[wgpu::BindGroupEntry {
+                binding: 7,
+                resource: wgpu::BindingResource::TextureView(&aerial_transmittance_view),
+            }],
+        });
 
         Self {
             transmittance_pipeline,
             multiscatter_pipeline,
             sky_view_pipeline,
             aerial_pipeline,
+            aerial_trans_pipeline,
             uniform,
             transmittance,
             multi_scatter,
             sky_view,
             aerial_perspective,
+            _aerial_transmittance: aerial_transmittance,
             transmittance_view,
             multi_scatter_view,
             sky_view_view,
             aerial_perspective_view,
+            aerial_transmittance_view,
             uniform_group,
             trans_group,
             ms_group,
             sky_aerial_group,
+            aerial_trans_group,
             fault: 0,
         }
     }
@@ -419,6 +447,12 @@ impl AtmosphereGpu {
     #[must_use]
     pub fn aerial_perspective_view(&self) -> &wgpu::TextureView {
         &self.aerial_perspective_view
+    }
+
+    /// View of the `128 × 64` `rgba32float` precomputed `aerial_transmittance` LUT.
+    #[must_use]
+    pub fn aerial_transmittance_view(&self) -> &wgpu::TextureView {
+        &self.aerial_transmittance_view
     }
 
     /// Encodes the four LUT compute passes into `encoder` without timestamp queries.
@@ -523,12 +557,26 @@ impl AtmosphereGpu {
         {
             let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
                 label: Some("atmosphere aerial"),
-                timestamp_writes: timing.and_then(|t| t.compute_writes("gpu.atmosphere.aerial")),
+                timestamp_writes: timing
+                    .as_deref_mut()
+                    .and_then(|t| t.compute_writes("gpu.atmosphere.aerial")),
             });
             pass.set_pipeline(&self.aerial_pipeline);
             pass.set_bind_group(0, &self.uniform_group, &[]);
             pass.set_bind_group(1, &self.sky_aerial_group, &[]);
             pass.dispatch_workgroups(AERIAL_SIDE.div_ceil(8), AERIAL_SIDE.div_ceil(8), 1);
+        }
+
+        {
+            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some("atmosphere aerial transmittance"),
+                timestamp_writes: timing
+                    .and_then(|t| t.compute_writes("gpu.atmosphere.aerial_transmittance")),
+            });
+            pass.set_pipeline(&self.aerial_trans_pipeline);
+            pass.set_bind_group(0, &self.uniform_group, &[]);
+            pass.set_bind_group(1, &self.aerial_trans_group, &[]);
+            pass.dispatch_workgroups(AERIAL_TRANS_WIDTH.div_ceil(8), AERIAL_TRANS_HEIGHT.div_ceil(8), 1);
         }
     }
 

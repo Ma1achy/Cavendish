@@ -228,6 +228,8 @@ impl Default for HizHistory {
     }
 }
 
+type HizDownsamplePassBgs = (u64, Vec<(usize, usize, wgpu::BindGroup)>);
+
 /// The textures one pane is drawn into: the picture itself, the multisampled colour and depth
 /// behind it, and the single-sample `R32Float` conservative `min`-resolved Reversed-Z depth (with
 /// full Hi-Z mip pyramid). Make one per pane and remake it when the pane's size changes.
@@ -253,7 +255,7 @@ pub struct PaneTarget {
     depth_resolve_bind_group: std::sync::Mutex<Option<(usize, wgpu::BindGroup)>>,
     hiz_resolve_bg: std::sync::Mutex<Option<(u64, wgpu::BindGroup)>>,
     hiz_cull_bg: std::sync::Mutex<Option<(u64, wgpu::BindGroup)>>,
-    hiz_downsample_bgs: std::sync::Mutex<Option<(u64, Vec<wgpu::BindGroup>)>>,
+    hiz_downsample_bgs: std::sync::Mutex<Option<HizDownsamplePassBgs>>,
     hiz_history: std::sync::Mutex<HizHistory>,
     bind_groups: PaneBindGroupCache,
     life_token: std::sync::Arc<()>,
@@ -2594,24 +2596,36 @@ impl Renderer {
         let bgs = match &*cached {
             Some((id, bgs)) if *id == stamp_id => bgs,
             _ => {
-                let mut created = Vec::with_capacity(mip_count.saturating_sub(1));
-                for dst_mip in 1..mip_count {
-                    created.push(device.create_bind_group(&wgpu::BindGroupDescriptor {
+                let mut created = Vec::with_capacity(mip_count.saturating_sub(1).div_ceil(4));
+                let mut src_mip = 0usize;
+                while src_mip + 1 < mip_count {
+                    let k = (mip_count - 1 - src_mip).min(4);
+                    let end_mip = src_mip + k;
+                    let mut entries = vec![
+                        wgpu::BindGroupEntry {
+                            binding: 0,
+                            resource: wgpu::BindingResource::TextureView(&target.hiz_mip_views[src_mip]),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 1,
+                            resource: wgpu::BindingResource::TextureView(&target.hiz_mip_views[src_mip + 1]),
+                        },
+                    ];
+                    for extra in 1..k {
+                        entries.push(wgpu::BindGroupEntry {
+                            binding: (3 + extra) as u32,
+                            resource: wgpu::BindingResource::TextureView(
+                                &target.hiz_mip_views[src_mip + 1 + extra],
+                            ),
+                        });
+                    }
+                    let bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
                         label: Some("world hiz downsample"),
-                        layout: self.world.hiz_downsample_layout(),
-                        entries: &[
-                            wgpu::BindGroupEntry {
-                                binding: 0,
-                                resource: wgpu::BindingResource::TextureView(
-                                    &target.hiz_mip_views[dst_mip - 1],
-                                ),
-                            },
-                            wgpu::BindGroupEntry {
-                                binding: 1,
-                                resource: wgpu::BindingResource::TextureView(&target.hiz_mip_views[dst_mip]),
-                            },
-                        ],
-                    }));
+                        layout: self.world.hiz_downsample_layout(k),
+                        entries: &entries,
+                    });
+                    created.push((k, end_mip, bg));
+                    src_mip = end_mip;
                 }
                 *cached = Some((stamp_id, created));
                 &cached.as_ref().expect("set above").1
@@ -2633,18 +2647,19 @@ impl Renderer {
         } else {
             pass.dispatch_workgroups(target.size[0].div_ceil(8), target.size[1].div_ceil(8), 1);
         }
-        if !bgs.is_empty() {
-            pass.set_pipeline(self.world.hiz_downsample());
-            for (idx, bg) in bgs.iter().enumerate() {
-                let dst_mip = idx + 1;
-                pass.set_bind_group(0, bg, &[]);
-                if let Some(ind_buf) = hiz_dispatch_indirect
-                    && dst_mip < 16
-                {
-                    pass.dispatch_workgroups_indirect(ind_buf, 16 + (dst_mip as u64) * 16);
-                } else {
-                    let [dst_w, dst_h] = crate::world::hiz_mip_size(target.size, dst_mip as u32);
+        for (p_idx, &(k, end_mip, ref bg)) in bgs.iter().enumerate() {
+            pass.set_pipeline(self.world.hiz_downsample(k));
+            pass.set_bind_group(0, bg, &[]);
+            if let Some(ind_buf) = hiz_dispatch_indirect
+                && p_idx < 15
+            {
+                pass.dispatch_workgroups_indirect(ind_buf, 32 + (p_idx as u64) * 16);
+            } else {
+                let [dst_w, dst_h] = crate::world::hiz_mip_size(target.size, end_mip as u32);
+                if k == 1 {
                     pass.dispatch_workgroups(dst_w.div_ceil(8), dst_h.div_ceil(8), 1);
+                } else {
+                    pass.dispatch_workgroups(dst_w, dst_h, 1);
                 }
             }
         }
