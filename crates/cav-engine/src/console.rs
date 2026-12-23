@@ -624,12 +624,11 @@ pub fn describe(command: &Command, active_pane: usize) -> String {
                     let slab = if fluid.volume.uniform_slab { " slab" } else { "" };
                     let tower_clause =
                         if fluid.tower > 0 { format!("tower {} ", fluid.tower + 1) } else { String::new() };
-                    let mode_clause =
-                        if fluid.render_mode != cav_sim::fluid_vis::FluidRenderMode::Smooth {
-                            format!("mode {} ", fluid.render_mode.name())
-                        } else {
-                            String::new()
-                        };
+                    let mode_clause = if fluid.render_mode != cav_sim::fluid_vis::FluidRenderMode::Smooth {
+                        format!("mode {} ", fluid.render_mode.name())
+                    } else {
+                        String::new()
+                    };
                     let surface_clause = if fluid.free_surface { " surface on" } else { "" };
                     let octree_clause = if fluid.octree_grid { " octree on" } else { "" };
                     format!(
