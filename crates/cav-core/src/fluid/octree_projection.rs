@@ -1589,6 +1589,21 @@ impl OctreeFluidState {
             .sum()
     }
 
+    /// Total perturbation scalar integral $\sum_{\text{fluid}} V_i (\theta_i - \theta_{\text{ref}}(z_i))$.
+    #[must_use]
+    pub fn perturbation_scalar_mass(&self) -> f64 {
+        let dims = &self.op.grid.dims;
+        let href = self.params.hydrostatic_ref;
+        self.op
+            .grid
+            .leaves()
+            .iter()
+            .enumerate()
+            .filter(|&(i, _)| self.op.fluid[i] != 0)
+            .map(|(i, leaf)| self.op.vol[i] * (self.theta[i] - href.eval(leaf.centre(dims).z)))
+            .sum()
+    }
+
     /// Maximum velocity magnitude across all faces, m/s.
     #[must_use]
     pub fn max_speed(&self) -> f64 {
