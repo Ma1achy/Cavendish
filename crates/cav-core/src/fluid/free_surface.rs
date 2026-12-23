@@ -27,6 +27,137 @@ use super::pressure::PressureStats;
 use super::{DomainWallSlip, FluidDims, FluidError, MAX_DIRECTIONAL_COURANT, SolidMask, WallFace, nan_max};
 use crate::Vec3;
 
+/// Normal flow boundary condition applied on one outer domain face of [`ClsvofGrid`].
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub enum FaceFlowBc {
+    /// Sealed impermeable wall (`u_n = 0`, homogeneous Neumann for perturbation pressure `p'`).
+    #[default]
+    Wall,
+    /// Prescribed inward normal velocity `velocity_m_s >= 0` for cells below/crossing `surface_z_m`
+    /// (`0` in air), with analytic ghost fill and homogeneous Neumann for `p'`.
+    Inflow {
+        /// Inward normal flow speed, `m/s` (`>= 0`).
+        velocity_m_s: f64,
+        /// Free-surface elevation at the inflow boundary, metres.
+        surface_z_m: f64,
+    },
+    /// Matched outward normal velocity `velocity_m_s >= 0` on wet boundary faces
+    /// (`fill > 0.0`, matching [`FaceFlowBc::Inflow`] fractional wet-cell gating), zero-gradient
+    /// ghost fill (`f_ghost = f_adj`), and homogeneous Neumann for `p'`.
+    OutflowMatchedVelocity {
+        /// Outward normal flow speed, `m/s` (`>= 0`).
+        velocity_m_s: f64,
+    },
+    /// Pressure-outlet boundary with Dirichlet perturbation kinematic pressure `p_kin_prime`
+    /// (`p' / rho_w`), zero-gradient ghost fill (`f_ghost = f_adj`), and boundary pressure-gradient
+    /// velocity projection `u_f -= dt * (p_kin_prime - p'_adj) / (0.5 * h)`.
+    ///
+    /// Boundary-face momentum advection uses a 1D inviscid upwind convective-outlet
+    /// approximation (`du_n/dt + u_n ∂u_n/∂n = 0`, neglecting transverse advection and
+    /// boundary viscous diffusion at the outlet face).
+    OutflowPressure {
+        /// Dirichlet kinematic perturbation pressure `p' / rho_w` at the boundary face, `m^2/s^2`.
+        p_kin_prime: f64,
+    },
+}
+
+impl FaceFlowBc {
+    fn validate(self, face_name: &str) -> Result<(), FluidError> {
+        match self {
+            Self::Wall => {}
+            Self::Inflow { velocity_m_s, surface_z_m } => {
+                if !velocity_m_s.is_finite() || velocity_m_s < 0.0 {
+                    return Err(FluidError::InvalidParams(format!(
+                        "Inflow velocity_m_s on {face_name} must be finite and >= 0, got {velocity_m_s}"
+                    )));
+                }
+                if !surface_z_m.is_finite() {
+                    return Err(FluidError::InvalidParams(format!(
+                        "Inflow surface_z_m on {face_name} must be finite, got {surface_z_m}"
+                    )));
+                }
+            }
+            Self::OutflowMatchedVelocity { velocity_m_s } => {
+                if !velocity_m_s.is_finite() || velocity_m_s < 0.0 {
+                    return Err(FluidError::InvalidParams(format!(
+                        "OutflowMatchedVelocity velocity_m_s on {face_name} must be finite and >= 0, got {velocity_m_s}"
+                    )));
+                }
+            }
+            Self::OutflowPressure { p_kin_prime } => {
+                if !p_kin_prime.is_finite() {
+                    return Err(FluidError::InvalidParams(format!(
+                        "OutflowPressure p_kin_prime on {face_name} must be finite, got {p_kin_prime}"
+                    )));
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Per-face normal flow boundary conditions on all six outer domain faces of [`ClsvofGrid`].
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct DomainFlowBcs {
+    /// Boundary condition at `x = origin.x`.
+    pub x_min: FaceFlowBc,
+    /// Boundary condition at `x = origin.x + nx * h`.
+    pub x_max: FaceFlowBc,
+    /// Boundary condition at `y = origin.y`.
+    pub y_min: FaceFlowBc,
+    /// Boundary condition at `y = origin.y + ny * h`.
+    pub y_max: FaceFlowBc,
+    /// Boundary condition at `z = origin.z`.
+    pub z_min: FaceFlowBc,
+    /// Boundary condition at `z = origin.z + nz * h`.
+    pub z_max: FaceFlowBc,
+}
+
+impl DomainFlowBcs {
+    /// Sealed domain with impermeable [`FaceFlowBc::Wall`] on all six outer faces.
+    #[must_use]
+    pub const fn sealed() -> Self {
+        Self {
+            x_min: FaceFlowBc::Wall,
+            x_max: FaceFlowBc::Wall,
+            y_min: FaceFlowBc::Wall,
+            y_max: FaceFlowBc::Wall,
+            z_min: FaceFlowBc::Wall,
+            z_max: FaceFlowBc::Wall,
+        }
+    }
+
+    /// Returns `true` when every outer domain face is [`FaceFlowBc::Wall`].
+    #[must_use]
+    pub const fn is_all_wall(&self) -> bool {
+        matches!(
+            (self.x_min, self.x_max, self.y_min, self.y_max, self.z_min, self.z_max),
+            (
+                FaceFlowBc::Wall,
+                FaceFlowBc::Wall,
+                FaceFlowBc::Wall,
+                FaceFlowBc::Wall,
+                FaceFlowBc::Wall,
+                FaceFlowBc::Wall,
+            )
+        )
+    }
+
+    /// Validates all six face boundary conditions for finiteness and non-negative flow speeds.
+    ///
+    /// # Errors
+    /// Returns [`FluidError::InvalidParams`] if any face parameter is non-finite or negative.
+    pub fn validate(&self) -> Result<(), FluidError> {
+        self.x_min.validate("x_min")?;
+        self.x_max.validate("x_max")?;
+        self.y_min.validate("y_min")?;
+        self.y_max.validate("y_max")?;
+        self.z_min.validate("z_min")?;
+        self.z_max.validate("z_max")?;
+        Ok(())
+    }
+}
+
 /// Paired failing control-arm selector for CLSVOF free-surface liquid simulation (`TASK-S10-01`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum FreeSurfaceControl {
@@ -113,6 +244,13 @@ pub struct FreeSurfaceParams {
     pub no_slip: bool,
     /// Per-face tangential velocity wall-slip overrides.
     pub wall_slip: DomainWallSlip,
+    /// Per-face open-boundary flow conditions (`Wall` on all six faces by default).
+    pub flow_bcs: DomainFlowBcs,
+    /// Optional 2nd-order TVD van Leer momentum advection (`false` by default to preserve
+    /// bit-identical `TASK-S10-01..03` behaviour; scoped to the 2D `x`/`z` slab components and
+    /// derivatives used by the Martin & Moyce dam-break configuration, while `y`-advection and
+    /// `v`-component remain first-order upwind).
+    pub(crate) tvd_momentum: bool,
     /// Control-arm selector (`FreeSurfaceControl::None` in production).
     pub control: FreeSurfaceControl,
 }
@@ -132,6 +270,8 @@ impl Default for FreeSurfaceParams {
             level_set_band_cells: 4,
             no_slip: false,
             wall_slip: DomainWallSlip::default(),
+            flow_bcs: DomainFlowBcs::sealed(),
+            tvd_momentum: false,
             control: FreeSurfaceControl::None,
         }
     }
@@ -185,6 +325,7 @@ impl FreeSurfaceParams {
         if self.level_set_band_cells == 0 {
             return Err(FluidError::InvalidParams("level_set_band_cells must be >= 1".into()));
         }
+        self.flow_bcs.validate()?;
         Ok(())
     }
 
@@ -680,6 +821,10 @@ pub struct ClsvofGrid {
     pub ledger: MassLedger,
     /// Number of completed time steps.
     pub step_count: usize,
+    /// Liquid volume (`m^3`) that entered across open outer boundaries during the latest VOF step.
+    pub(crate) last_boundary_inflow_m3: f64,
+    /// Liquid volume (`m^3`) that exited across open outer boundaries during the latest VOF step.
+    pub(crate) last_boundary_outflow_m3: f64,
     // Pre-allocated scratch buffers.
     u_tmp: Vec<f64>,
     v_tmp: Vec<f64>,
@@ -714,6 +859,8 @@ impl ClsvofGrid {
             div: vec![0.0; n_cells],
             ledger: MassLedger::default(),
             step_count: 0,
+            last_boundary_inflow_m3: 0.0,
+            last_boundary_outflow_m3: 0.0,
             u_tmp: vec![0.0; dims.u_count()],
             v_tmp: vec![0.0; dims.v_count()],
             w_tmp: vec![0.0; dims.w_count()],
@@ -895,6 +1042,8 @@ impl ClsvofGrid {
         self.p_prime.fill(0.0);
         self.div.fill(0.0);
         self.step_count = 0;
+        self.last_boundary_inflow_m3 = 0.0;
+        self.last_boundary_outflow_m3 = 0.0;
         let m0 = self.liquid_mass_kg();
         self.ledger = MassLedger {
             initial_kg: m0,
@@ -912,6 +1061,18 @@ impl ClsvofGrid {
         let cell_vol = self.dims.h * self.dims.h * self.dims.h;
         let sum: f64 = self.fill.iter().zip(self.mask.vol_frac.iter()).map(|(&f, &vf)| f * vf).sum();
         sum * self.params.rho_water * cell_vol
+    }
+
+    /// Liquid volume (`m^3`) that entered across open outer boundaries during the latest VOF step.
+    #[must_use]
+    pub const fn last_boundary_inflow_m3(&self) -> f64 {
+        self.last_boundary_inflow_m3
+    }
+
+    /// Liquid volume (`m^3`) that exited across open outer boundaries during the latest VOF step.
+    #[must_use]
+    pub const fn last_boundary_outflow_m3(&self) -> f64 {
+        self.last_boundary_outflow_m3
     }
 
     /// Per-cell liquid mass vector `rho_water * fill_i * vol_frac_i * h^3` (`kg`), ready for
@@ -1373,7 +1534,13 @@ impl ClsvofGrid {
                 let mut accepted = false;
                 let mut factor = scale;
                 for _ in 0..4 {
-                    let cand = (n + (t1 * d1 + t2 * d2) * factor).normalised();
+                    let cand_step = n + (t1 * d1 + t2 * d2) * factor;
+                    let cand = Vec3::new(
+                        if self.dims.nx == 1 { 0.0 } else { cand_step.x },
+                        if self.dims.ny == 1 { 0.0 } else { cand_step.y },
+                        if self.dims.nz == 1 { 0.0 } else { cand_step.z },
+                    )
+                    .normalised();
                     let cand_err = stencil_plic_error(&stencil, &is_fluid_nb, cand, f_center);
                     if cand_err < err {
                         n = cand;
@@ -1443,6 +1610,7 @@ impl ClsvofGrid {
     /// # Errors
     /// Returns [`FluidError::CflExceeded`] if directional Courant `>= 0.5`.
     pub fn advect_vof_with_velocity(&mut self, dt: f64) -> Result<(), FluidError> {
+        self.apply_flow_bc_velocities();
         let _ = self.check_cfl(dt)?;
         match self.params.control {
             FreeSurfaceControl::PureLevelSetControl => {
@@ -1469,6 +1637,8 @@ impl ClsvofGrid {
         let dt_over_h = dt / h;
         let cell_vol = h * h * h;
         let rho_w = self.params.rho_water;
+        self.last_boundary_inflow_m3 = 0.0;
+        self.last_boundary_outflow_m3 = 0.0;
 
         // Weymouth & Yue (2010) eq. (19): c_tilde fixed at start of step across all 3 sweeps.
         let mut c_tilde = vec![0.0_f64; n_cells];
@@ -1521,6 +1691,10 @@ impl ClsvofGrid {
 
     fn sweep_vof_axis(&mut self, axis: Axis, dt_over_h: f64, c_tilde: &[f64], clip_control: bool) {
         let (nx, ny, nz) = (self.dims.nx, self.dims.ny, self.dims.nz);
+        let h = self.dims.h;
+        let cell_vol = h * h * h;
+        let flow_bcs = self.params.flow_bcs;
+        let has_open_bcs = !flow_bcs.is_all_wall();
         self.fill_tmp.copy_from_slice(&self.fill);
 
         match axis {
@@ -1530,7 +1704,53 @@ impl ClsvofGrid {
                         let mut prev_flux = 0.0_f64;
                         for i in 0..=nx {
                             let idx = self.dims.u_idx(i, j, k);
-                            let flux = if i == 0 || i == nx || self.mask.ax[idx] <= 0.0 {
+                            let flux = if i == 0 {
+                                if has_open_bcs
+                                    && flow_bcs.x_min != FaceFlowBc::Wall
+                                    && self.mask.solid[self.dims.cell_idx(0, j, k)] == 0
+                                {
+                                    let cfl = self.u[idx] * dt_over_h;
+                                    let f_vol = self.boundary_face_flux(
+                                        flow_bcs.x_min,
+                                        self.dims.cell_idx(0, j, k),
+                                        Axis::X,
+                                        false,
+                                        k,
+                                        cfl,
+                                    );
+                                    if f_vol > 0.0 {
+                                        self.last_boundary_inflow_m3 += f_vol * cell_vol;
+                                    } else if f_vol < 0.0 {
+                                        self.last_boundary_outflow_m3 += (-f_vol) * cell_vol;
+                                    }
+                                    f_vol
+                                } else {
+                                    0.0
+                                }
+                            } else if i == nx {
+                                if has_open_bcs
+                                    && flow_bcs.x_max != FaceFlowBc::Wall
+                                    && self.mask.solid[self.dims.cell_idx(nx - 1, j, k)] == 0
+                                {
+                                    let cfl = self.u[idx] * dt_over_h;
+                                    let f_vol = self.boundary_face_flux(
+                                        flow_bcs.x_max,
+                                        self.dims.cell_idx(nx - 1, j, k),
+                                        Axis::X,
+                                        true,
+                                        k,
+                                        cfl,
+                                    );
+                                    if f_vol > 0.0 {
+                                        self.last_boundary_outflow_m3 += f_vol * cell_vol;
+                                    } else if f_vol < 0.0 {
+                                        self.last_boundary_inflow_m3 += (-f_vol) * cell_vol;
+                                    }
+                                    f_vol
+                                } else {
+                                    0.0
+                                }
+                            } else if self.mask.ax[idx] <= 0.0 {
                                 0.0
                             } else {
                                 let cfl = self.u[idx] * dt_over_h;
@@ -1567,7 +1787,53 @@ impl ClsvofGrid {
                         let mut prev_flux = 0.0_f64;
                         for j in 0..=ny {
                             let idx = self.dims.v_idx(i, j, k);
-                            let flux = if j == 0 || j == ny || self.mask.ay[idx] <= 0.0 {
+                            let flux = if j == 0 {
+                                if has_open_bcs
+                                    && flow_bcs.y_min != FaceFlowBc::Wall
+                                    && self.mask.solid[self.dims.cell_idx(i, 0, k)] == 0
+                                {
+                                    let cfl = self.v[idx] * dt_over_h;
+                                    let f_vol = self.boundary_face_flux(
+                                        flow_bcs.y_min,
+                                        self.dims.cell_idx(i, 0, k),
+                                        Axis::Y,
+                                        false,
+                                        k,
+                                        cfl,
+                                    );
+                                    if f_vol > 0.0 {
+                                        self.last_boundary_inflow_m3 += f_vol * cell_vol;
+                                    } else if f_vol < 0.0 {
+                                        self.last_boundary_outflow_m3 += (-f_vol) * cell_vol;
+                                    }
+                                    f_vol
+                                } else {
+                                    0.0
+                                }
+                            } else if j == ny {
+                                if has_open_bcs
+                                    && flow_bcs.y_max != FaceFlowBc::Wall
+                                    && self.mask.solid[self.dims.cell_idx(i, ny - 1, k)] == 0
+                                {
+                                    let cfl = self.v[idx] * dt_over_h;
+                                    let f_vol = self.boundary_face_flux(
+                                        flow_bcs.y_max,
+                                        self.dims.cell_idx(i, ny - 1, k),
+                                        Axis::Y,
+                                        true,
+                                        k,
+                                        cfl,
+                                    );
+                                    if f_vol > 0.0 {
+                                        self.last_boundary_outflow_m3 += f_vol * cell_vol;
+                                    } else if f_vol < 0.0 {
+                                        self.last_boundary_inflow_m3 += (-f_vol) * cell_vol;
+                                    }
+                                    f_vol
+                                } else {
+                                    0.0
+                                }
+                            } else if self.mask.ay[idx] <= 0.0 {
                                 0.0
                             } else {
                                 let cfl = self.v[idx] * dt_over_h;
@@ -1604,7 +1870,53 @@ impl ClsvofGrid {
                         let mut prev_flux = 0.0_f64;
                         for k in 0..=nz {
                             let idx = self.dims.w_idx(i, j, k);
-                            let flux = if k == 0 || k == nz || self.mask.az[idx] <= 0.0 {
+                            let flux = if k == 0 {
+                                if has_open_bcs
+                                    && flow_bcs.z_min != FaceFlowBc::Wall
+                                    && self.mask.solid[self.dims.cell_idx(i, j, 0)] == 0
+                                {
+                                    let cfl = self.w[idx] * dt_over_h;
+                                    let f_vol = self.boundary_face_flux(
+                                        flow_bcs.z_min,
+                                        self.dims.cell_idx(i, j, 0),
+                                        Axis::Z,
+                                        false,
+                                        0,
+                                        cfl,
+                                    );
+                                    if f_vol > 0.0 {
+                                        self.last_boundary_inflow_m3 += f_vol * cell_vol;
+                                    } else if f_vol < 0.0 {
+                                        self.last_boundary_outflow_m3 += (-f_vol) * cell_vol;
+                                    }
+                                    f_vol
+                                } else {
+                                    0.0
+                                }
+                            } else if k == nz {
+                                if has_open_bcs
+                                    && flow_bcs.z_max != FaceFlowBc::Wall
+                                    && self.mask.solid[self.dims.cell_idx(i, j, nz - 1)] == 0
+                                {
+                                    let cfl = self.w[idx] * dt_over_h;
+                                    let f_vol = self.boundary_face_flux(
+                                        flow_bcs.z_max,
+                                        self.dims.cell_idx(i, j, nz - 1),
+                                        Axis::Z,
+                                        true,
+                                        nz - 1,
+                                        cfl,
+                                    );
+                                    if f_vol > 0.0 {
+                                        self.last_boundary_outflow_m3 += f_vol * cell_vol;
+                                    } else if f_vol < 0.0 {
+                                        self.last_boundary_inflow_m3 += (-f_vol) * cell_vol;
+                                    }
+                                    f_vol
+                                } else {
+                                    0.0
+                                }
+                            } else if self.mask.az[idx] <= 0.0 {
                                 0.0
                             } else {
                                 let cfl = self.w[idx] * dt_over_h;
@@ -1638,6 +1950,75 @@ impl ClsvofGrid {
         }
 
         std::mem::swap(&mut self.fill, &mut self.fill_tmp);
+    }
+
+    #[inline]
+    fn inflow_ghost_fill(&self, surface_z_m: f64, axis: Axis, is_max_face: bool, k_coord: usize) -> f64 {
+        let h = self.dims.h;
+        match axis {
+            Axis::X | Axis::Y => {
+                let z_lo = self.dims.origin.z + (k_coord as f64) * h;
+                ((surface_z_m - z_lo) / h).clamp(0.0, 1.0)
+            }
+            Axis::Z => {
+                if !is_max_face {
+                    if surface_z_m > self.dims.origin.z { 1.0 } else { 0.0 }
+                } else {
+                    let z_top = self.dims.origin.z + (self.dims.nz as f64) * h;
+                    if surface_z_m >= z_top { 1.0 } else { 0.0 }
+                }
+            }
+        }
+    }
+
+    #[inline]
+    fn boundary_face_flux(
+        &self,
+        bc: FaceFlowBc,
+        c_adj: usize,
+        axis: Axis,
+        is_max_face: bool,
+        k_coord: usize,
+        cfl: f64,
+    ) -> f64 {
+        if cfl == 0.0 {
+            return 0.0;
+        }
+        // Flow is outward when (is_max_face && cfl > 0) or (!is_max_face && cfl < 0).
+        let is_outward = (is_max_face && cfl > 0.0) || (!is_max_face && cfl < 0.0);
+        if is_outward {
+            let frac = cfl.abs();
+            let f = self.fill[c_adj];
+            let vol = if f <= 0.0 {
+                0.0
+            } else if f >= 1.0 {
+                frac
+            } else if let Some(plane) = self.planes[c_adj] {
+                let (lo, hi) = match (axis, is_max_face) {
+                    (Axis::X, true) => ([1.0 - frac, 0.0, 0.0], [1.0, 1.0, 1.0]),
+                    (Axis::X, false) => ([0.0, 0.0, 0.0], [frac, 1.0, 1.0]),
+                    (Axis::Y, true) => ([0.0, 1.0 - frac, 0.0], [1.0, 1.0, 1.0]),
+                    (Axis::Y, false) => ([0.0, 0.0, 0.0], [1.0, frac, 1.0]),
+                    (Axis::Z, true) => ([0.0, 0.0, 1.0 - frac], [1.0, 1.0, 1.0]),
+                    (Axis::Z, false) => ([0.0, 0.0, 0.0], [1.0, 1.0, frac]),
+                };
+                plic_subbox_volume(plane.normal, plane.alpha, lo, hi)
+            } else {
+                f * frac
+            };
+            if is_max_face { vol } else { -vol }
+        } else {
+            let f_ghost = match bc {
+                FaceFlowBc::Wall => 0.0,
+                FaceFlowBc::Inflow { surface_z_m, .. } => {
+                    self.inflow_ghost_fill(surface_z_m, axis, is_max_face, k_coord)
+                }
+                FaceFlowBc::OutflowMatchedVelocity { .. } | FaceFlowBc::OutflowPressure { .. } => {
+                    self.fill[c_adj]
+                }
+            };
+            f_ghost * cfl
+        }
     }
 
     #[inline]
@@ -1955,20 +2336,25 @@ impl ClsvofGrid {
     /// # Errors
     /// Returns [`FluidError`] on CFL violation, diffusive instability, or PCG validation error.
     pub fn step(&mut self, dt: f64) -> Result<FreeSurfaceStepReport, FluidError> {
+        self.apply_flow_bc_velocities();
         let courant = self.check_cfl(dt)?;
         self.check_diffusion_stability(dt)?;
 
         // 1. Extrapolate existing velocity into narrow air band for momentum advection stencils.
         self.extrapolate_velocity_into_air(2);
+        self.apply_flow_bc_velocities();
 
         // 2. Momentum advection + viscosity (+ raw gravity only in FullPressureControl).
         self.advect_diffuse_momentum(dt);
+        self.apply_flow_bc_velocities();
 
         // 3. Hydrostatic-subtracted ghost-fluid pressure projection on liquid cells.
         let pressure = self.project_ghost_fluid_pressure(dt)?;
+        self.apply_flow_bc_velocities();
 
         // 4. Extrapolate projected velocity into narrow air band for smooth free-surface advection.
         self.extrapolate_velocity_into_air(2);
+        self.apply_flow_bc_velocities();
 
         // Compute discrete divergence on liquid cells (before VOF advection changes fill).
         let max_div_liquid = self.compute_liquid_divergence();
@@ -2003,6 +2389,88 @@ impl ClsvofGrid {
             potential_energy_j,
             ledger: self.ledger,
         })
+    }
+
+    #[inline]
+    fn eval_flow_bc_vel(
+        &self,
+        bc: FaceFlowBc,
+        c_adj: usize,
+        is_max_face: bool,
+        axis: Axis,
+        k: usize,
+        current_vel: f64,
+    ) -> f64 {
+        if self.mask.solid[c_adj] != 0 {
+            return 0.0;
+        }
+        match bc {
+            FaceFlowBc::Wall => 0.0,
+            FaceFlowBc::Inflow { velocity_m_s, surface_z_m } => {
+                let f_in = self.inflow_ghost_fill(surface_z_m, axis, is_max_face, k);
+                if f_in > 0.0 { if is_max_face { -velocity_m_s } else { velocity_m_s } } else { 0.0 }
+            }
+            FaceFlowBc::OutflowMatchedVelocity { velocity_m_s } => {
+                if self.fill[c_adj] > 0.0 {
+                    if is_max_face { velocity_m_s } else { -velocity_m_s }
+                } else {
+                    0.0
+                }
+            }
+            FaceFlowBc::OutflowPressure { .. } => current_vel,
+        }
+    }
+
+    fn apply_flow_bc_velocities(&mut self) {
+        let flow_bcs = self.params.flow_bcs;
+        if flow_bcs.is_all_wall() {
+            return;
+        }
+        let (nx, ny, nz) = (self.dims.nx, self.dims.ny, self.dims.nz);
+
+        for k in 0..nz {
+            for j in 0..ny {
+                if flow_bcs.x_min != FaceFlowBc::Wall {
+                    let idx = self.dims.u_idx(0, j, k);
+                    let c = self.dims.cell_idx(0, j, k);
+                    self.u[idx] = self.eval_flow_bc_vel(flow_bcs.x_min, c, false, Axis::X, k, self.u[idx]);
+                }
+                if flow_bcs.x_max != FaceFlowBc::Wall {
+                    let idx = self.dims.u_idx(nx, j, k);
+                    let c = self.dims.cell_idx(nx - 1, j, k);
+                    self.u[idx] = self.eval_flow_bc_vel(flow_bcs.x_max, c, true, Axis::X, k, self.u[idx]);
+                }
+            }
+        }
+        for k in 0..nz {
+            for i in 0..nx {
+                if flow_bcs.y_min != FaceFlowBc::Wall {
+                    let idx = self.dims.v_idx(i, 0, k);
+                    let c = self.dims.cell_idx(i, 0, k);
+                    self.v[idx] = self.eval_flow_bc_vel(flow_bcs.y_min, c, false, Axis::Y, k, self.v[idx]);
+                }
+                if flow_bcs.y_max != FaceFlowBc::Wall {
+                    let idx = self.dims.v_idx(i, ny, k);
+                    let c = self.dims.cell_idx(i, ny - 1, k);
+                    self.v[idx] = self.eval_flow_bc_vel(flow_bcs.y_max, c, true, Axis::Y, k, self.v[idx]);
+                }
+            }
+        }
+        for j in 0..ny {
+            for i in 0..nx {
+                if flow_bcs.z_min != FaceFlowBc::Wall {
+                    let idx = self.dims.w_idx(i, j, 0);
+                    let c = self.dims.cell_idx(i, j, 0);
+                    self.w[idx] = self.eval_flow_bc_vel(flow_bcs.z_min, c, false, Axis::Z, 0, self.w[idx]);
+                }
+                if flow_bcs.z_max != FaceFlowBc::Wall {
+                    let idx = self.dims.w_idx(i, j, nz);
+                    let c = self.dims.cell_idx(i, j, nz - 1);
+                    self.w[idx] =
+                        self.eval_flow_bc_vel(flow_bcs.z_max, c, true, Axis::Z, nz - 1, self.w[idx]);
+                }
+            }
+        }
     }
 
     fn check_diffusion_stability(&self, dt: f64) -> Result<(), FluidError> {
@@ -2049,19 +2517,79 @@ impl ClsvofGrid {
     #[inline]
     fn face_vel_x(&self, i: usize, j: usize, k: usize) -> f64 {
         let idx = self.dims.u_idx(i, j, k);
-        if i == 0 || i == self.dims.nx || self.mask.ax[idx] <= 0.0 { 0.0 } else { self.u[idx] }
+        if i == 0 {
+            if self.params.flow_bcs.x_min != FaceFlowBc::Wall
+                && self.mask.solid[self.dims.cell_idx(0, j, k)] == 0
+            {
+                self.u[idx]
+            } else {
+                0.0
+            }
+        } else if i == self.dims.nx {
+            if self.params.flow_bcs.x_max != FaceFlowBc::Wall
+                && self.mask.solid[self.dims.cell_idx(self.dims.nx - 1, j, k)] == 0
+            {
+                self.u[idx]
+            } else {
+                0.0
+            }
+        } else if self.mask.ax[idx] <= 0.0 {
+            0.0
+        } else {
+            self.u[idx]
+        }
     }
 
     #[inline]
     fn face_vel_y(&self, i: usize, j: usize, k: usize) -> f64 {
         let idx = self.dims.v_idx(i, j, k);
-        if j == 0 || j == self.dims.ny || self.mask.ay[idx] <= 0.0 { 0.0 } else { self.v[idx] }
+        if j == 0 {
+            if self.params.flow_bcs.y_min != FaceFlowBc::Wall
+                && self.mask.solid[self.dims.cell_idx(i, 0, k)] == 0
+            {
+                self.v[idx]
+            } else {
+                0.0
+            }
+        } else if j == self.dims.ny {
+            if self.params.flow_bcs.y_max != FaceFlowBc::Wall
+                && self.mask.solid[self.dims.cell_idx(i, self.dims.ny - 1, k)] == 0
+            {
+                self.v[idx]
+            } else {
+                0.0
+            }
+        } else if self.mask.ay[idx] <= 0.0 {
+            0.0
+        } else {
+            self.v[idx]
+        }
     }
 
     #[inline]
     fn face_vel_z(&self, i: usize, j: usize, k: usize) -> f64 {
         let idx = self.dims.w_idx(i, j, k);
-        if k == 0 || k == self.dims.nz || self.mask.az[idx] <= 0.0 { 0.0 } else { self.w[idx] }
+        if k == 0 {
+            if self.params.flow_bcs.z_min != FaceFlowBc::Wall
+                && self.mask.solid[self.dims.cell_idx(i, j, 0)] == 0
+            {
+                self.w[idx]
+            } else {
+                0.0
+            }
+        } else if k == self.dims.nz {
+            if self.params.flow_bcs.z_max != FaceFlowBc::Wall
+                && self.mask.solid[self.dims.cell_idx(i, j, self.dims.nz - 1)] == 0
+            {
+                self.w[idx]
+            } else {
+                0.0
+            }
+        } else if self.mask.az[idx] <= 0.0 {
+            0.0
+        } else {
+            self.w[idx]
+        }
     }
 
     #[inline]
@@ -2126,6 +2654,49 @@ impl ClsvofGrid {
         for (&v, &a) in self.w.iter().zip(self.mask.az.iter()) {
             if a > 0.0 {
                 m = nan_max(m, v.abs());
+            }
+        }
+        let flow_bcs = self.params.flow_bcs;
+        if !flow_bcs.is_all_wall() {
+            let (nx, ny, nz) = (self.dims.nx, self.dims.ny, self.dims.nz);
+            for k in 0..nz {
+                for j in 0..ny {
+                    if flow_bcs.x_min != FaceFlowBc::Wall && self.mask.solid[self.dims.cell_idx(0, j, k)] == 0
+                    {
+                        m = nan_max(m, self.u[self.dims.u_idx(0, j, k)].abs());
+                    }
+                    if flow_bcs.x_max != FaceFlowBc::Wall
+                        && self.mask.solid[self.dims.cell_idx(nx - 1, j, k)] == 0
+                    {
+                        m = nan_max(m, self.u[self.dims.u_idx(nx, j, k)].abs());
+                    }
+                }
+            }
+            for k in 0..nz {
+                for i in 0..nx {
+                    if flow_bcs.y_min != FaceFlowBc::Wall && self.mask.solid[self.dims.cell_idx(i, 0, k)] == 0
+                    {
+                        m = nan_max(m, self.v[self.dims.v_idx(i, 0, k)].abs());
+                    }
+                    if flow_bcs.y_max != FaceFlowBc::Wall
+                        && self.mask.solid[self.dims.cell_idx(i, ny - 1, k)] == 0
+                    {
+                        m = nan_max(m, self.v[self.dims.v_idx(i, ny, k)].abs());
+                    }
+                }
+            }
+            for j in 0..ny {
+                for i in 0..nx {
+                    if flow_bcs.z_min != FaceFlowBc::Wall && self.mask.solid[self.dims.cell_idx(i, j, 0)] == 0
+                    {
+                        m = nan_max(m, self.w[self.dims.w_idx(i, j, 0)].abs());
+                    }
+                    if flow_bcs.z_max != FaceFlowBc::Wall
+                        && self.mask.solid[self.dims.cell_idx(i, j, nz - 1)] == 0
+                    {
+                        m = nan_max(m, self.w[self.dims.w_idx(i, j, nz)].abs());
+                    }
+                }
             }
         }
         m
@@ -2214,6 +2785,9 @@ impl ClsvofGrid {
         let nu = self.params.nu;
         let no_slip = self.params.no_slip;
         let wall_slip = self.params.wall_slip;
+        let flow_bcs = self.params.flow_bcs;
+        let has_open_bcs = !flow_bcs.is_all_wall();
+        let tvd_momentum = self.params.tvd_momentum;
         let full_pressure_ctrl = self.params.control == FreeSurfaceControl::FullPressureControl;
         let g_vec = self.params.effective_gravity_vec();
         let band_limit = 2.5 * h;
@@ -2223,7 +2797,39 @@ impl ClsvofGrid {
             for j in 0..ny {
                 for i in 0..=nx {
                     let idx = self.dims.u_idx(i, j, k);
-                    if i == 0 || i == nx || self.mask.ax[idx] <= 0.0 {
+                    if i == 0 || i == nx {
+                        if !has_open_bcs {
+                            self.u_tmp[idx] = 0.0;
+                            continue;
+                        }
+                        let (bc, c_adj) = if i == 0 {
+                            (flow_bcs.x_min, self.dims.cell_idx(0, j, k))
+                        } else {
+                            (flow_bcs.x_max, self.dims.cell_idx(nx - 1, j, k))
+                        };
+                        if self.mask.solid[c_adj] != 0 {
+                            self.u_tmp[idx] = 0.0;
+                            continue;
+                        }
+                        match bc {
+                            FaceFlowBc::Wall => {
+                                self.u_tmp[idx] = 0.0;
+                            }
+                            FaceFlowBc::Inflow { .. } | FaceFlowBc::OutflowMatchedVelocity { .. } => {
+                                self.u_tmp[idx] = self.u[idx];
+                            }
+                            FaceFlowBc::OutflowPressure { .. } => {
+                                let uc = self.u[idx];
+                                let u_xm = if i == 0 { uc } else { self.u[self.dims.u_idx(i - 1, j, k)] };
+                                let u_xp = if i == nx { uc } else { self.u[self.dims.u_idx(i + 1, j, k)] };
+                                let dux = if uc >= 0.0 { uc - u_xm } else { u_xp - uc };
+                                let adv = uc * dux * inv_h;
+                                self.u_tmp[idx] = uc - dt * adv;
+                            }
+                        }
+                        continue;
+                    }
+                    if self.mask.ax[idx] <= 0.0 {
                         self.u_tmp[idx] = 0.0;
                         continue;
                     }
@@ -2235,10 +2841,34 @@ impl ClsvofGrid {
                     }
                     let uc = self.u[idx];
                     let wall = if no_slip { -uc } else { uc };
-                    let wall_ym = if wall_slip.is_no_slip(WallFace::YMin, no_slip) { -uc } else { uc };
-                    let wall_yp = if wall_slip.is_no_slip(WallFace::YMax, no_slip) { -uc } else { uc };
-                    let wall_zm = if wall_slip.is_no_slip(WallFace::ZMin, no_slip) { -uc } else { uc };
-                    let wall_zp = if wall_slip.is_no_slip(WallFace::ZMax, no_slip) { -uc } else { uc };
+                    let wall_ym = if flow_bcs.y_min == FaceFlowBc::Wall
+                        && wall_slip.is_no_slip(WallFace::YMin, no_slip)
+                    {
+                        -uc
+                    } else {
+                        uc
+                    };
+                    let wall_yp = if flow_bcs.y_max == FaceFlowBc::Wall
+                        && wall_slip.is_no_slip(WallFace::YMax, no_slip)
+                    {
+                        -uc
+                    } else {
+                        uc
+                    };
+                    let wall_zm = if flow_bcs.z_min == FaceFlowBc::Wall
+                        && wall_slip.is_no_slip(WallFace::ZMin, no_slip)
+                    {
+                        -uc
+                    } else {
+                        uc
+                    };
+                    let wall_zp = if flow_bcs.z_max == FaceFlowBc::Wall
+                        && wall_slip.is_no_slip(WallFace::ZMax, no_slip)
+                    {
+                        -uc
+                    } else {
+                        uc
+                    };
 
                     let u_xm = self.u[self.dims.u_idx(i - 1, j, k)];
                     let u_xp = self.u[self.dims.u_idx(i + 1, j, k)];
@@ -2282,9 +2912,61 @@ impl ClsvofGrid {
                             + self.w[self.dims.w_idx(i - 1, j, k + 1)]
                             + self.w[self.dims.w_idx(i, j, k + 1)]);
 
-                    let dux = if uc >= 0.0 { uc - u_xm } else { u_xp - uc };
+                    let dux = if !tvd_momentum {
+                        if uc >= 0.0 { uc - u_xm } else { u_xp - uc }
+                    } else if uc >= 0.0 {
+                        let s_c = van_leer_slope(uc - u_xm, u_xp - uc);
+                        let s_m = if i >= 2
+                            && self.mask.ax[self.dims.u_idx(i - 1, j, k)] > 0.0
+                            && self.mask.ax[self.dims.u_idx(i - 2, j, k)] > 0.0
+                        {
+                            let u_xmm = self.u[self.dims.u_idx(i - 2, j, k)];
+                            van_leer_slope(u_xm - u_xmm, uc - u_xm)
+                        } else {
+                            0.0
+                        };
+                        (uc - u_xm) + 0.5 * (s_c - s_m)
+                    } else {
+                        let s_c = van_leer_slope(uc - u_xm, u_xp - uc);
+                        let s_p = if i + 2 <= nx
+                            && self.mask.ax[self.dims.u_idx(i + 1, j, k)] > 0.0
+                            && self.mask.ax[self.dims.u_idx(i + 2, j, k)] > 0.0
+                        {
+                            let u_xpp = self.u[self.dims.u_idx(i + 2, j, k)];
+                            van_leer_slope(u_xp - uc, u_xpp - u_xp)
+                        } else {
+                            0.0
+                        };
+                        (u_xp - uc) - 0.5 * (s_p - s_c)
+                    };
                     let duy = if v_avg >= 0.0 { uc - u_ym } else { u_yp - uc };
-                    let duz = if w_avg >= 0.0 { uc - u_zm } else { u_zp - uc };
+                    let duz = if !tvd_momentum {
+                        if w_avg >= 0.0 { uc - u_zm } else { u_zp - uc }
+                    } else if w_avg >= 0.0 {
+                        let s_c = van_leer_slope(uc - u_zm, u_zp - uc);
+                        let s_m = if k >= 2
+                            && self.mask.ax[self.dims.u_idx(i, j, k - 1)] > 0.0
+                            && self.mask.ax[self.dims.u_idx(i, j, k - 2)] > 0.0
+                        {
+                            let u_zmm = self.u[self.dims.u_idx(i, j, k - 2)];
+                            van_leer_slope(u_zm - u_zmm, uc - u_zm)
+                        } else {
+                            0.0
+                        };
+                        (uc - u_zm) + 0.5 * (s_c - s_m)
+                    } else {
+                        let s_c = van_leer_slope(uc - u_zm, u_zp - uc);
+                        let s_p = if k + 2 < nz
+                            && self.mask.ax[self.dims.u_idx(i, j, k + 1)] > 0.0
+                            && self.mask.ax[self.dims.u_idx(i, j, k + 2)] > 0.0
+                        {
+                            let u_zpp = self.u[self.dims.u_idx(i, j, k + 2)];
+                            van_leer_slope(u_zp - uc, u_zpp - u_zp)
+                        } else {
+                            0.0
+                        };
+                        (u_zp - uc) - 0.5 * (s_p - s_c)
+                    };
                     let adv = (uc * dux + v_avg * duy + w_avg * duz) * inv_h;
                     let lap = (u_xm + u_xp + u_ym + u_yp + u_zm + u_zp - 6.0 * uc) * inv_h2;
                     let body_x = if full_pressure_ctrl && (self.is_liquid(c_l) || self.is_liquid(c_r)) {
@@ -2302,7 +2984,39 @@ impl ClsvofGrid {
             for j in 0..=ny {
                 for i in 0..nx {
                     let idx = self.dims.v_idx(i, j, k);
-                    if j == 0 || j == ny || self.mask.ay[idx] <= 0.0 {
+                    if j == 0 || j == ny {
+                        if !has_open_bcs {
+                            self.v_tmp[idx] = 0.0;
+                            continue;
+                        }
+                        let (bc, c_adj) = if j == 0 {
+                            (flow_bcs.y_min, self.dims.cell_idx(i, 0, k))
+                        } else {
+                            (flow_bcs.y_max, self.dims.cell_idx(i, ny - 1, k))
+                        };
+                        if self.mask.solid[c_adj] != 0 {
+                            self.v_tmp[idx] = 0.0;
+                            continue;
+                        }
+                        match bc {
+                            FaceFlowBc::Wall => {
+                                self.v_tmp[idx] = 0.0;
+                            }
+                            FaceFlowBc::Inflow { .. } | FaceFlowBc::OutflowMatchedVelocity { .. } => {
+                                self.v_tmp[idx] = self.v[idx];
+                            }
+                            FaceFlowBc::OutflowPressure { .. } => {
+                                let vc = self.v[idx];
+                                let v_ym = if j == 0 { vc } else { self.v[self.dims.v_idx(i, j - 1, k)] };
+                                let v_yp = if j == ny { vc } else { self.v[self.dims.v_idx(i, j + 1, k)] };
+                                let dvy = if vc >= 0.0 { vc - v_ym } else { v_yp - vc };
+                                let adv = vc * dvy * inv_h;
+                                self.v_tmp[idx] = vc - dt * adv;
+                            }
+                        }
+                        continue;
+                    }
+                    if self.mask.ay[idx] <= 0.0 {
                         self.v_tmp[idx] = 0.0;
                         continue;
                     }
@@ -2314,10 +3028,34 @@ impl ClsvofGrid {
                     }
                     let vc = self.v[idx];
                     let wall = if no_slip { -vc } else { vc };
-                    let wall_xm = if wall_slip.is_no_slip(WallFace::XMin, no_slip) { -vc } else { vc };
-                    let wall_xp = if wall_slip.is_no_slip(WallFace::XMax, no_slip) { -vc } else { vc };
-                    let wall_zm = if wall_slip.is_no_slip(WallFace::ZMin, no_slip) { -vc } else { vc };
-                    let wall_zp = if wall_slip.is_no_slip(WallFace::ZMax, no_slip) { -vc } else { vc };
+                    let wall_xm = if flow_bcs.x_min == FaceFlowBc::Wall
+                        && wall_slip.is_no_slip(WallFace::XMin, no_slip)
+                    {
+                        -vc
+                    } else {
+                        vc
+                    };
+                    let wall_xp = if flow_bcs.x_max == FaceFlowBc::Wall
+                        && wall_slip.is_no_slip(WallFace::XMax, no_slip)
+                    {
+                        -vc
+                    } else {
+                        vc
+                    };
+                    let wall_zm = if flow_bcs.z_min == FaceFlowBc::Wall
+                        && wall_slip.is_no_slip(WallFace::ZMin, no_slip)
+                    {
+                        -vc
+                    } else {
+                        vc
+                    };
+                    let wall_zp = if flow_bcs.z_max == FaceFlowBc::Wall
+                        && wall_slip.is_no_slip(WallFace::ZMax, no_slip)
+                    {
+                        -vc
+                    } else {
+                        vc
+                    };
 
                     let v_xm = if i == 0 {
                         wall_xm
@@ -2381,7 +3119,39 @@ impl ClsvofGrid {
             for j in 0..ny {
                 for i in 0..nx {
                     let idx = self.dims.w_idx(i, j, k);
-                    if k == 0 || k == nz || self.mask.az[idx] <= 0.0 {
+                    if k == 0 || k == nz {
+                        if !has_open_bcs {
+                            self.w_tmp[idx] = 0.0;
+                            continue;
+                        }
+                        let (bc, c_adj) = if k == 0 {
+                            (flow_bcs.z_min, self.dims.cell_idx(i, j, 0))
+                        } else {
+                            (flow_bcs.z_max, self.dims.cell_idx(i, j, nz - 1))
+                        };
+                        if self.mask.solid[c_adj] != 0 {
+                            self.w_tmp[idx] = 0.0;
+                            continue;
+                        }
+                        match bc {
+                            FaceFlowBc::Wall => {
+                                self.w_tmp[idx] = 0.0;
+                            }
+                            FaceFlowBc::Inflow { .. } | FaceFlowBc::OutflowMatchedVelocity { .. } => {
+                                self.w_tmp[idx] = self.w[idx];
+                            }
+                            FaceFlowBc::OutflowPressure { .. } => {
+                                let wc = self.w[idx];
+                                let w_zm = if k == 0 { wc } else { self.w[self.dims.w_idx(i, j, k - 1)] };
+                                let w_zp = if k == nz { wc } else { self.w[self.dims.w_idx(i, j, k + 1)] };
+                                let dwz = if wc >= 0.0 { wc - w_zm } else { w_zp - wc };
+                                let adv = wc * dwz * inv_h;
+                                self.w_tmp[idx] = wc - dt * adv;
+                            }
+                        }
+                        continue;
+                    }
+                    if self.mask.az[idx] <= 0.0 {
                         self.w_tmp[idx] = 0.0;
                         continue;
                     }
@@ -2393,10 +3163,34 @@ impl ClsvofGrid {
                     }
                     let wc = self.w[idx];
                     let wall = if no_slip { -wc } else { wc };
-                    let wall_xm = if wall_slip.is_no_slip(WallFace::XMin, no_slip) { -wc } else { wc };
-                    let wall_xp = if wall_slip.is_no_slip(WallFace::XMax, no_slip) { -wc } else { wc };
-                    let wall_ym = if wall_slip.is_no_slip(WallFace::YMin, no_slip) { -wc } else { wc };
-                    let wall_yp = if wall_slip.is_no_slip(WallFace::YMax, no_slip) { -wc } else { wc };
+                    let wall_xm = if flow_bcs.x_min == FaceFlowBc::Wall
+                        && wall_slip.is_no_slip(WallFace::XMin, no_slip)
+                    {
+                        -wc
+                    } else {
+                        wc
+                    };
+                    let wall_xp = if flow_bcs.x_max == FaceFlowBc::Wall
+                        && wall_slip.is_no_slip(WallFace::XMax, no_slip)
+                    {
+                        -wc
+                    } else {
+                        wc
+                    };
+                    let wall_ym = if flow_bcs.y_min == FaceFlowBc::Wall
+                        && wall_slip.is_no_slip(WallFace::YMin, no_slip)
+                    {
+                        -wc
+                    } else {
+                        wc
+                    };
+                    let wall_yp = if flow_bcs.y_max == FaceFlowBc::Wall
+                        && wall_slip.is_no_slip(WallFace::YMax, no_slip)
+                    {
+                        -wc
+                    } else {
+                        wc
+                    };
 
                     let w_xm = if i == 0 {
                         wall_xm
@@ -2440,9 +3234,61 @@ impl ClsvofGrid {
                             + self.v[self.dims.v_idx(i, j, k)]
                             + self.v[self.dims.v_idx(i, j + 1, k)]);
 
-                    let dwx = if u_avg >= 0.0 { wc - w_xm } else { w_xp - wc };
+                    let dwx = if !tvd_momentum {
+                        if u_avg >= 0.0 { wc - w_xm } else { w_xp - wc }
+                    } else if u_avg >= 0.0 {
+                        let s_c = van_leer_slope(wc - w_xm, w_xp - wc);
+                        let s_m = if i >= 2
+                            && self.mask.az[self.dims.w_idx(i - 1, j, k)] > 0.0
+                            && self.mask.az[self.dims.w_idx(i - 2, j, k)] > 0.0
+                        {
+                            let w_xmm = self.w[self.dims.w_idx(i - 2, j, k)];
+                            van_leer_slope(w_xm - w_xmm, wc - w_xm)
+                        } else {
+                            0.0
+                        };
+                        (wc - w_xm) + 0.5 * (s_c - s_m)
+                    } else {
+                        let s_c = van_leer_slope(wc - w_xm, w_xp - wc);
+                        let s_p = if i + 2 < nx
+                            && self.mask.az[self.dims.w_idx(i + 1, j, k)] > 0.0
+                            && self.mask.az[self.dims.w_idx(i + 2, j, k)] > 0.0
+                        {
+                            let w_xpp = self.w[self.dims.w_idx(i + 2, j, k)];
+                            van_leer_slope(w_xp - wc, w_xpp - w_xp)
+                        } else {
+                            0.0
+                        };
+                        (w_xp - wc) - 0.5 * (s_p - s_c)
+                    };
                     let dwy = if v_avg >= 0.0 { wc - w_ym } else { w_yp - wc };
-                    let dwz = if wc >= 0.0 { wc - w_zm } else { w_zp - wc };
+                    let dwz = if !tvd_momentum {
+                        if wc >= 0.0 { wc - w_zm } else { w_zp - wc }
+                    } else if wc >= 0.0 {
+                        let s_c = van_leer_slope(wc - w_zm, w_zp - wc);
+                        let s_m = if k >= 2
+                            && self.mask.az[self.dims.w_idx(i, j, k - 1)] > 0.0
+                            && self.mask.az[self.dims.w_idx(i, j, k - 2)] > 0.0
+                        {
+                            let w_zmm = self.w[self.dims.w_idx(i, j, k - 2)];
+                            van_leer_slope(w_zm - w_zmm, wc - w_zm)
+                        } else {
+                            0.0
+                        };
+                        (wc - w_zm) + 0.5 * (s_c - s_m)
+                    } else {
+                        let s_c = van_leer_slope(wc - w_zm, w_zp - wc);
+                        let s_p = if k + 2 <= nz
+                            && self.mask.az[self.dims.w_idx(i, j, k + 1)] > 0.0
+                            && self.mask.az[self.dims.w_idx(i, j, k + 2)] > 0.0
+                        {
+                            let w_zpp = self.w[self.dims.w_idx(i, j, k + 2)];
+                            van_leer_slope(w_zp - wc, w_zpp - w_zp)
+                        } else {
+                            0.0
+                        };
+                        (w_zp - wc) - 0.5 * (s_p - s_c)
+                    };
                     let adv = (u_avg * dwx + v_avg * dwy + wc * dwz) * inv_h;
                     let lap = (w_xm + w_xp + w_ym + w_yp + w_zm + w_zp - 6.0 * wc) * inv_h2;
                     let body_z = if full_pressure_ctrl && (self.is_liquid(c_l) || self.is_liquid(c_r)) {
@@ -2469,6 +3315,8 @@ impl ClsvofGrid {
         let g_vec = self.params.effective_gravity_vec();
         let ref_point = self.params.effective_ref_point();
         let theta_min = self.params.theta_min;
+        let flow_bcs = self.params.flow_bcs;
+        let has_open_bcs = !flow_bcs.is_all_wall();
         let full_pressure_ctrl = self.params.control == FreeSurfaceControl::FullPressureControl;
         let h2_over_dt = (h * h) / dt;
 
@@ -2598,6 +3446,35 @@ impl ClsvofGrid {
                             &mut dirichlet_rhs,
                             &mut has_dirichlet[c],
                         );
+                    }
+
+                    if has_open_bcs {
+                        let mut apply_open_pressure_bc = |bc: FaceFlowBc| {
+                            if let FaceFlowBc::OutflowPressure { p_kin_prime } = bc {
+                                // Boundary face is at distance 0.5 * h (theta = 0.5 => weight 2.0).
+                                d_sum += 2.0;
+                                dirichlet_rhs += 2.0 * p_kin_prime;
+                                has_dirichlet[c] = true;
+                            }
+                        };
+                        if i == 0 {
+                            apply_open_pressure_bc(flow_bcs.x_min);
+                        }
+                        if i + 1 == nx {
+                            apply_open_pressure_bc(flow_bcs.x_max);
+                        }
+                        if j == 0 {
+                            apply_open_pressure_bc(flow_bcs.y_min);
+                        }
+                        if j + 1 == ny {
+                            apply_open_pressure_bc(flow_bcs.y_max);
+                        }
+                        if k == 0 {
+                            apply_open_pressure_bc(flow_bcs.z_min);
+                        }
+                        if k + 1 == nz {
+                            apply_open_pressure_bc(flow_bcs.z_max);
+                        }
                     }
 
                     diag[c] = d_sum;
@@ -2888,6 +3765,76 @@ impl ClsvofGrid {
             }
         }
 
+        if has_open_bcs {
+            let inv_half_h_dt = dt / (0.5 * h);
+            for k in 0..nz {
+                for j in 0..ny {
+                    if let FaceFlowBc::OutflowPressure { p_kin_prime } = flow_bcs.x_min {
+                        let idx = self.dims.u_idx(0, j, k);
+                        let c = self.dims.cell_idx(0, j, k);
+                        if active[c] {
+                            self.u[idx] -= inv_half_h_dt * (self.p_prime[c] - p_kin_prime);
+                        } else {
+                            self.u[idx] = 0.0;
+                        }
+                    }
+                    if let FaceFlowBc::OutflowPressure { p_kin_prime } = flow_bcs.x_max {
+                        let idx = self.dims.u_idx(nx, j, k);
+                        let c = self.dims.cell_idx(nx - 1, j, k);
+                        if active[c] {
+                            self.u[idx] -= inv_half_h_dt * (p_kin_prime - self.p_prime[c]);
+                        } else {
+                            self.u[idx] = 0.0;
+                        }
+                    }
+                }
+            }
+            for k in 0..nz {
+                for i in 0..nx {
+                    if let FaceFlowBc::OutflowPressure { p_kin_prime } = flow_bcs.y_min {
+                        let idx = self.dims.v_idx(i, 0, k);
+                        let c = self.dims.cell_idx(i, 0, k);
+                        if active[c] {
+                            self.v[idx] -= inv_half_h_dt * (self.p_prime[c] - p_kin_prime);
+                        } else {
+                            self.v[idx] = 0.0;
+                        }
+                    }
+                    if let FaceFlowBc::OutflowPressure { p_kin_prime } = flow_bcs.y_max {
+                        let idx = self.dims.v_idx(i, ny, k);
+                        let c = self.dims.cell_idx(i, ny - 1, k);
+                        if active[c] {
+                            self.v[idx] -= inv_half_h_dt * (p_kin_prime - self.p_prime[c]);
+                        } else {
+                            self.v[idx] = 0.0;
+                        }
+                    }
+                }
+            }
+            for j in 0..ny {
+                for i in 0..nx {
+                    if let FaceFlowBc::OutflowPressure { p_kin_prime } = flow_bcs.z_min {
+                        let idx = self.dims.w_idx(i, j, 0);
+                        let c = self.dims.cell_idx(i, j, 0);
+                        if active[c] {
+                            self.w[idx] -= inv_half_h_dt * (self.p_prime[c] - p_kin_prime);
+                        } else {
+                            self.w[idx] = 0.0;
+                        }
+                    }
+                    if let FaceFlowBc::OutflowPressure { p_kin_prime } = flow_bcs.z_max {
+                        let idx = self.dims.w_idx(i, j, nz);
+                        let c = self.dims.cell_idx(i, j, nz - 1);
+                        if active[c] {
+                            self.w[idx] -= inv_half_h_dt * (p_kin_prime - self.p_prime[c]);
+                        } else {
+                            self.w[idx] = 0.0;
+                        }
+                    }
+                }
+            }
+        }
+
         Ok(PressureStats { iterations: iters, residual_inf: res_inf })
     }
 
@@ -3051,6 +3998,58 @@ impl ClsvofGrid {
             std::mem::swap(&mut self.w, &mut self.w_tmp);
             valid_w = next_valid;
         }
+
+        let flow_bcs = self.params.flow_bcs;
+        if !flow_bcs.is_all_wall() {
+            for k in 0..nz {
+                for j in 0..ny {
+                    if matches!(flow_bcs.x_min, FaceFlowBc::OutflowPressure { .. }) {
+                        let c = self.dims.cell_idx(0, j, k);
+                        if self.mask.solid[c] == 0 && !self.is_liquid(c) && self.fill[c] > 0.0 && nx > 1 {
+                            self.u[self.dims.u_idx(0, j, k)] = self.u[self.dims.u_idx(1, j, k)];
+                        }
+                    }
+                    if matches!(flow_bcs.x_max, FaceFlowBc::OutflowPressure { .. }) {
+                        let c = self.dims.cell_idx(nx - 1, j, k);
+                        if self.mask.solid[c] == 0 && !self.is_liquid(c) && self.fill[c] > 0.0 && nx > 1 {
+                            self.u[self.dims.u_idx(nx, j, k)] = self.u[self.dims.u_idx(nx - 1, j, k)];
+                        }
+                    }
+                }
+            }
+            for k in 0..nz {
+                for i in 0..nx {
+                    if matches!(flow_bcs.y_min, FaceFlowBc::OutflowPressure { .. }) {
+                        let c = self.dims.cell_idx(i, 0, k);
+                        if self.mask.solid[c] == 0 && !self.is_liquid(c) && self.fill[c] > 0.0 && ny > 1 {
+                            self.v[self.dims.v_idx(i, 0, k)] = self.v[self.dims.v_idx(i, 1, k)];
+                        }
+                    }
+                    if matches!(flow_bcs.y_max, FaceFlowBc::OutflowPressure { .. }) {
+                        let c = self.dims.cell_idx(i, ny - 1, k);
+                        if self.mask.solid[c] == 0 && !self.is_liquid(c) && self.fill[c] > 0.0 && ny > 1 {
+                            self.v[self.dims.v_idx(i, ny, k)] = self.v[self.dims.v_idx(i, ny - 1, k)];
+                        }
+                    }
+                }
+            }
+            for j in 0..ny {
+                for i in 0..nx {
+                    if matches!(flow_bcs.z_min, FaceFlowBc::OutflowPressure { .. }) {
+                        let c = self.dims.cell_idx(i, j, 0);
+                        if self.mask.solid[c] == 0 && !self.is_liquid(c) && self.fill[c] > 0.0 && nz > 1 {
+                            self.w[self.dims.w_idx(i, j, 0)] = self.w[self.dims.w_idx(i, j, 1)];
+                        }
+                    }
+                    if matches!(flow_bcs.z_max, FaceFlowBc::OutflowPressure { .. }) {
+                        let c = self.dims.cell_idx(i, j, nz - 1);
+                        if self.mask.solid[c] == 0 && !self.is_liquid(c) && self.fill[c] > 0.0 && nz > 1 {
+                            self.w[self.dims.w_idx(i, j, nz)] = self.w[self.dims.w_idx(i, j, nz - 1)];
+                        }
+                    }
+                }
+            }
+        }
     }
 
     /// Central-difference Euclidean gradient norm `||grad phi_ls||` at interior cell `(i, j, k)`.
@@ -3186,6 +4185,11 @@ impl ClsvofGrid {
         }
         max_x
     }
+}
+
+#[inline]
+fn van_leer_slope(a: f64, b: f64) -> f64 {
+    if a * b > 0.0 { (2.0 * a * b) / (a + b) } else { 0.0 }
 }
 
 #[inline]

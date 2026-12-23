@@ -27,6 +27,8 @@
 //!   [`free_surface`]).
 //! - Full-density water gravity read, EOS, PLIC-dipole response weights, and Archimedes
 //!   displaced-volume cancellation (`TASK-S10-02`, [`water_gravity`]).
+//! - Macroscopic water scenarios: tanks, Martin & Moyce dam break, coupled boats, steady/transient
+//!   rivers, and ballistic waterfall stand-in (`TASK-S10-04`, [`water_scenarios`]).
 
 pub mod cavity;
 pub mod coupling;
@@ -53,6 +55,9 @@ pub mod vis;
 pub mod water_gravity;
 #[cfg(test)]
 mod water_gravity_tests;
+pub mod water_scenarios;
+#[cfg(test)]
+mod water_scenarios_tests;
 
 use std::fmt;
 
@@ -66,8 +71,9 @@ pub use coupling::{
     CouplingJacobian, CouplingParams, CouplingSlip, CutCellMassMatrix, invert_6x6_spd, stamp_coupled_bodies,
 };
 pub use free_surface::{
-    ClsvofGrid, FreeSurfaceControl, FreeSurfaceParams, FreeSurfaceStepReport, MassLedger, PlicPlane,
-    plic_alpha_from_volume, plic_liquid_centroid_offset, plic_subbox_volume, plic_volume_unit,
+    ClsvofGrid, DomainFlowBcs, FaceFlowBc, FreeSurfaceControl, FreeSurfaceParams, FreeSurfaceStepReport,
+    MassLedger, PlicPlane, plic_alpha_from_volume, plic_liquid_centroid_offset, plic_subbox_volume,
+    plic_volume_unit,
 };
 pub use gravity::{
     ArchimedesSphereOracle, FluidGravityGrid, FluidGravitySample, MovingBallGridSource,
@@ -104,6 +110,14 @@ pub use surface_mesh::{
 pub use water_gravity::{
     MovingBallInWaterSource, WaterEos, WaterGravityControl, WaterGravityParams, WaterGravitySource,
     WaterResponseWeights, fill_submerged_body_water_anomaly_into, fill_water_cell_masses_into,
+};
+pub use water_scenarios::{
+    BoatScenarioReport, DamBreakReport, MARTIN_MOYCE_N2_TABLE2, OpenBoundaryMassLedger,
+    PressureChannelReport, RiverLevelChangeReport, SteadyRiverReport, TankFillReport, TankSloshReport,
+    WaterScenarioControl, WaterfallReport, WaterfallStandIn, run_boat_floating_and_passing,
+    run_dam_break_martin_moyce, run_pressure_driven_channel, run_river_level_change, run_steady_river,
+    run_steady_river_at_stage, run_steady_river_pressure_outlet, run_steady_river_pressure_outlet_at_stage,
+    run_tank_fill, run_tank_slosh, run_waterfall_stand_in,
 };
 
 use crate::Vec3;
