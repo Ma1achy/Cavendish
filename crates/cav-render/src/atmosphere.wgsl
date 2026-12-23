@@ -35,7 +35,7 @@ const AERIAL_TRANS_W: u32 = 128u;
 const AERIAL_TRANS_H: u32 = 64u;
 const AERIAL_TRANS_STEPS: u32 = 4u;
 const AERIAL_TRANS_K: f32 = 1.0;
-const AERIAL_TRANS_MIN_D: f32 = 32.0;
+const AERIAL_TRANS_MIN_D: f32 = 2.0;
 const AERIAL_TRANS_MAX_D_FLOOR: f32 = 45000.0;
 
 struct AtmosphereUniform {
