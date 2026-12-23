@@ -83,6 +83,7 @@ const FLAG_MIXED_UNLOADED: u32 = 2u;
 
 const NONE: u32 = 0xffffffffu;
 const WINDOW_MASK: i32 = 255;
+const MACRO_OFFSET_WORDS: u32 = 524288u;
 const RANGE: i32 = 63;
 const MAX_MARCH: u32 = 512u;
 // The most nodes a cut may pop (a tree is finite, so this only guards a corrupt one: a test checks
@@ -101,11 +102,10 @@ var<private> strata: u32;
 var<private> n_rays: u32;
 var<private> n_steps: u32;
 var<private> n_clipped: u32;
-// Exact 4-entry per-root shadow-ray cache (used only in `fast_partial_vis` mode so R/G/B trees
-// sharing identical emitter faces march each shadow ray once instead of 3x).
-var<private> ray_cache_pos: array<vec3<i32>, 4>;
-var<private> ray_cache_val: array<u32, 4>;
-var<private> ray_cache_next: u32;
+// Direct-mapped 16-entry packed shadow-ray cache (used only in `fast_partial_vis` mode so
+// R/G/B trees sharing identical emitter faces march each shadow ray once instead of 3x).
+// Entry bits: 0..9 = dx+512, 10..19 = dy+512, 20..29 = dz+512, 30 = valid (1), 31 = clear (1/0).
+var<private> ray_cache: array<u32, 16>;
 
 fn word(g: u32, w: u32) -> u32 {
     return nodes[g * 16u + w / 4u][w % 4u];
@@ -311,6 +311,13 @@ fn occ_get(idx: vec3<i32>) -> bool {
     return ((occ[bit / 32u] >> (bit % 32u)) & 1u) == 1u;
 }
 
+// Whether the 4³ macro-block containing `idx` has any solid block in the level's window.
+fn macro_get(idx: vec3<i32>) -> bool {
+    let mm = (idx & vec3<i32>(WINDOW_MASK)) >> vec3<u32>(2u);
+    let bit = u32(mm.x + 64 * (mm.y + 64 * mm.z));
+    return ((occ[MACRO_OFFSET_WORDS + bit / 32u] >> (bit % 32u)) & 1u) == 1u;
+}
+
 // Whether the way from `o` to `goal` (half-voxels) is clear of the level's blocks: Amanatides
 // and Woo's march with the crossing times kept as fractions n / den of integers, so that ties
 // are decided and the answer is the same bits on every target (`BlockGrid::cast`, line for
@@ -348,6 +355,47 @@ fn shadow_ray(o: vec3<i32>, goal: vec3<i32>, level: u32) -> bool {
     }
     for (var it = 0u; it < MAX_MARCH; it++) {
         n_steps = n_steps + 1u;
+        if !macro_get(idx) {
+            var nx = vec3<i32>(0);
+            var e = 3;
+            for (var a = 0; a < 3; a++) {
+                if dir[a] != 0 {
+                    let loc = idx[a] & 3;
+                    let ms = select(loc + 1, 4 - loc, dir[a] > 0);
+                    nx[a] = n[a] + (ms - 1) * b;
+                    if e == 3 || nx[a] * den[e] < nx[e] * den[a] {
+                        e = a;
+                    }
+                }
+            }
+            if e != 3 {
+                let ne = nx[e];
+                let de = den[e];
+                if ne < de && ne <= range {
+                    let b_de = b * de;
+                    var k = vec3<i32>(0);
+                    var ok_range = true;
+                    for (var a = 0; a < 3; a++) {
+                        if dir[a] != 0 {
+                            let rhs = ne * den[a];
+                            let lhs = n[a] * de;
+                            if lhs <= rhs {
+                                let steps_a = 1 + (rhs - lhs) / b_de;
+                                k[a] = steps_a;
+                                if n[a] + (steps_a - 1) * b > range {
+                                    ok_range = false;
+                                }
+                            }
+                        }
+                    }
+                    if ok_range {
+                        idx = idx + dir * k;
+                        n = n + k * b;
+                        continue;
+                    }
+                }
+            }
+        }
         if any(idx != tb) && occ_get(idx) {
             return false;
         }
@@ -396,16 +444,21 @@ fn clear_face(face: u32) -> bool {
         front = front + vec3<i32>(lobe_normal(a.w));
     }
     if fill.shadow.z == 1u {
-        for (var i = 0u; i < 4u; i++) {
-            if ray_cache_val[i] != 0u && all(ray_cache_pos[i] == front) {
-                return ray_cache_val[i] == 2u;
+        let delta = front - (cur_ph >> vec3<u32>(1u));
+        if all(delta >= vec3<i32>(-512)) && all(delta < vec3<i32>(512)) {
+            let tag = (u32(delta.x + 512) | (u32(delta.y + 512) << 10u) | (u32(delta.z + 512) << 20u)) | 0x40000000u;
+            let hx = bitcast<u32>(delta.x) * 73856093u;
+            let hy = bitcast<u32>(delta.y) * 19349663u;
+            let hz = bitcast<u32>(delta.z) * 83492791u;
+            let slot = ((hx ^ hy) ^ hz) & 15u;
+            let entry = ray_cache[slot];
+            if (entry & 0x7fffffffu) == tag {
+                return (entry >> 31u) != 0u;
             }
+            let clear = shadow_ray(cur_ph, front * 2 + vec3<i32>(1), cur_level);
+            ray_cache[slot] = tag | (u32(clear) << 31u);
+            return clear;
         }
-        let hit = shadow_ray(cur_ph, front * 2 + vec3<i32>(1), cur_level);
-        ray_cache_pos[ray_cache_next] = front;
-        ray_cache_val[ray_cache_next] = select(1u, 2u, hit);
-        ray_cache_next = (ray_cache_next + 1u) & 3u;
-        return hit;
     }
     return shadow_ray(cur_ph, front * 2 + vec3<i32>(1), cur_level);
 }
@@ -816,7 +869,6 @@ fn cs_fill(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_inde
     let bit = u32(t.x + SIDE * (t.y + SIDE * t.z));
     let is_solid = (solid[bit / 32u] >> (bit % 32u)) & 1u;
     if fill.shadow.z == 1u && shadows_on && is_solid == 1u {
-        atomicAdd(&stats[3], 1u);
         for (var f = 0u; f < 6u; f++) {
             textureStore(out, vec3<i32>(t.x, t.y, i32(f) * SIDE + t.z), vec4<f32>(0.0, 0.0, 0.0, 1.0));
         }
@@ -826,34 +878,47 @@ fn cs_fill(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_inde
     for (var f = 0u; f < 6u; f++) {
         rgb[f] = vec3<f32>(0.0);
     }
+    if fill.shadow.z == 1u {
+        for (var i = 0u; i < 16u; i++) {
+            ray_cache[i] = 0u;
+        }
+    }
     if fill.shadow.z == 1u && shadows_on && fill.roots[0].y == fill.roots[1].y && fill.roots[0].y == fill.roots[2].y {
-        // Interleave R, G, B per emitter root so the exact 4-entry shadow-ray cache shares
-        // visibility across all 3 colour channels (~3x fewer shadow rays on warm/RGB emitters).
+        // Interleave R, G, B per emitter root so the 16-entry shadow-ray cache shares
+        // visibility across all 3 colour channels (~3x fewer shadow rays on warm/RGB emitters),
+        // and enforces `max_nodes` (`fill.caps.x`) with `eps *= 2.0` retries.
         let count = fill.roots[0].y;
-        let eps = fill.scene.y;
-        for (var r = 0u; r < count; r++) {
-            ray_cache_val[0] = 0u;
-            ray_cache_val[1] = 0u;
-            ray_cache_val[2] = 0u;
-            ray_cache_val[3] = 0u;
-            ray_cache_next = 0u;
-            for (var c = 0u; c < 3u; c++) {
-                for (var f = 0u; f < 6u; f++) {
-                    acc[f] = 0.0;
-                }
-                let _used = cut_root(fill.roots[c].x + r, p, ph, pitch, eps, 0xffffffffu);
-                for (var f = 0u; f < 6u; f++) {
-                    rgb[f][c] = min(rgb[f][c] + acc[f], HALF_MAX);
+        var eps = fill.scene.y;
+        for (var t_iter = 0u; t_iter < 65u; t_iter++) {
+            for (var f = 0u; f < 6u; f++) {
+                rgb[f] = vec3<f32>(0.0);
+            }
+            var used = vec3<u32>(0u);
+            for (var r = 0u; r < count; r++) {
+                for (var c = 0u; c < 3u; c++) {
+                    if fill.caps.y == 5u && used[c] >= fill.caps.x {
+                        continue;
+                    }
+                    for (var f = 0u; f < 6u; f++) {
+                        acc[f] = 0.0;
+                    }
+                    let rem = select(0xffffffffu, fill.caps.x - used[c], fill.caps.y == 5u);
+                    used[c] = used[c] + cut_root(fill.roots[c].x + r, p, ph, pitch, eps, rem);
+                    for (var f = 0u; f < 6u; f++) {
+                        rgb[f][c] = min(rgb[f][c] + acc[f], HALF_MAX);
+                    }
                 }
             }
+            let ok_r = used.x <= fill.caps.x || used.x <= count;
+            let ok_g = used.y <= fill.caps.x || used.y <= count;
+            let ok_b = used.z <= fill.caps.x || used.z <= count;
+            if fill.caps.y == 5u || (ok_r && ok_g && ok_b) {
+                break;
+            }
+            eps = eps * 2.0;
         }
     } else {
         for (var c = 0u; c < 3u; c++) {
-            ray_cache_val[0] = 0u;
-            ray_cache_val[1] = 0u;
-            ray_cache_val[2] = 0u;
-            ray_cache_val[3] = 0u;
-            ray_cache_next = 0u;
             var eps = fill.scene.y;
             var used = 0u;
             for (var t_iter = 0u; t_iter < 65u; t_iter++) {

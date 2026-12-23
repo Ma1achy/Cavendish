@@ -140,7 +140,7 @@ pub const MAX_RIG_QUADS: u32 = 1_048_576;
 /// Frame time budget (milliseconds) for interactive articulated rig bone meshing when
 /// `complete == false`. At least one uncached bone mesh is always built per frame so streaming
 /// progress is strictly guaranteed.
-pub const INTERACTIVE_RIG_BUILD_BUDGET_MS: f64 = 4.0;
+pub const INTERACTIVE_RIG_BUILD_BUDGET_MS: f64 = 2.0;
 
 const PENDING_BONE_MESH: u32 = u32::MAX;
 

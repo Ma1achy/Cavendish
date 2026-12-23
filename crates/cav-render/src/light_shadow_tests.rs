@@ -495,3 +495,69 @@ fn ray_cap_decayed_slope_prevents_ninth_frame_explosion() {
         cap.expected_ms(2_048)
     );
 }
+
+#[test]
+fn solid_only_batches_never_poison_ray_cap() {
+    let mut cap = RayCap::new(Some(8_000));
+    cap.set_time_cap(Some(2.0));
+    cap.observe(&Measured { rays: 4_000, steps: 40_000, clipped: 0, cells: 8, ms: 1.5 });
+    let rpc_before = cap.rays_per_cell();
+    let wpc_before = cap.work_per_cell();
+    let expected_before = cap.expected_ms(64);
+    let allowed_before = cap.cells_allowed(64);
+
+    // 100%-solid early-out dispatches emit `cells == 0` (no air cells shaded).
+    for _ in 0..16 {
+        cap.observe(&Measured { rays: 0, steps: 0, clipped: 0, cells: 0, ms: 0.05 });
+    }
+    assert_eq!(cap.rays_per_cell(), rpc_before);
+    assert_eq!(cap.work_per_cell(), wpc_before);
+    assert_eq!(cap.expected_ms(64), expected_before);
+    assert_eq!(cap.cells_allowed(64), allowed_before);
+}
+
+#[test]
+fn interactive_backpressure_gates_until_readback_lands_and_caps_in_flight() {
+    let mut cap = RayCap::new(Some(8_000));
+    cap.set_time_cap(Some(2.0));
+
+    // Frame 0: nothing in flight -> allowed to dispatch.
+    assert!(!cap.should_wait_for_readback(0));
+    // Uncalibrated with 1 probe in flight -> wait so blind probes do not stack.
+    assert!(cap.should_wait_for_readback(1));
+
+    // Fast calibrated readback lands (1.0 ms <= 2.0 ms cap).
+    cap.observe(&Measured { rays: 800, steps: 4_000, clipped: 0, cells: 4, ms: 1.0 });
+    assert!(!cap.should_wait_for_readback(0));
+    assert!(!cap.should_wait_for_readback(1));
+    // Hard cap at 2 in-flight slots even when fast.
+    assert!(cap.should_wait_for_readback(2));
+
+    // Slow calibrated readback lands (3.5 ms > 2.0 ms cap): wait while 1 is in flight, resume at 0.
+    cap.observe(&Measured { rays: 6_000, steps: 30_000, clipped: 0, cells: 16, ms: 3.5 });
+    assert!(cap.should_wait_for_readback(1));
+    assert!(!cap.should_wait_for_readback(0));
+}
+
+#[test]
+fn interactive_probe_starts_at_probe_cells_and_solid_only_keeps_probe_pace() {
+    let mut cap = RayCap::new(Some(8_000));
+    cap.set_ceiling(600_000);
+    cap.set_prior_rays_per_cell(512.0);
+    cap.set_time_cap(Some(3.0));
+    cap.set_ramp(true);
+
+    // Frame 0 probe matches PROBE_CELLS = 4 (by_ceiling = floor(600_000 / (3 * 512 * 96)) = 4,
+    // by_cap = floor(8_000 / 512) = 15).
+    assert_eq!(cap.cells_allowed(64), PROBE_CELLS);
+
+    // 100%-solid batches (`cells == 0`) keep probing at PROBE_CELLS = 4 rather than 1-cell crawls.
+    for _ in 0..8 {
+        cap.observe(&Measured { rays: 0, steps: 0, clipped: 0, cells: 0, ms: 0.05 });
+        assert_eq!(cap.cells_allowed(64), PROBE_CELLS);
+    }
+
+    // As soon as the first air-cell batch calibrates, growth/time caps take over cleanly.
+    cap.observe(&Measured { rays: 2_048, steps: 10_240, clipped: 0, cells: 4, ms: 0.25 });
+    assert!(cap.cells_allowed(64) >= PROBE_CELLS);
+}

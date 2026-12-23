@@ -44,7 +44,7 @@ use cav_sim::world::light::flat::{FlatLight, NODE_VECS};
 
 use crate::light_shadow::{DirectVoxelSource, Measured, RayCap, ShadowWindows, StatsReadback, VoxelSource};
 use crate::tracked::{self, GpuMemoryKind as K, TrackedBuffer, TrackedTexture};
-use cav_sim::world::light::shadow::{RANGE, WINDOW, WINDOW_WORDS};
+use cav_sim::world::light::shadow::{MACRO_WINDOW, OCC_TOTAL_WORDS, RANGE, WINDOW, WINDOW_WORDS};
 
 /// Levels in the clipmap.
 pub const LEVELS: usize = 3;
@@ -531,8 +531,7 @@ impl Clipmap {
                     }
                 } else {
                     // Less than a layer left of the budget (a ray cap can make it so): whole rows
-                    // of one z-slice, or under a row a run of at least four cells of its
-                    // first row (a workgroup's side).
+                    // of one z-slice, or under a row a run of cells of its first row.
                     let z_slice = if finest_first { center_z.clamp(b.lo[2], b.hi[2] - 1) } else { b.lo[2] };
                     now.lo[2] = z_slice;
                     now.hi[2] = z_slice + 1;
@@ -548,7 +547,7 @@ impl Clipmap {
                             rows_left = Some(rest);
                         }
                     } else {
-                        let run = (left.max(4) as i64).min(dx);
+                        let run = (left.max(1) as i64).min(dx);
                         now.hi[1] = b.lo[1] + 1;
                         now.hi[0] = b.lo[0] + run;
                         if run < dx {
@@ -1135,6 +1134,13 @@ pub struct LightVolume {
     /// into child subtrees (keeps shadows and soft penumbra while avoiding leaf-ray explosion
     /// on large multi-building towns).
     fast_partial_vis: bool,
+    /// When true, [`Self::update`] / [`Self::update_lazy`] apply interactive in-flight stats
+    /// backpressure so Chrome's GPU queue cannot stack multiple blind or over-budget `cs_fill`
+    /// dispatches (default `false` so headless/sync callers never stall).
+    interactive_backpressure: bool,
+    /// True when the most recent [`Self::update`] / [`Self::update_lazy`] skipped planning
+    /// because [`Self::should_wait_for_readback`] returned `true`.
+    last_update_waited: bool,
     /// Analytic near-field emitter cores extracted from the active [`FlatLight`] scene (`TASK-S21-23`).
     haze_cores: Vec<crate::haze::HazeCore>,
     /// Upper cap on the outermost level's voxel shift (default [`MAX_OUTER_SHIFT`]).
@@ -1197,7 +1203,7 @@ impl LightVolume {
                 gpu,
                 K::Other,
                 &format!("light occupancy {k}"),
-                WINDOW_WORDS as u64 * 4,
+                OCC_TOTAL_WORDS as u64 * 4,
                 U::STORAGE | U::COPY_DST,
             )
         });
@@ -1246,6 +1252,8 @@ impl LightVolume {
             frame: 0,
             strata: 4,
             fast_partial_vis: false,
+            interactive_backpressure: false,
+            last_update_waited: false,
             haze_cores: Vec::new(),
             max_outer_shift: MAX_OUTER_SHIFT,
             max_r_cut: 0.0,
@@ -1663,6 +1671,40 @@ impl LightVolume {
         self.fast_partial_vis = on;
     }
 
+    /// Enables or disables interactive in-flight read-back backpressure on
+    /// [`Self::update`] / [`Self::update_lazy`].
+    pub fn set_interactive_backpressure(&mut self, on: bool) {
+        self.interactive_backpressure = on;
+    }
+
+    /// Whether interactive in-flight read-back backpressure is enabled.
+    #[must_use]
+    pub const fn interactive_backpressure(&self) -> bool {
+        self.interactive_backpressure
+    }
+
+    /// Number of stats read-back slots currently awaiting GPU `map_async` completion.
+    #[must_use]
+    pub fn stats_in_flight(&self) -> usize {
+        self.stats.in_flight()
+    }
+
+    /// Whether interactive dispatch should skip encoding another `cs_fill` pass this frame to
+    /// wait for an in-flight GPU stats read-back to land.
+    #[must_use]
+    pub fn should_wait_for_readback(&self) -> bool {
+        self.interactive_backpressure
+            && self.windows.on()
+            && self.cap.should_wait_for_readback(self.stats.in_flight())
+    }
+
+    /// Whether the most recent [`Self::update`] / [`Self::update_lazy`] skipped planning to wait
+    /// for an in-flight GPU stats read-back.
+    #[must_use]
+    pub const fn last_update_waited(&self) -> bool {
+        self.last_update_waited
+    }
+
     /// Configures whether [`Self::update`] fills finest-to-coarsest levels and slices nearest the
     /// target's `z` plane first.
     pub fn set_finest_first(&mut self, on: bool) {
@@ -1711,8 +1753,9 @@ impl LightVolume {
         self.cap.set_time_cap(ms);
     }
 
-    /// How many occupancy windows have been uploaded (each 2 MiB: a level's box moved, or it was
-    /// first filled), for tests and tools that look for what a slow frame did besides the fill.
+    /// How many occupancy windows have been uploaded (`2 MiB` fine + `32 KiB` macro per level:
+    /// a level's box moved, or it was first filled), for tests and tools that look for what a slow
+    /// frame did besides the fill.
     #[must_use]
     pub fn window_uploads(&self) -> u64 {
         self.uploads
@@ -1809,6 +1852,11 @@ impl LightVolume {
         solid: &dyn Fn(usize, [i64; 3]) -> bool,
     ) -> Vec<Fill> {
         self.harvest(gpu);
+        if self.should_wait_for_readback() {
+            self.last_update_waited = true;
+            return Vec::new();
+        }
+        self.last_update_waited = false;
         let allowed =
             if self.windows.on() { self.cap.cells_allowed(budget) } else { budget.min(UNSHADOWED_CELLS) };
         let fills = self.clipmap.plan(eye, allowed);
@@ -1827,6 +1875,11 @@ impl LightVolume {
         solid: &dyn Fn(usize, [i64; 3]) -> bool,
     ) -> Vec<Fill> {
         self.harvest(gpu);
+        if self.should_wait_for_readback() {
+            self.last_update_waited = true;
+            return Vec::new();
+        }
+        self.last_update_waited = false;
         let allowed =
             if self.windows.on() { self.cap.cells_allowed(budget) } else { budget.min(UNSHADOWED_CELLS) };
         let fills = self.clipmap.plan(eye, allowed);
@@ -1896,6 +1949,9 @@ impl LightVolume {
         if shadows {
             const Z_SLICE_WORDS: usize = (WINDOW as usize) * (WINDOW as usize / 32);
             const Z_SLICE_BYTES: u64 = (Z_SLICE_WORDS * size_of::<u32>()) as u64;
+            const MACRO_Z_SLICE_WORDS: usize = (MACRO_WINDOW as usize) * (MACRO_WINDOW as usize / 32);
+            const MACRO_Z_SLICE_BYTES: u64 = (MACRO_Z_SLICE_WORDS * size_of::<u32>()) as u64;
+            const MACRO_BYTE_BASE: u64 = (WINDOW_WORDS * size_of::<u32>()) as u64;
             for (k, &t) in touched.iter().enumerate().filter(|(_, t)| **t) {
                 debug_assert!(t);
                 let cells = self.clipmap.resident(k).unwrap_or_else(|| {
@@ -1939,6 +1995,36 @@ impl LightVolume {
                             );
                         }
                         self.uploads += 1;
+                    }
+                    let (macro_words, dirty_mz) = self.windows.sync_macro(k);
+                    if dirty_mz == u64::MAX {
+                        tracked::write_buffer(
+                            gpu,
+                            &self.occ[k],
+                            MACRO_BYTE_BASE,
+                            bytemuck::cast_slice(macro_words),
+                        );
+                    } else if dirty_mz != 0 {
+                        let mut mz = 0usize;
+                        let macro_z = MACRO_WINDOW as usize;
+                        while mz < macro_z {
+                            if ((dirty_mz >> mz) & 1) == 0 {
+                                mz += 1;
+                                continue;
+                            }
+                            let mz0 = mz;
+                            while mz < macro_z && ((dirty_mz >> mz) & 1) == 1 {
+                                mz += 1;
+                            }
+                            let w0 = mz0 * MACRO_Z_SLICE_WORDS;
+                            let w1 = mz * MACRO_Z_SLICE_WORDS;
+                            tracked::write_buffer(
+                                gpu,
+                                &self.occ[k],
+                                MACRO_BYTE_BASE + mz0 as u64 * MACRO_Z_SLICE_BYTES,
+                                bytemuck::cast_slice(&macro_words[w0..w1]),
+                            );
+                        }
                     }
                     self.windows.clean(k);
                 }
@@ -2211,7 +2297,8 @@ impl LightVolume {
         tex_bytes + buf_bytes
     }
 
-    /// The level-`level` toroidal shadow-occupancy buffer (`256³` bits = `2 MiB`) used by `TopKGpu`.
+    /// The level-`level` toroidal shadow-occupancy buffer (`256³` fine bits + `64³` macro bits =
+    /// `2 MiB + 32 KiB`; `TopKGpu` reads the first `2 MiB`).
     #[must_use]
     pub(crate) fn occ_buffer(&self, level: usize) -> &wgpu::Buffer {
         self.occ[level].raw()
