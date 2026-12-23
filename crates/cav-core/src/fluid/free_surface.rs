@@ -480,6 +480,161 @@ pub fn plic_subbox_volume(normal: Vec3, alpha: f64, lo: [f64; 3], hi: [f64; 3]) 
     box_vol * plic_volume_unit(n_sub, alpha_sub)
 }
 
+/// Computes the exact clipped liquid volume fraction `V` and liquid centroid offset
+/// `x_bar - (0.5, 0.5, 0.5)` in `[-0.5, 0.5]^3` (unit-cube coordinates) for the PLIC plane
+/// `(normal, alpha)`, using stack-only convex-polyhedron clipping (`[Vec3; 12]`, zero heap
+/// allocation) and divergence-theorem tetrahedra.
+#[must_use]
+pub(crate) fn plic_liquid_volume_and_centroid_offset(normal: Vec3, alpha: f64) -> (f64, Vec3) {
+    if alpha <= 0.0 {
+        return (0.0, Vec3::ZERO);
+    }
+    if alpha >= 1.0 {
+        return (1.0, Vec3::ZERO);
+    }
+    let s1 = normal.x.abs() + normal.y.abs() + normal.z.abs();
+    if !s1.is_finite() || s1 <= 1e-30 {
+        return (if alpha >= 0.5 { 1.0 } else { 0.0 }, Vec3::ZERO);
+    }
+
+    let n = normal * (1.0 / s1);
+    let neg_sum = if n.x < 0.0 { n.x } else { 0.0 }
+        + if n.y < 0.0 { n.y } else { 0.0 }
+        + if n.z < 0.0 { n.z } else { 0.0 };
+    let s_unit = alpha + neg_sum;
+
+    // Six faces of [0, 1]^3 ordered CCW when viewed from outside the unit cube.
+    const CUBE_FACES: [[Vec3; 4]; 6] = [
+        [
+            Vec3::new(0.0, 0.0, 0.0),
+            Vec3::new(0.0, 0.0, 1.0),
+            Vec3::new(0.0, 1.0, 1.0),
+            Vec3::new(0.0, 1.0, 0.0),
+        ],
+        [
+            Vec3::new(1.0, 0.0, 0.0),
+            Vec3::new(1.0, 1.0, 0.0),
+            Vec3::new(1.0, 1.0, 1.0),
+            Vec3::new(1.0, 0.0, 1.0),
+        ],
+        [
+            Vec3::new(0.0, 0.0, 0.0),
+            Vec3::new(1.0, 0.0, 0.0),
+            Vec3::new(1.0, 0.0, 1.0),
+            Vec3::new(0.0, 0.0, 1.0),
+        ],
+        [
+            Vec3::new(0.0, 1.0, 0.0),
+            Vec3::new(0.0, 1.0, 1.0),
+            Vec3::new(1.0, 1.0, 1.0),
+            Vec3::new(1.0, 1.0, 0.0),
+        ],
+        [
+            Vec3::new(0.0, 0.0, 0.0),
+            Vec3::new(0.0, 1.0, 0.0),
+            Vec3::new(1.0, 1.0, 0.0),
+            Vec3::new(1.0, 0.0, 0.0),
+        ],
+        [
+            Vec3::new(0.0, 0.0, 1.0),
+            Vec3::new(1.0, 0.0, 1.0),
+            Vec3::new(1.0, 1.0, 1.0),
+            Vec3::new(0.0, 1.0, 1.0),
+        ],
+    ];
+
+    let mut clipped = [[Vec3::ZERO; 12]; 6];
+    let mut counts = [0usize; 6];
+    let mut cut_sum = Vec3::ZERO;
+    let mut cut_count = 0usize;
+
+    for (f_idx, face) in CUBE_FACES.iter().enumerate() {
+        let mut out = [Vec3::ZERO; 12];
+        let mut len = 0usize;
+        for e in 0..4 {
+            let a = face[e];
+            let b = face[(e + 1) & 3];
+            let da = n.dot(a) - s_unit;
+            let db = n.dot(b) - s_unit;
+            let a_in = da <= 0.0;
+            let b_in = db <= 0.0;
+            if a_in && b_in {
+                out[len] = b;
+                len += 1;
+            } else if a_in && !b_in {
+                let denom = da - db;
+                let t = if denom.abs() > 0.0 { (da / denom).clamp(0.0, 1.0) } else { 0.0 };
+                let p = a + (b - a) * t;
+                out[len] = p;
+                len += 1;
+                cut_sum = cut_sum + p;
+                cut_count += 1;
+            } else if !a_in && b_in {
+                let denom = da - db;
+                let t = if denom.abs() > 0.0 { (da / denom).clamp(0.0, 1.0) } else { 1.0 };
+                let p = a + (b - a) * t;
+                out[len] = p;
+                len += 1;
+                out[len] = b;
+                len += 1;
+                cut_sum = cut_sum + p;
+                cut_count += 1;
+            }
+        }
+        clipped[f_idx] = out;
+        counts[f_idx] = len;
+    }
+
+    if cut_count == 0 {
+        let inside = n.dot(Vec3::new(0.5, 0.5, 0.5)) <= s_unit;
+        return (if inside { 1.0 } else { 0.0 }, Vec3::ZERO);
+    }
+
+    // Shift tetrahedron apex onto the cut plane so the cut face contributes zero and small-alpha
+    // corner volumes avoid large-triangle cancellation.
+    let v_ref = cut_sum * (1.0 / cut_count as f64);
+    let mut vol6 = 0.0_f64;
+    let mut moment24 = Vec3::ZERO;
+
+    for f_idx in 0..6 {
+        let len = counts[f_idx];
+        if len < 3 {
+            continue;
+        }
+        let poly = &clipped[f_idx];
+        let p0 = poly[0] - v_ref;
+        for m in 1..(len - 1) {
+            let p1 = poly[m] - v_ref;
+            let p2 = poly[m + 1] - v_ref;
+            let v6 = p0.dot(p1.cross(p2));
+            vol6 += v6;
+            moment24 = moment24 + (p0 + p1 + p2) * v6;
+        }
+    }
+
+    let vol = vol6 / 6.0;
+    if !vol.is_finite() || vol <= 0.0 {
+        return (0.0, Vec3::ZERO);
+    }
+    let x_bar = v_ref + moment24 * (1.0 / (4.0 * vol6));
+    let offset = Vec3::new(
+        (x_bar.x - 0.5).clamp(-0.5, 0.5),
+        (x_bar.y - 0.5).clamp(-0.5, 0.5),
+        (x_bar.z - 0.5).clamp(-0.5, 0.5),
+    );
+    (vol, offset)
+}
+
+/// Exact liquid centroid offset `x_bar - (0.5, 0.5, 0.5)` in `[-0.5, 0.5]^3` (unit-cube
+/// coordinates) for a mixed cell with outward liquid-to-air normal `normal` and Scardovelli–Zaleski
+/// plane constant `alpha` (`n · x <= s_unit`).
+///
+/// Returns [`Vec3::ZERO`] immediately for bulk cells (`alpha <= 0.0 || alpha >= 1.0`).
+#[must_use]
+pub fn plic_liquid_centroid_offset(normal: Vec3, alpha: f64) -> Vec3 {
+    plic_liquid_volume_and_centroid_offset(normal, alpha).1
+}
+
 /// Evaluates the exact liquid volume in a neighbouring unit cube shifted by integer offset
 /// `(di, dj, dk)` from the central cell `(0, 0, 0)` where plane `(normal, alpha_c)` holds.
 #[inline]
@@ -751,25 +906,20 @@ impl ClsvofGrid {
         self.recompute_level_set();
     }
 
-    /// Total liquid mass `sum_i rho_water * fill_i * h^3`, kg.
+    /// Total liquid mass `sum_i rho_water * fill_i * vol_frac_i * h^3`, kg.
     #[must_use]
     pub fn liquid_mass_kg(&self) -> f64 {
         let cell_vol = self.dims.h * self.dims.h * self.dims.h;
-        let sum: f64 =
-            self.fill.iter().zip(self.mask.solid.iter()).filter(|(_, s)| **s == 0).map(|(&f, _)| f).sum();
+        let sum: f64 = self.fill.iter().zip(self.mask.vol_frac.iter()).map(|(&f, &vf)| f * vf).sum();
         sum * self.params.rho_water * cell_vol
     }
 
-    /// Per-cell liquid mass vector `rho_water * fill_i * h^3` (`kg`), ready for Cavendish
-    /// gravitational response reads.
+    /// Per-cell liquid mass vector `rho_water * fill_i * vol_frac_i * h^3` (`kg`), ready for
+    /// Cavendish gravitational response reads.
     #[must_use]
     pub fn cell_masses_kg(&self) -> Vec<f64> {
         let factor = self.params.rho_water * self.dims.h * self.dims.h * self.dims.h;
-        self.fill
-            .iter()
-            .zip(self.mask.solid.iter())
-            .map(|(&f, &s)| if s == 0 { f * factor } else { 0.0 })
-            .collect()
+        self.fill.iter().zip(self.mask.vol_frac.iter()).map(|(&f, &vf)| f * vf * factor).collect()
     }
 
     /// Reconstructs PLIC planes on all mixed cells (`0 < fill < 1`) and derives the signed-distance
