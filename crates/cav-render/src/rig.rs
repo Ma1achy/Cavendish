@@ -137,6 +137,13 @@ pub const INITIAL_RIG_QUADS: u32 = 131_072;
 /// Hard ceiling on quad capacity inside the rig quad arena (`1,048,576` quads × `32 B` = `32 MiB`).
 pub const MAX_RIG_QUADS: u32 = 1_048_576;
 
+/// Frame time budget (milliseconds) for interactive articulated rig bone meshing when
+/// `complete == false`. At least one uncached bone mesh is always built per frame so streaming
+/// progress is strictly guaranteed.
+pub const INTERACTIVE_RIG_BUILD_BUDGET_MS: f64 = 4.0;
+
+const PENDING_BONE_MESH: u32 = u32::MAX;
+
 /// Initial number of distinct bone mesh descriptors in the rig mesh table (`1,024` × `32 B` = `32 KiB`).
 pub const INITIAL_RIG_MESHES: u32 = 1_024;
 
@@ -334,6 +341,7 @@ pub(crate) struct RigViewParams<'a> {
     pub(crate) focal_px: f64,
     pub(crate) ortho: bool,
     pub(crate) allow_lod: bool,
+    pub(crate) complete: bool,
     pub(crate) highlight: Option<Target>,
     pub(crate) style: DrawStyle,
     pub(crate) hidden: &'a [String],
@@ -1188,6 +1196,8 @@ struct RigGpuBuffers {
     quad_refs_capacity: u32,
     wind: TrackedBuffer,
     bind_group: wgpu::BindGroup,
+    uploaded_instances: Vec<RigInstance>,
+    last_wind: Option<GpuRigWind>,
 }
 
 /// Persistent GPU + CPU cache state for unified batched articulated voxel rigs (`TASK-S6-32`).
@@ -1241,6 +1251,7 @@ pub(crate) struct RigGpu {
 
     buffers: Option<RigGpuBuffers>,
     stats: RigGpuStats,
+    pending_builds: bool,
 
     // Test-only controls (`#[doc(hidden)]` on `Renderer` / `rig`).
     pub(crate) test_stale_transform: bool,
@@ -1288,6 +1299,7 @@ impl RigGpu {
             cached_frame: None,
             buffers: None,
             stats: RigGpuStats { quad_capacity: INITIAL_RIG_QUADS, ..RigGpuStats::default() },
+            pending_builds: false,
             test_stale_transform: false,
             test_unculled_coplanar: false,
         }
@@ -1299,6 +1311,10 @@ impl RigGpu {
         s.quad_capacity = self.quad_capacity;
         s.arena_top = self.arena.top;
         s
+    }
+
+    pub(crate) const fn has_pending_builds(&self) -> bool {
+        self.pending_builds
     }
 
     /// Resident CPU bytes held by cached bone trees, slot metadata, compiled rigs and scratch.
@@ -1429,14 +1445,18 @@ impl RigGpu {
         Err(format!("rig quad arena exhausted: single-frame rigs exceed MAX_RIG_QUADS ({MAX_RIG_QUADS})"))
     }
 
-    fn ensure_bone_mesh(
+    #[allow(clippy::too_many_arguments)]
+    fn ensure_bone_mesh_budgeted(
         &mut self,
         bone: &BoneSpec,
         materials: &[MaterialSpec],
         fallback_rgb: [u8; 3],
         key_salt: u8,
         lod_shift: u8,
-    ) -> Result<u32, String> {
+        build_start: web_time::Instant,
+        build_budget_ms: Option<f64>,
+        frame_builds: &mut u32,
+    ) -> Result<Option<u32>, String> {
         let resolved =
             bone.part.materials(materials, "").map_err(|why| format!("bone `{}`: {why}", bone.name))?;
         let palette: Vec<[u8; 3]> = resolved.iter().copied().map(MaterialSpec::rgb).collect();
@@ -1451,7 +1471,14 @@ impl RigGpu {
                 slot.last_used = seq;
             }
             self.stats.mesh_hits += 1;
-            return Ok(mesh_id);
+            return Ok(Some(mesh_id));
+        }
+
+        if *frame_builds >= 1
+            && let Some(budget_ms) = build_budget_ms
+            && build_start.elapsed().as_secs_f64() * 1e3 >= budget_ms
+        {
+            return Ok(None);
         }
 
         // `VoxTree` is resolution-invariant across LOD shifts of the same bone, so share the tree
@@ -1494,7 +1521,8 @@ impl RigGpu {
         self.dirty_mesh_ids.push(mesh_id);
         self.meshes_dirty = true;
         self.stats.mesh_builds += 1;
-        Ok(mesh_id)
+        *frame_builds += 1;
+        Ok(Some(mesh_id))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1506,6 +1534,9 @@ impl RigGpu {
         materials_hash: u128,
         paper: bool,
         lod_shift: u8,
+        build_start: web_time::Instant,
+        build_budget_ms: Option<f64>,
+        frame_builds: &mut u32,
         out: &mut Vec<u32>,
     ) -> Result<(), String> {
         out.clear();
@@ -1529,8 +1560,28 @@ impl RigGpu {
 
         let fallback_rgb = rig_fallback_rgb(paper);
         let key_salt = if paper { 0xfe } else { 0xff };
+        let mut any_deferred = false;
         for bone in &rig.bones {
-            out.push(self.ensure_bone_mesh(bone, materials, fallback_rgb, key_salt, lod_shift)?);
+            match self.ensure_bone_mesh_budgeted(
+                bone,
+                materials,
+                fallback_rgb,
+                key_salt,
+                lod_shift,
+                build_start,
+                build_budget_ms,
+                frame_builds,
+            )? {
+                Some(id) => out.push(id),
+                None => {
+                    any_deferred = true;
+                    out.push(PENDING_BONE_MESH);
+                }
+            }
+        }
+        if any_deferred {
+            self.pending_builds = true;
+            return Ok(());
         }
         // Only record the species cache entry after building all bones without triggering
         // evictions mid-rig (if eviction bumped `slot_generation`, next lookup heals cleanly).
@@ -1561,10 +1612,11 @@ impl RigGpu {
         style: DrawStyle,
         hidden: &[String],
     ) -> Result<Option<CpuPreparedRigFrame>, String> {
-        self.prepare_cpu_with_lod(scene, time, origin, highlight, style, hidden, None)
+        self.prepare_cpu_with_budget(scene, time, origin, highlight, style, hidden, None, None)
     }
 
     /// [`Self::prepare_cpu`] with optional distance-based angular-size LOD selection.
+    #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn prepare_cpu_with_lod(
         &mut self,
@@ -1576,7 +1628,33 @@ impl RigGpu {
         hidden: &[String],
         lod_view: Option<RigLodView>,
     ) -> Result<Option<CpuPreparedRigFrame>, String> {
-        if !self.prepare_frame_buffers(scene, time, origin, highlight, style, hidden, lod_view)? {
+        self.prepare_cpu_with_budget(scene, time, origin, highlight, style, hidden, lod_view, None)
+    }
+
+    /// [`Self::prepare_cpu_with_lod`] with an optional frame build budget (ms) for interactive
+    /// time-slicing (`None` = synchronous full build).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn prepare_cpu_with_budget(
+        &mut self,
+        scene: &SceneSpec,
+        time: Time,
+        origin: Vec3,
+        highlight: Option<Target>,
+        style: DrawStyle,
+        hidden: &[String],
+        lod_view: Option<RigLodView>,
+        build_budget_ms: Option<f64>,
+    ) -> Result<Option<CpuPreparedRigFrame>, String> {
+        if !self.prepare_frame_buffers(
+            scene,
+            time,
+            origin,
+            highlight,
+            style,
+            hidden,
+            lod_view,
+            build_budget_ms,
+        )? {
             return Ok(None);
         }
         Ok(Some(CpuPreparedRigFrame {
@@ -1648,11 +1726,14 @@ impl RigGpu {
         cached_poses: &CachedPoses,
         bone_mesh_ids: &mut Vec<u32>,
         use_body_lods: bool,
+        build_start: web_time::Instant,
+        build_budget_ms: Option<f64>,
     ) -> Result<(u64, u64, [usize; 3]), String> {
         let mut bone_hits = 0u64;
         let mut total_quads = 0u64;
         let mut lod_counts = [0usize; 3];
         let mut rig_body_idx = 0usize;
+        let mut frame_builds = 0u32;
         let poses = &cached_poses.poses;
         for (n, body) in scene.bodies.iter().enumerate() {
             if !hidden.is_empty() && hidden.contains(&body.label) {
@@ -1684,9 +1765,15 @@ impl RigGpu {
                 materials_hash,
                 paper,
                 lod as u8,
+                build_start,
+                build_budget_ms,
+                &mut frame_builds,
                 bone_mesh_ids,
             )?;
             bone_hits += rig.bones.len() as u64;
+            if bone_mesh_ids.iter().all(|&id| id == PENDING_BONE_MESH) {
+                continue;
+            }
             if !self.frame_poses_cache.contains_key(&full_hash) {
                 let compiled = self.get_or_compile_rig(rig, full_hash)?;
                 let evaluated = compiled.transforms(eval_time);
@@ -1705,6 +1792,9 @@ impl RigGpu {
             }
 
             for ((bone, bone_pose), &mesh_id) in rig.bones.iter().zip(bone_poses).zip(bone_mesh_ids.iter()) {
+                if mesh_id == PENDING_BONE_MESH {
+                    continue;
+                }
                 let Some(slot) = &self.slots[mesh_id as usize] else {
                     continue;
                 };
@@ -1763,7 +1853,9 @@ impl RigGpu {
         style: DrawStyle,
         hidden: &[String],
         lod_view: Option<RigLodView>,
+        build_budget_ms: Option<f64>,
     ) -> Result<bool, String> {
+        self.pending_builds = false;
         let filled = !matches!(style, DrawStyle::Wireframe);
         if !filled || !scene.bodies.iter().any(|b| b.rig.is_some()) {
             self.stats.last_frame_instances = 0;
@@ -1870,6 +1962,7 @@ impl RigGpu {
         self.frame_poses_cache.clear();
 
         let mut bone_mesh_ids = std::mem::take(&mut self.scratch_bone_mesh_ids);
+        let build_start = web_time::Instant::now();
         let loop_res = self.collect_rig_instances(
             scene,
             eval_time,
@@ -1882,13 +1975,15 @@ impl RigGpu {
             &cached_poses,
             &mut bone_mesh_ids,
             lod_view.is_some(),
+            build_start,
+            build_budget_ms,
         );
         self.scratch_bone_mesh_ids = bone_mesh_ids;
         self.cached_poses = Some(cached_poses);
         let (bone_hits, total_quads, lod_counts) = loop_res?;
 
         if self.scratch_instances.is_empty() || total_quads == 0 {
-            if !any_live {
+            if !any_live && !self.pending_builds {
                 self.cached_frame = Some(CachedRigFrame {
                     time,
                     eval_time,
@@ -1933,7 +2028,7 @@ impl RigGpu {
         active_mesh_ids.sort_unstable();
         active_mesh_ids.dedup();
 
-        if !any_live {
+        if !any_live && !self.pending_builds {
             let sorted_bones = self
                 .scratch_instances
                 .iter()
@@ -1992,6 +2087,7 @@ impl RigGpu {
             focal_px: view.focal_px,
             ortho: view.ortho,
         });
+        let build_budget_ms = (!view.complete).then_some(INTERACTIVE_RIG_BUILD_BUDGET_MS);
         if !self.prepare_frame_buffers(
             scene,
             view.time,
@@ -2000,6 +2096,7 @@ impl RigGpu {
             view.style,
             view.hidden,
             lod_view,
+            build_budget_ms,
         )? {
             return Ok(None);
         }
@@ -2081,6 +2178,8 @@ impl RigGpu {
                 quad_refs_capacity: quad_refs_cap,
                 wind,
                 bind_group,
+                uploaded_instances: Vec::new(),
+                last_wind: None,
             });
         }
 
@@ -2124,6 +2223,7 @@ impl RigGpu {
                     wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
                 );
                 bufs.instances_capacity = new_cap;
+                bufs.uploaded_instances.clear();
                 self.stats.instance_allocs += 1;
                 bind_group_dirty = true;
             }
@@ -2202,7 +2302,7 @@ impl RigGpu {
         }
 
         let quad_refs_dirty = self.build_quad_refs_if_dirty(total_quads);
-        let bufs = self.buffers.as_ref().expect("allocated above");
+        let bufs = self.buffers.as_mut().expect("allocated above");
         if quad_refs_dirty {
             let ref_bytes = bytemuck::cast_slice(&self.scratch_quad_refs);
             tracked::write_buffer(gpu, &bufs.quad_refs, 0, ref_bytes);
@@ -2213,9 +2313,13 @@ impl RigGpu {
             self.stats.last_frame_quad_refs_bytes = 0;
         }
 
-        let inst_bytes = bytemuck::cast_slice(&self.scratch_instances);
-        tracked::write_buffer(gpu, &bufs.instances, 0, inst_bytes);
-        bytes_uploaded += inst_bytes.len() as u64;
+        if bufs.uploaded_instances.as_slice() != self.scratch_instances.as_slice() {
+            let inst_bytes = bytemuck::cast_slice(&self.scratch_instances);
+            tracked::write_buffer(gpu, &bufs.instances, 0, inst_bytes);
+            bytes_uploaded += inst_bytes.len() as u64;
+            bufs.uploaded_instances.clear();
+            bufs.uploaded_instances.extend_from_slice(&self.scratch_instances);
+        }
 
         let lit_f = if view.style == DrawStyle::Shaded { 1.0 } else { 0.0 };
         let rig_wind = GpuRigWind {
@@ -2236,9 +2340,12 @@ impl RigGpu {
             ],
             look: [view.ao_strength, if view.emitter_light { 1.0 } else { 0.0 }, view.pre_exposure, 0.0],
         };
-        let wind_bytes = bytemuck::bytes_of(&rig_wind);
-        tracked::write_buffer(gpu, &bufs.wind, 0, wind_bytes);
-        bytes_uploaded += wind_bytes.len() as u64;
+        if bufs.last_wind != Some(rig_wind) {
+            let wind_bytes = bytemuck::bytes_of(&rig_wind);
+            tracked::write_buffer(gpu, &bufs.wind, 0, wind_bytes);
+            bytes_uploaded += wind_bytes.len() as u64;
+            bufs.last_wind = Some(rig_wind);
+        }
 
         let bufs = self.buffers.as_ref().expect("present");
         Ok(Some(RigDraw {
@@ -2403,6 +2510,28 @@ pub mod test_support {
             style: DrawStyle,
         ) -> Result<Option<CpuPreparedRigFrame>, String> {
             self.0.prepare_cpu(scene, time, origin, highlight, style, &[])
+        }
+
+        /// Prepares a frame on the CPU with an optional frame build budget (ms).
+        ///
+        /// # Errors
+        /// Propagates any invalid bone shape/material errors from `RigSpec`.
+        pub fn prepare_budgeted(
+            &mut self,
+            scene: &SceneSpec,
+            time: Time,
+            origin: Vec3,
+            highlight: Option<Target>,
+            style: DrawStyle,
+            budget_ms: Option<f64>,
+        ) -> Result<Option<CpuPreparedRigFrame>, String> {
+            self.0.prepare_cpu_with_budget(scene, time, origin, highlight, style, &[], None, budget_ms)
+        }
+
+        /// Whether the previous prepare left uncached bone meshes for subsequent frames.
+        #[must_use]
+        pub const fn has_pending_builds(&self) -> bool {
+            self.0.has_pending_builds()
         }
 
         /// Returns current [`RigGpuStats`].
@@ -3085,5 +3214,124 @@ mod tests {
             .unwrap();
         assert_eq!(rig_gpu.stats().last_frame_lods, p1_lods);
         assert_eq!(rig_gpu.lod_history.get(&202), Some(&p2_hist_before));
+    }
+
+    #[test]
+    fn rig_time_sliced_build_converges_bit_identical_to_complete() {
+        clear_body_mesh_cache();
+        let scene = cav_sim::load("tree-arboretum").expect("load tree-arboretum");
+        let t = Time::from_seconds(0.0);
+
+        // Synchronous `complete == true` baseline (`budget = None`).
+        let mut sync_rig = RigGpu::new();
+        let sync_frame = sync_rig
+            .prepare_cpu_with_budget(&scene, t, Vec3::ZERO, None, DrawStyle::Shaded, &[], None, None)
+            .unwrap()
+            .expect("tree-arboretum has rigged trees");
+        assert!(!sync_rig.has_pending_builds());
+        let total_unique = sync_rig.stats().unique_meshes;
+        assert!(total_unique > 1, "tree-arboretum must have multiple unique bone meshes");
+
+        // Time-sliced interactive build (`budget = Some(0.0)` builds 1 uncached bone mesh/frame).
+        clear_body_mesh_cache();
+        let mut sliced_rig = RigGpu::new();
+        let mut steps = 0_usize;
+        let mut saw_pending = false;
+        let mut last_frame = None;
+        while steps <= total_unique + 4 {
+            steps += 1;
+            let frame = sliced_rig
+                .prepare_cpu_with_budget(&scene, t, Vec3::ZERO, None, DrawStyle::Shaded, &[], None, Some(0.0))
+                .unwrap();
+            assert_eq!(sliced_rig.stats().unique_meshes, steps.min(total_unique));
+            if sliced_rig.has_pending_builds() {
+                saw_pending = true;
+            } else {
+                last_frame = frame;
+                break;
+            }
+        }
+        assert!(saw_pending, "time-sliced build must report pending builds on intermediate frames");
+        assert!(!sliced_rig.has_pending_builds(), "must settle within total_unique frames");
+        assert_eq!(steps, total_unique);
+        let settled = last_frame.expect("settled frame must produce draw output");
+        assert_eq!(settled.total_quads_drawn, sync_frame.total_quads_drawn);
+        assert_eq!(settled.batches, sync_frame.batches);
+        assert_eq!(settled.instances, sync_frame.instances);
+        assert_eq!(sliced_rig.stats().unique_meshes, sync_rig.stats().unique_meshes);
+    }
+
+    #[test]
+    #[ignore = "paired Wave 8G release CPU microbenchmark"]
+    fn opt_wave8g_bench_frame1() {
+        use std::hint::black_box;
+        use std::time::Instant;
+
+        // 1. Cloud 3-D noise CPU generation (eliminated on frame 1 by clouds_noise.wgsl).
+        let t_cloud0 = Instant::now();
+        let shape = cav_core::clouds::build_shape_noise_128(cav_core::clouds::CLOUD_DEFAULT_NOISE_SEED);
+        let erosion = cav_core::clouds::build_erosion_noise_32(cav_core::clouds::CLOUD_DEFAULT_NOISE_SEED);
+        let cloud_cpu_ms = t_cloud0.elapsed().as_secs_f64() * 1e3;
+        black_box((shape.len(), erosion.len()));
+        eprintln!("WAVE8G_BENCH cloud_noise_cpu_ms={cloud_cpu_ms:.2} bytes={}", shape.len() + erosion.len());
+
+        // 2. 4K Milky Way generation (eliminated in daylight > +2 deg).
+        let t_mw0 = Instant::now();
+        let mw = cav_core::sky::MilkyWayMap::generate(
+            cav_core::sky::MilkyWayRung::Desktop,
+            cav_core::photometry::Photometry::DEFAULT,
+            cav_core::sky::MilkyWayControl::None,
+        );
+        let mw_cpu_ms = t_mw0.elapsed().as_secs_f64() * 1e3;
+        black_box(mw.texels_rgba16f.len());
+        eprintln!("WAVE8G_BENCH milky_way_4k_cpu_ms={mw_cpu_ms:.2} bytes={}", mw.as_bytes().len());
+
+        // 3. Articulated rig frame-1 CPU prepare: synchronous vs 4.0 ms time-sliced interactive.
+        for scene_name in ["alpine-valley", "aegean-village", "tree-arboretum"] {
+            let scene = cav_sim::load(scene_name).expect("load scene");
+            let t = Time::from_seconds(0.0);
+
+            clear_body_mesh_cache();
+            let mut sync_rig = RigGpu::new();
+            let t_sync0 = Instant::now();
+            let _ = sync_rig
+                .prepare_cpu_with_budget(&scene, t, Vec3::ZERO, None, DrawStyle::Shaded, &[], None, None)
+                .unwrap();
+            let sync_ms = t_sync0.elapsed().as_secs_f64() * 1e3;
+
+            clear_body_mesh_cache();
+            let mut sliced_rig = RigGpu::new();
+            let mut frames = 0_usize;
+            let mut frame1_ms = 0.0_f64;
+            let mut max_frame_ms = 0.0_f64;
+            loop {
+                let tf0 = Instant::now();
+                let _ = sliced_rig
+                    .prepare_cpu_with_budget(
+                        &scene,
+                        t,
+                        Vec3::ZERO,
+                        None,
+                        DrawStyle::Shaded,
+                        &[],
+                        None,
+                        Some(INTERACTIVE_RIG_BUILD_BUDGET_MS),
+                    )
+                    .unwrap();
+                let dt = tf0.elapsed().as_secs_f64() * 1e3;
+                frames += 1;
+                if frames == 1 {
+                    frame1_ms = dt;
+                }
+                max_frame_ms = max_frame_ms.max(dt);
+                if !sliced_rig.has_pending_builds() || frames > 512 {
+                    break;
+                }
+            }
+            eprintln!(
+                "WAVE8G_BENCH rig scene={scene_name} sync_frame1_ms={sync_ms:.2} sliced_frame1_ms={frame1_ms:.2} sliced_max_ms={max_frame_ms:.2} frames_to_settle={frames} unique_meshes={}",
+                sliced_rig.stats().unique_meshes
+            );
+        }
     }
 }

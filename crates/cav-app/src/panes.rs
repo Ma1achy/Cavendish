@@ -121,6 +121,11 @@ pub trait PaneSurface {
     fn pending_light_volume_cells(&self) -> u64 {
         0
     }
+
+    /// Whether articulated voxel rigs still have bone meshes left to build.
+    fn has_pending_rig_builds(&self) -> bool {
+        false
+    }
 }
 
 /// Logical window width threshold (points) at or below which a viewport is treated as a phone
@@ -270,8 +275,8 @@ impl PaneSurface for GpuPanes {
             }
             self.problems[pane] = draw_res.err();
             slot.levels = self.renderer.world_levels();
-            // Meshes or light-volume cells left for later frames: draw this pane again next frame.
-            if self.renderer.world_incomplete() || self.renderer.has_pending_light_volume() {
+            // Meshes, light-volume cells, or rig bones left for later frames: draw again next frame.
+            if self.renderer.busy() {
                 slot.generation = generation.wrapping_sub(1);
             }
         }
@@ -283,7 +288,7 @@ impl PaneSurface for GpuPanes {
     }
 
     fn busy(&self) -> bool {
-        self.renderer.world_incomplete() || self.renderer.has_pending_light_volume()
+        self.renderer.busy()
     }
 
     fn notes(&self) -> Vec<String> {
@@ -385,6 +390,10 @@ impl PaneSurface for GpuPanes {
 
     fn pending_light_volume_cells(&self) -> u64 {
         self.renderer.pending_light_volume_cells()
+    }
+
+    fn has_pending_rig_builds(&self) -> bool {
+        self.renderer.has_pending_rig_builds()
     }
 }
 

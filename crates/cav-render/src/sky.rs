@@ -388,6 +388,11 @@ impl StarField {
     }
 }
 
+/// Solar altitude threshold (degrees) above which the spatial Milky Way radiance (`<= 1e-8` unit
+/// whites, strictly below daytime `f16` / `sRGB8` quantisation) is gated off to skip generating
+/// and uploading the `4096 × 2048` (`64 MiB`) equirectangular map in broad daylight.
+pub const MILKY_WAY_SOLAR_ALTITUDE_CUTOFF_DEG: f32 = 2.0;
+
 /// Milky Way diffuse equirectangular background configuration on [`Sky`] (`TASK-S21-33`,
 /// `atmosphere.md` §5.3).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -419,6 +424,14 @@ impl MilkyWayField {
     #[must_use]
     pub const fn default_enabled() -> Self {
         Self { enabled: true, ..Self::off() }
+    }
+
+    /// Returns `true` when `sun_altitude_deg` is at or below [`MILKY_WAY_SOLAR_ALTITUDE_CUTOFF_DEG`]
+    /// (twilight or night), skipping the `4096 × 2048` map in broad daylight where its luminance
+    /// is strictly invisible (`0` bits in `Rgba16Float` and `Rgba8UnormSrgb`).
+    #[must_use]
+    pub const fn needed_for_solar_altitude(sun_altitude_deg: f32) -> bool {
+        sun_altitude_deg <= MILKY_WAY_SOLAR_ALTITUDE_CUTOFF_DEG
     }
 }
 
@@ -2138,7 +2151,10 @@ impl SkyGpu {
             }
         }
 
-        if frame.draw_sky && self.sky.milky_way.enabled {
+        let hard_switch_day = self.sky.mode == SkyMode::Atmosphere
+            && self.sky.handover_control == HandoverControl::HardSwitchMinus18
+            && frame.sun_direction[2] > HARD_SWITCH_MINUS_18_SIN;
+        if frame.draw_sky && self.sky.milky_way.enabled && !hard_switch_day {
             let mw_key =
                 MilkyWayKey::of(self.sky.milky_way.rung, self.sky.photometry, self.sky.milky_way.control);
             let needs_new_tex = self.milky_way_state.as_ref().is_none_or(|s| s.key.dims != mw_key.dims);
@@ -2605,7 +2621,7 @@ impl SkyDiscSplatPipelines {
                         store: wgpu::StoreOp::Store,
                     }),
                     stencil_ops: Some(wgpu::Operations {
-                        load: wgpu::LoadOp::Load,
+                        load: wgpu::LoadOp::Clear(0),
                         store: wgpu::StoreOp::Discard,
                     }),
                 }),
@@ -3077,7 +3093,7 @@ impl SkyStarsPipelines {
                         store: wgpu::StoreOp::Store,
                     }),
                     stencil_ops: Some(wgpu::Operations {
-                        load: wgpu::LoadOp::Load,
+                        load: wgpu::LoadOp::Clear(0),
                         store: wgpu::StoreOp::Discard,
                     }),
                 }),
@@ -4631,5 +4647,49 @@ mod tests {
         let quad_err = (quad_w_m2_sr - JENSEN_MILKY_WAY_W_M2_SR).abs() / JENSEN_MILKY_WAY_W_M2_SR;
         assert!(quad_err <= 0.03, "8x16 pole quadrature err {:.2}% > 3%", quad_err * 100.0);
         let _ = JENSEN_MILKY_WAY_W_M2_SR;
+    }
+
+    #[test]
+    fn milky_way_daylight_gate_skips_above_cutoff_and_enables_twilight_night() {
+        // Broad daylight above MILKY_WAY_SOLAR_ALTITUDE_CUTOFF_DEG (+2 deg) skips the 64 MiB MW LUT.
+        assert!(!MilkyWayField::needed_for_solar_altitude(48.0));
+        assert!(!MilkyWayField::needed_for_solar_altitude(7.0));
+        assert!(!MilkyWayField::needed_for_solar_altitude(3.5));
+        assert!(!MilkyWayField::needed_for_solar_altitude(MILKY_WAY_SOLAR_ALTITUDE_CUTOFF_DEG + 0.01));
+        assert!(!MilkyWayField::needed_for_solar_altitude(f32::NAN));
+
+        // At/below cutoff (+2 deg -> twilight -> night) MW is enabled immediately.
+        assert!(MilkyWayField::needed_for_solar_altitude(MILKY_WAY_SOLAR_ALTITUDE_CUTOFF_DEG));
+        assert!(MilkyWayField::needed_for_solar_altitude(0.0));
+        assert!(MilkyWayField::needed_for_solar_altitude(-4.5));
+        assert!(MilkyWayField::needed_for_solar_altitude(-24.0));
+
+        // Verify that at the lowest gated daytime elevation (+2.5 deg), Milky Way radiance in
+        // pre-exposed HDR unit whites is strictly below f16 subnormal / sRGB8 rounding relative to sky.
+        let atm = Atmosphere::clear_50km();
+        let trans = TransmittanceLut::build(&atm);
+        let ms = cav_core::atmosphere::MultiScatteringLut::build(&atm, &trans);
+        let sun = sun_dir(2.5, 180.0);
+        let sv = SkyViewLut::build(&atm, &trans, &ms, DEFAULT_OBSERVER_HEIGHT_M, sun);
+        let lum_lux = sv.horizontal_illuminance_lux(
+            &trans,
+            &atm,
+            DEFAULT_OBSERVER_HEIGHT_M,
+            sun,
+            [0.0, 0.0, -1.0],
+            [0.0; 3],
+            &NightSky::JENSEN_2001,
+            Photometry::DEFAULT,
+        );
+        let pre =
+            cav_core::photometry::PreExposure::from_illuminance_lux(lum_lux, Photometry::DEFAULT).scale();
+        let mw_uw_mean = Photometry::DEFAULT.from_cd_m2(
+            cav_core::sky::JENSEN_MILKY_WAY_W_M2_SR * cav_core::sky::BROADBAND_NIGHT_LUMINOUS_EFFICACY_LM_W,
+        ) as f32;
+        assert!(
+            mw_uw_mean * pre < cav_core::photometry::F16_SMALLEST_SUBNORMAL,
+            "at +2.5 deg, pre-exposed MW mean ({:.3e}) must be below f16 smallest subnormal",
+            mw_uw_mean * pre
+        );
     }
 }
