@@ -4193,7 +4193,7 @@ fn van_leer_slope(a: f64, b: f64) -> f64 {
 }
 
 #[inline]
-fn stencil_plic_error(
+pub(crate) fn stencil_plic_error(
     stencil: &[[[f64; 3]; 3]; 3],
     is_fluid: &[[[bool; 3]; 3]; 3],
     normal: Vec3,
@@ -4218,7 +4218,7 @@ fn stencil_plic_error(
 }
 
 #[inline]
-fn tangent_basis(n: Vec3) -> (Vec3, Vec3) {
+pub(crate) fn tangent_basis(n: Vec3) -> (Vec3, Vec3) {
     let ref_v = if n.x.abs() < 0.8 { Vec3::X } else { Vec3::Y };
     let t1 = n.cross(ref_v).normalised();
     let t2 = n.cross(t1).normalised();
@@ -4226,7 +4226,7 @@ fn tangent_basis(n: Vec3) -> (Vec3, Vec3) {
 }
 
 #[inline]
-fn godunov_eikonal_3d(ax: f64, ay: f64, az: f64, h: f64) -> f64 {
+pub(crate) fn godunov_eikonal_3d(ax: f64, ay: f64, az: f64, h: f64) -> f64 {
     let mut a = [ax, ay, az];
     if a[0] > a[1] {
         a.swap(0, 1);
@@ -4254,7 +4254,7 @@ fn godunov_eikonal_3d(ax: f64, ay: f64, az: f64, h: f64) -> f64 {
 }
 
 /// Exact Euclidean distance from point `p` to the PLIC polygon clipped inside cell `centre_m + [-h/2, h/2]^3`.
-fn plic_polygon_distance(p: Vec3, centre_m: Vec3, h: f64, plane: &PlicPlane) -> f64 {
+pub(crate) fn plic_polygon_distance(p: Vec3, centre_m: Vec3, h: f64, plane: &PlicPlane) -> f64 {
     let n = plane.normal;
     let rel = p - centre_m;
     // Plane equation in cell-centred coordinates: n . rel = d0 = -plane.signed_dist_centre_m.
