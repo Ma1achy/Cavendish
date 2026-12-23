@@ -212,8 +212,32 @@ pub fn lanes(
     time: f64,
     selected: Option<usize>,
 ) -> TimelineResponse {
+    lanes_with(ui, labels.len(), |n| labels[n].as_str(), shots, duration, time, selected)
+}
+
+/// [`lanes`] reading tower labels directly from `towers` without cloning into a temporary `Vec`.
+pub fn lanes_for_towers(
+    ui: &mut egui::Ui,
+    towers: &[cav_sim::TowerSpec],
+    shots: Option<&Shots>,
+    duration: f64,
+    time: f64,
+    selected: Option<usize>,
+) -> TimelineResponse {
+    lanes_with(ui, towers.len(), |n| towers[n].label.as_str(), shots, duration, time, selected)
+}
+
+fn lanes_with<'a>(
+    ui: &mut egui::Ui,
+    count: usize,
+    label_at: impl Fn(usize) -> &'a str,
+    shots: Option<&Shots>,
+    duration: f64,
+    time: f64,
+    selected: Option<usize>,
+) -> TimelineResponse {
     let mut response = TimelineResponse::default();
-    let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), height(labels.len())), Sense::hover());
+    let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), height(count)), Sense::hover());
     let plot =
         Rect::from_min_max(pos2(rect.left() + LABELS, rect.top()), pos2(rect.right() - 18.0, rect.bottom()));
     let painter = ui.painter_at(rect);
@@ -250,7 +274,8 @@ pub fn lanes(
     // Only the lanes in view are drawn: an array of a thousand towers costs what eight do.
     let seen = ui.clip_rect();
     let shift = ui.input(|i| i.modifiers.shift);
-    for (n, label) in labels.iter().enumerate() {
+    for n in 0..count {
+        let label = label_at(n);
         let top = plot.top() + RULER + LANE * n as f32;
         if top + LANE < seen.top() || top > seen.bottom() {
             continue;
@@ -319,7 +344,7 @@ pub fn lanes(
         && let Some(origin) = ui.input(|i| i.pointer.press_origin())
     {
         let row = ((origin.y - plot.top() - RULER) / LANE).floor();
-        if row >= 0.0 && (row as usize) < labels.len() {
+        if row >= 0.0 && (row as usize) < count {
             response.offset = Some((row as usize, f64::from(scrub.drag_delta().x / plot.width()) * duration));
         }
     }

@@ -5,6 +5,8 @@
 //! state). Every row and button is registered in the keyboard's tree under the same scopes as
 //! before (`tree/array`, `tree/sources`, `tree/surroundings`), so the Tab order is unchanged.
 
+use std::borrow::Cow;
+
 use cav_engine::{Command, Target};
 use cav_sim::{FolderEdit, FolderGroup, FolderItem, FolderSpec};
 use egui::{Align2, Color32, FontId, Rect, RichText, Sense, Stroke, pos2, vec2};
@@ -195,14 +197,14 @@ pub(crate) fn icon(painter: &egui::Painter, rect: Rect, kind: RowKind, colour: C
 }
 
 /// The kind of body `body` is, for its icon and its row's words.
-pub(crate) fn body_kind(body: &cav_sim::BodySpec) -> (RowKind, String) {
+pub(crate) fn body_kind(body: &cav_sim::BodySpec) -> (RowKind, Cow<'static, str>) {
     match &body.shape {
-        None => (RowKind::Point, if body.radius > 0.0 { "sphere" } else { "point mass" }.to_owned()),
+        None => (RowKind::Point, Cow::Borrowed(if body.radius > 0.0 { "sphere" } else { "point mass" })),
         Some(shape) => match shape.kind {
             cav_sim::ShapeKind::Mesh { .. } | cav_sim::ShapeKind::Triangles { .. } => {
-                (RowKind::Mesh, "mesh".to_owned())
+                (RowKind::Mesh, Cow::Borrowed("mesh"))
             }
-            ref kind => (RowKind::Voxels, cav_sim::paths::words(kind.name()).to_lowercase()),
+            ref kind => (RowKind::Voxels, Cow::Owned(cav_sim::paths::words(kind.name()).to_lowercase())),
         },
     }
 }
@@ -421,7 +423,10 @@ fn row(
     let trailing =
         Rect::from_min_max(pos2(rect.right() - 2.0 * theme::HIT - theme::GRID, rect.top()), rect.max);
     let renamed = shell.renaming.as_ref().is_some_and(|(t, _)| row_target(id) == Some(*t))
-        || shell.renaming_folder.as_ref().is_some_and(|(f, _)| folder_id(f) == id);
+        || shell
+            .renaming_folder
+            .as_ref()
+            .is_some_and(|(f, _)| id.strip_prefix("tree/folder/") == Some(f.as_str()));
     if !renamed {
         // The name stops short of the row's buttons.
         let clip = Rect::from_min_max(rect.min, pos2(trailing.left(), rect.bottom()));
@@ -626,14 +631,17 @@ fn item(
             egui::Id::unique(("dot", label)),
             Sense::hover(),
         );
-        let _ = hit.on_hover_text(format!("{label}: {}", dot.words()));
+        let _ = hit.on_hover_ui(|ui| {
+            ui.label(format!("{label}: {}", dot.words()));
+        });
         if let Target::Tower(n) = target {
             shell.layout.dots.push((n - 1, dot));
         }
     }
     if let Target::Body(n) = target {
         // The eye (the view's `hide`) and the lock (UI state): shown on hover, or when set.
-        let hidden = shell.engine.view(0).hidden.iter().any(|l| l == label);
+        let hidden_list = &shell.engine.view(0).hidden;
+        let hidden = !hidden_list.is_empty() && hidden_list.iter().any(|l| l == label);
         let locked = shell.locked.contains(label);
         let (eye, lock) = eye_and_lock(trailing);
         let eye_hit = ui.interact(eye, egui::Id::unique(("eye", n)), Sense::click());
@@ -666,8 +674,8 @@ fn item(
     }
     // A click selects, and a click on what is selected keeps it so (Unity, Godot, Blender: S19's
     // review, UX); Ctrl+click toggles it.
-    let toggle = ui.input(|i| i.modifiers.command);
     if response.clicked() && !on_control {
+        let toggle = ui.input(|i| i.modifiers.command);
         let target = if selected && toggle { None } else { Some(target) };
         shell.tree_focus = None;
         shell.world_pick = None;
@@ -923,7 +931,12 @@ fn folder_row(
         FolderGroup::Array => Vec::new(),
     };
     if !under.is_empty() {
-        let hidden = under.iter().filter(|l| shell.engine.view(0).hidden.iter().any(|h| h == *l)).count();
+        let hidden_list = &shell.engine.view(0).hidden;
+        let hidden = if hidden_list.is_empty() {
+            0
+        } else {
+            under.iter().filter(|l| hidden_list.iter().any(|h| h == *l)).count()
+        };
         let locked = under.iter().filter(|l| shell.locked.contains(**l)).count();
         let state = match hidden {
             0 => Eye::Shown,

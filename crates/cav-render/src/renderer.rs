@@ -1626,8 +1626,7 @@ impl Renderer {
         {
             override_post
         } else {
-            let world_view = crate::look::with_scene_look(frame.view, frame.scene);
-            match crate::look::ResolvedLook::of(&world_view).post {
+            match crate::look::ResolvedLook::of_pane(frame.view, frame.scene).post {
                 Some(spec) => crate::hdr::HdrPost::from_spec(spec)?,
                 None => crate::hdr::HdrPost::OFF,
             }

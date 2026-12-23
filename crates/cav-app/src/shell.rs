@@ -506,6 +506,14 @@ pub struct Shell {
     leaves_cache: Option<(u64, LeavesCache)>,
     /// Lazy `(warnings, errors)` log count cache keyed by `(log.total(), log.len())`.
     problem_counts_cache: Option<((u64, usize), (usize, usize))>,
+    /// Lazy `cav_render::decimation(spec)` cache keyed by `engine.spec_rev()`.
+    decimation_cache: Option<(u64, Vec<String>)>,
+    /// Lazy `taken_a_tower` cadence min/max cache keyed by `engine.spec_rev()`.
+    taken_a_tower_cache: Option<(u64, Option<(usize, usize)>)>,
+    /// Cached widest width of `transport::SPEEDS` labels keyed by `pixels_per_point.to_bits()`.
+    pub(crate) speed_widest_cache: Option<(u32, f32)>,
+    /// Lazy footer toast/status-line cache keyed by `(log.total(), log.len(), engine.generation())`.
+    pub(crate) footer_log_cache: Option<((u64, usize, u64), crate::panels::FooterBanner)>,
     /// The path whose editor is being dragged, once a step of the drag has been applied: the
     /// next step continues that edit.
     pub(crate) editing: Option<String>,
@@ -769,6 +777,10 @@ impl Shell {
             baseline_value_cache: None,
             leaves_cache: None,
             problem_counts_cache: None,
+            decimation_cache: None,
+            taken_a_tower_cache: None,
+            speed_widest_cache: None,
+            footer_log_cache: None,
             editing: None,
             typing: None,
             render_notes: Vec::new(),
@@ -1311,6 +1323,9 @@ impl Shell {
 
     /// Every adjustment the keys asked of `id` this frame: `(axis, steps, ctrl, repeat)`.
     pub(crate) fn take_adjust(&mut self, id: &str) -> Vec<(usize, f64, bool, bool)> {
+        if self.pending.is_empty() {
+            return Vec::new();
+        }
         let mut out = Vec::new();
         while let Some((effect, repeat)) = self.take(|e| matches!(e, Effect::Adjust { id: i, .. } if i == id))
         {
@@ -1343,7 +1358,14 @@ impl Shell {
         self.take(wanted)
     }
 
+    pub(crate) const fn has_pending_effects(&self) -> bool {
+        !self.pending.is_empty()
+    }
+
     fn take(&mut self, wanted: impl Fn(&Effect) -> bool) -> Option<(Effect, bool)> {
+        if self.pending.is_empty() {
+            return None;
+        }
         let at = self.pending.iter().position(|(e, _)| wanted(e))?;
         Some(self.pending.remove(at))
     }
@@ -2722,6 +2744,34 @@ impl Shell {
         counts
     }
 
+    /// Cached `cav_render::decimation(engine.spec())` keyed by `engine.spec_rev()`.
+    pub(crate) fn cached_decimation(&mut self) -> &[String] {
+        let rev = self.engine.spec_rev();
+        if self.decimation_cache.as_ref().is_none_or(|(cached_rev, _)| *cached_rev != rev) {
+            let notes = cav_render::decimation(self.engine.spec());
+            self.decimation_cache = Some((rev, notes));
+        }
+        &self.decimation_cache.as_ref().expect("set above").1
+    }
+
+    /// Cached fewest and most shots any tower takes, keyed by `engine.spec_rev()`.
+    pub(crate) fn cached_taken_a_tower(&mut self) -> Option<(usize, usize)> {
+        let rev = self.engine.spec_rev();
+        if let Some((cached_rev, val)) = self.taken_a_tower_cache
+            && cached_rev == rev
+        {
+            return val;
+        }
+        let val = match self.engine.query(&cav_engine::Query::Cadence) {
+            Ok(cav_engine::Reply::Cadence(cadence)) => {
+                cadence.kept.iter().min().copied().zip(cadence.kept.iter().max().copied())
+            }
+            _ => None,
+        };
+        self.taken_a_tower_cache = Some((rev, val));
+        val
+    }
+
     /// The tree's locks kept with their bodies (S19's review, minor 7): a lock follows its body
     /// through a rename, and a newly loaded scene starts with none, so no lock passes to another
     /// scene's body of the same name. Run at the start of every frame, against the bodies' names
@@ -2767,7 +2817,7 @@ impl Shell {
         // The keys walk what the last frame registered and laid out (F frames the active pane as
         // it was last drawn: S18's review, U5, found it framing for no pane at all); this frame
         // registers and lays out anew as it draws.
-        self.building = FocusTree::new(&crate::actions::table().big_scopes());
+        self.building.reset(&crate::actions::table().big_scopes());
         self.keys(&ctx);
         self.layout.reset_for(ui.max_rect());
         // The window's title says the scene and whether it has unsaved edits.
@@ -2842,7 +2892,7 @@ impl Shell {
         // a layout's unfolding, once a frame has drawn what it opens.
         self.pending.clear();
         self.unfold.clear();
-        self.tree = std::mem::take(&mut self.building);
+        std::mem::swap(&mut self.tree, &mut self.building);
         if let Some(id) = self.pending_focus.take() {
             if self.tree.node(&id).is_some() {
                 let tree = self.tree.clone();

@@ -80,11 +80,10 @@ pub struct ResolvedLook {
 }
 
 impl ResolvedLook {
-    /// The look `view` is drawn in.
+    /// Resolves a pane's look directly from `style` and `look` without cloning `ViewSpec`.
     #[must_use]
-    pub fn of(view: &ViewSpec) -> Self {
-        let key_light = view.style == DrawStyle::Shaded;
-        let look = view.look.unwrap_or_default();
+    pub fn of_style_and_look(style: DrawStyle, look: cav_sim::look::LookSpec) -> Self {
+        let key_light = style == DrawStyle::Shaded;
         let emissive_quality =
             if key_light { look.effective_emissive_quality() } else { EmissiveQuality::Off };
         let active = key_light && !look.is_data_layers();
@@ -138,6 +137,18 @@ impl ResolvedLook {
             sky_spec,
         }
     }
+
+    /// The look `view` is drawn in.
+    #[must_use]
+    pub fn of(view: &ViewSpec) -> Self {
+        Self::of_style_and_look(view.style, view.look.unwrap_or_default())
+    }
+
+    /// The look a pane showing `view` in `scene` is drawn in, without cloning `ViewSpec`.
+    #[must_use]
+    pub fn of_pane(view: &ViewSpec, scene: &SceneSpec) -> Self {
+        Self::of_style_and_look(view.style, view.look.unwrap_or(scene.look))
+    }
 }
 
 /// `view`, with the look it is drawn in written into it: its own, else the scene's. Borrowed
@@ -165,8 +176,8 @@ pub fn world_colour_map(view: &ViewSpec) -> bool {
 /// without a world and a data look show none.
 #[must_use]
 pub fn badge(view: &ViewSpec, scene: &SceneSpec, world_drawn: bool) -> Option<String> {
-    let resolved = with_scene_look(view, scene);
-    let r = ResolvedLook::of(&resolved);
+    let look = view.look.unwrap_or(scene.look);
+    let r = ResolvedLook::of_style_and_look(view.style, look);
     let post_on = r.post.is_some_and(|p| p.is_active());
     if !world_drawn
         || !(r.emitter_light
@@ -183,15 +194,14 @@ pub fn badge(view: &ViewSpec, scene: &SceneSpec, world_drawn: bool) -> Option<St
     {
         return None;
     }
-    resolved.look.unwrap_or_default().badge(world_colour_map(view))
+    look.badge(world_colour_map(view))
 }
 
 /// The `weather:` badge for a pane (`"weather: fog, 500 m"`), shown on shaded beauty panes when
 /// weather is configured (`TASK-S21-38`), and `None` in the data look or non-`Shaded` styles.
 #[must_use]
 pub fn weather_badge(view: &ViewSpec, scene: &SceneSpec) -> Option<String> {
-    let resolved = with_scene_look(view, scene);
-    ResolvedLook::of(&resolved).weather.map(|w| w.badge())
+    ResolvedLook::of_pane(view, scene).weather.map(|w| w.badge())
 }
 
 /// The `post:` badge for a pane (`"post: bloom 0.03, exposure +0.0 EV, quality standard"`),
@@ -199,15 +209,13 @@ pub fn weather_badge(view: &ViewSpec, scene: &SceneSpec) -> Option<String> {
 /// `docs/research/bloom-and-post.md` §4.1), regardless of whether a colour map is shown.
 #[must_use]
 pub fn post_badge(view: &ViewSpec, scene: &SceneSpec) -> Option<String> {
-    let resolved = with_scene_look(view, scene);
-    ResolvedLook::of(&resolved).post.and_then(|p| p.badge())
+    ResolvedLook::of_pane(view, scene).post.and_then(|p| p.badge())
 }
 
 /// [`post_badge`] with reached cap notes (`"post: ...; capped (frame time)"`).
 #[must_use]
 pub fn post_badge_with_caps(view: &ViewSpec, scene: &SceneSpec, caps: &[&str]) -> Option<String> {
-    let resolved = with_scene_look(view, scene);
-    ResolvedLook::of(&resolved).post.and_then(|p| p.badge_with_caps(caps))
+    ResolvedLook::of_pane(view, scene).post.and_then(|p| p.badge_with_caps(caps))
 }
 
 #[cfg(test)]
