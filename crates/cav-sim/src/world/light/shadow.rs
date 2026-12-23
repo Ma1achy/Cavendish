@@ -100,6 +100,8 @@ pub struct BlockGrid {
     dirty_macro_z: u64,
     /// Bitmask over `mz in 0..64` of macro Z-slabs needing OR-reduction from `words`.
     macro_recompute_z: u64,
+    /// Per-`(mz, my)` bitmask over `wx in 0..8` (`32`-block X-word) needing macro OR-reduction.
+    macro_recompute_wx: [[u8; 64]; 64],
     /// The planted fault of the controls: 0 none; 1 a march that steps one axis of a tie at a
     /// time (and so meets the block that only touches the ray at an edge).
     fault: u32,
@@ -122,6 +124,7 @@ impl BlockGrid {
             dirty_z: [0; 4],
             dirty_macro_z: 0,
             macro_recompute_z: 0,
+            macro_recompute_wx: [[0; 64]; 64],
             fault: 0,
         }
     }
@@ -137,6 +140,7 @@ impl BlockGrid {
         self.dirty_z = [u64::MAX; 4];
         self.dirty_macro_z = u64::MAX;
         self.macro_recompute_z = u64::MAX;
+        self.macro_recompute_wx = [[0xFF; 64]; 64];
     }
 
     /// Clears the dirty Z-slice and macro Z-slab bitmasks after uploading changes to the GPU.
@@ -156,10 +160,18 @@ impl BlockGrid {
             let mz = self.macro_recompute_z.trailing_zeros() as usize;
             self.macro_recompute_z &= self.macro_recompute_z - 1;
             let mut slab_changed = false;
-            for my in 0..(MACRO_WINDOW as usize) {
+            let rows = &mut self.macro_recompute_wx[mz];
+            for (my, wx_slot) in rows.iter_mut().enumerate() {
+                let mut wx_mask = *wx_slot;
+                if wx_mask == 0 {
+                    continue;
+                }
+                *wx_slot = 0;
                 let y0 = my * 4;
-                let mut row_w = [0u32; WORDS_PER_MACRO_ROW];
-                for wx in 0..WORDS_PER_FINE_ROW {
+                let m_base = mz * WORDS_PER_MACRO_SLAB + my * WORDS_PER_MACRO_ROW;
+                while wx_mask != 0 {
+                    let wx = wx_mask.trailing_zeros() as usize;
+                    wx_mask &= wx_mask - 1;
                     let mut acc = 0u32;
                     for dz in 0..4usize {
                         let z_base = (mz * 4 + dz) * WORDS_PER_FINE_SLICE + wx;
@@ -167,15 +179,13 @@ impl BlockGrid {
                             acc |= self.words[z_base + (y0 + dy) * WORDS_PER_FINE_ROW];
                         }
                     }
-                    if acc != 0 {
-                        let byte = u32::from(collapse_4_bits_to_byte(acc));
-                        row_w[wx >> 2] |= byte << ((wx & 3) * 8);
-                    }
-                }
-                let m_base = mz * WORDS_PER_MACRO_SLAB + my * WORDS_PER_MACRO_ROW;
-                for (i, &w) in row_w.iter().enumerate() {
-                    if self.macro_words[m_base + i] != w {
-                        self.macro_words[m_base + i] = w;
+                    let byte = if acc != 0 { u32::from(collapse_4_bits_to_byte(acc)) } else { 0 };
+                    let shift = (wx & 3) * 8;
+                    let m_idx = m_base + (wx >> 2);
+                    let old_w = self.macro_words[m_idx];
+                    let new_w = (old_w & !(0xFFu32 << shift)) | (byte << shift);
+                    if new_w != old_w {
+                        self.macro_words[m_idx] = new_w;
                         slab_changed = true;
                     }
                 }
@@ -264,6 +274,7 @@ impl BlockGrid {
                 }
             } else {
                 self.macro_recompute_z |= 1u64 << mz;
+                self.macro_recompute_wx[mz][y >> 2] |= 1u8 << (x >> 5);
             }
         }
     }
@@ -359,10 +370,11 @@ impl BlockGrid {
         let y_contiguous = y0 + len_y_us <= WINDOW as usize;
         if n_ops == 1 {
             let (w, m) = ops[0];
+            let wx_bit = 1u8 << w;
             for dz in 0..len_z {
                 let z = ((lo[2] + dz) & mask_i64) as usize;
                 let z_base = (z * (WINDOW as usize)) * words_per_row + w;
-                let mut z_changed = false;
+                let mut my_mask = 0u64;
                 if y_contiguous {
                     for y in y0..y0 + len_y_us {
                         let idx = z_base + y * words_per_row;
@@ -370,7 +382,7 @@ impl BlockGrid {
                         let new = if SOLID { old | m } else { old & m };
                         if new != old {
                             self.words[idx] = new;
-                            z_changed = true;
+                            my_mask |= 1u64 << (y >> 2);
                         }
                     }
                 } else {
@@ -381,13 +393,21 @@ impl BlockGrid {
                         let new = if SOLID { old | m } else { old & m };
                         if new != old {
                             self.words[idx] = new;
-                            z_changed = true;
+                            my_mask |= 1u64 << (y >> 2);
                         }
                     }
                 }
-                if z_changed {
+                if my_mask != 0 {
                     self.dirty_z[z >> 6] |= 1u64 << (z & 63);
-                    self.macro_recompute_z |= 1u64 << (z >> 2);
+                    let mz = z >> 2;
+                    self.macro_recompute_z |= 1u64 << mz;
+                    let row_wx = &mut self.macro_recompute_wx[mz];
+                    let mut dirty_my = my_mask;
+                    while dirty_my != 0 {
+                        let my = dirty_my.trailing_zeros() as usize;
+                        dirty_my &= dirty_my - 1;
+                        row_wx[my] |= wx_bit;
+                    }
                 }
             }
             return;
@@ -395,39 +415,50 @@ impl BlockGrid {
         let ops_slice = &ops[..n_ops];
         for dz in 0..len_z {
             let z = ((lo[2] + dz) & mask_i64) as usize;
+            let mz = z >> 2;
             let z_base = (z * (WINDOW as usize)) * words_per_row;
             let mut z_changed = false;
             if y_contiguous {
                 for y in y0..y0 + len_y_us {
                     let row_base = z_base + y * words_per_row;
+                    let mut row_wx = 0u8;
                     for &(w, m) in ops_slice {
                         let idx = row_base + w;
                         let old = self.words[idx];
                         let new = if SOLID { old | m } else { old & m };
                         if new != old {
                             self.words[idx] = new;
-                            z_changed = true;
+                            row_wx |= 1u8 << w;
                         }
+                    }
+                    if row_wx != 0 {
+                        self.macro_recompute_wx[mz][y >> 2] |= row_wx;
+                        z_changed = true;
                     }
                 }
             } else {
                 for dy in 0..len_y {
                     let y = ((lo[1] + dy) & mask_i64) as usize;
                     let row_base = z_base + y * words_per_row;
+                    let mut row_wx = 0u8;
                     for &(w, m) in ops_slice {
                         let idx = row_base + w;
                         let old = self.words[idx];
                         let new = if SOLID { old | m } else { old & m };
                         if new != old {
                             self.words[idx] = new;
-                            z_changed = true;
+                            row_wx |= 1u8 << w;
                         }
+                    }
+                    if row_wx != 0 {
+                        self.macro_recompute_wx[mz][y >> 2] |= row_wx;
+                        z_changed = true;
                     }
                 }
             }
             if z_changed {
                 self.dirty_z[z >> 6] |= 1u64 << (z & 63);
-                self.macro_recompute_z |= 1u64 << (z >> 2);
+                self.macro_recompute_z |= 1u64 << mz;
             }
         }
     }

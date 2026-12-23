@@ -125,6 +125,10 @@ pub struct ShadowWindows {
     /// Whether the GPU occupancy buffer for `level` may contain stale non-zero bits from before
     /// `resident[level]` was reset to `None`.
     full_dirty: [bool; LEVELS],
+    /// Disjoint or recently modified block boxes per level since the last [`Self::clean`].
+    touched_boxes: [Vec<Box3>; LEVELS],
+    /// True when `touched_boxes[level]` cannot bound all modifications (reset or unscoped edit).
+    full_scan: [bool; LEVELS],
     source: Option<VoxelSource>,
     direct_source: Option<DirectVoxelSource>,
     /// Blocks asked of the source since the last [`Self::take_asked`], for a counter.
@@ -152,6 +156,8 @@ impl ShadowWindows {
             resident: [None; LEVELS],
             dirty: [false; LEVELS],
             full_dirty: [false; LEVELS],
+            touched_boxes: Default::default(),
+            full_scan: [false; LEVELS],
             source: None,
             direct_source: None,
             asked: 0,
@@ -170,6 +176,10 @@ impl ShadowWindows {
         }
         self.dirty = [true; LEVELS];
         self.full_dirty = [true; LEVELS];
+        for b in &mut self.touched_boxes {
+            b.clear();
+        }
+        self.full_scan = [true; LEVELS];
     }
 
     /// Whether shadows are on (there is a source).
@@ -205,6 +215,10 @@ impl ShadowWindows {
         }
         self.dirty = [on; LEVELS];
         self.full_dirty = [true; LEVELS];
+        for b in &mut self.touched_boxes {
+            b.clear();
+        }
+        self.full_scan = [on; LEVELS];
     }
 
     /// Synchronises `level`'s `256^3` block window directly to `want`, calling `fill` with the
@@ -233,9 +247,15 @@ impl ShadowWindows {
             }
         };
         let grid = &mut self.grids[level];
-        if fresh && self.full_dirty[level] {
-            grid.mark_all_z_dirty();
-            self.full_dirty[level] = false;
+        if fresh {
+            if self.full_dirty[level] {
+                grid.mark_all_z_dirty();
+                self.full_dirty[level] = false;
+            }
+            self.full_scan[level] = true;
+            self.touched_boxes[level].clear();
+        } else if !self.full_scan[level] {
+            self.touched_boxes[level].extend_from_slice(&entering);
         }
         for e in &entering {
             if !fresh {
@@ -259,7 +279,26 @@ impl ShadowWindows {
     /// chunk/brick updates inside the current window).
     pub fn grid_mut_dirty(&mut self, level: usize) -> &mut BlockGrid {
         self.dirty[level] = true;
+        self.full_scan[level] = true;
+        self.touched_boxes[level].clear();
         &mut self.grids[level]
+    }
+
+    /// Mutable access to `level`'s [`BlockGrid`] scoped to `region` (in `level` block coords),
+    /// enabling bounded delta-patch uploads without scanning the entire window.
+    pub fn grid_mut_dirty_box(&mut self, level: usize, region: Box3) -> &mut BlockGrid {
+        self.dirty[level] = true;
+        if !self.full_scan[level] {
+            self.touched_boxes[level].push(region);
+        }
+        &mut self.grids[level]
+    }
+
+    /// Modified block boxes of `level` since the last [`Self::clean`], or `None` when a full scan
+    /// is required.
+    #[must_use]
+    pub fn touched_boxes(&self, level: usize) -> Option<&[Box3]> {
+        if self.full_scan[level] { None } else { Some(&self.touched_boxes[level]) }
     }
 
     /// Makes `level`'s window hold the blocks its rays may meet for a clipmap box `cells`: the
@@ -291,9 +330,15 @@ impl ShadowWindows {
             }
         };
         let grid = &mut self.grids[level];
-        if fresh && self.full_dirty[level] {
-            grid.mark_all_z_dirty();
-            self.full_dirty[level] = false;
+        if fresh {
+            if self.full_dirty[level] {
+                grid.mark_all_z_dirty();
+                self.full_dirty[level] = false;
+            }
+            self.full_scan[level] = true;
+            self.touched_boxes[level].clear();
+        } else if !self.full_scan[level] {
+            self.touched_boxes[level].extend_from_slice(&entering);
         }
         for e in entering {
             if !fresh {
@@ -346,6 +391,8 @@ impl ShadowWindows {
     /// Marks `level`'s words uploaded.
     pub fn clean(&mut self, level: usize) {
         self.dirty[level] = false;
+        self.full_scan[level] = false;
+        self.touched_boxes[level].clear();
         self.grids[level].clear_dirty_z();
     }
 

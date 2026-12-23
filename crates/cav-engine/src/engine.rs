@@ -2200,11 +2200,14 @@ impl Engine {
         }
         // A cut that learnt a node's error wants other chunks and bricks (and draws other nodes).
         let cut_dirty = self.world.take_cut_dirty();
+        let arrived = self.forward.poll();
+        let will_refresh_lods = self.lods.stale(self.forward.world_view().as_ref());
         if cut_dirty {
-            self.sync_lods_cuts();
+            if !will_refresh_lods {
+                self.sync_lods_cuts();
+            }
             self.generation += 1;
         }
-        let arrived = self.forward.poll();
         let compared = self.compare.as_mut().is_some_and(|(_, forward)| forward.poll().0);
         if compared {
             self.generation += 1;
@@ -2398,9 +2401,10 @@ impl Engine {
     /// without re-running `self.world.refresh_with_rev` (used after `world.step` advances cuts).
     fn sync_lods_cuts(&mut self) {
         let world = &self.world;
-        self.lods.set_cuts_stamped(
+        self.lods.set_cuts_stamped_in_place(
             |pane| world.cut_stamp(pane),
-            |pane| (world.cut_list(pane).map(<[_]>::to_vec), world.cut_handover(pane)),
+            |pane, prev| world.cut_tree_matches(pane, prev),
+            |pane, dst_cut, dst_handover| world.sync_cut_handover_into(pane, dst_cut, dst_handover),
         );
     }
 

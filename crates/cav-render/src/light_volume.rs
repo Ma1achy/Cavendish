@@ -657,8 +657,8 @@ fn update_shadow_windows_boxes_impl(
         if coalesce {
             level_boxes = coalesce_overlapping_boxes(std::mem::take(&mut level_boxes));
         }
-        let grid = windows.grid_mut_dirty(k);
         for &b in &level_boxes {
+            let grid = windows.grid_mut_dirty_box(k, b);
             grid.clear_box(b.lo, b.hi);
             fill_block_box(block_shift, b, grid);
         }
@@ -982,6 +982,25 @@ pub fn stack_depth(flat: &FlatLight) -> usize {
         .unwrap_or(0)
 }
 
+pub(crate) const OCC_PATCH_WGSL: &str = r#"
+@group(0) @binding(0) var<storage, read> patches: array<vec2<u32>>;
+@group(0) @binding(1) var<storage, read_write> occ: array<u32>;
+@group(0) @binding(2) var<uniform> range: vec4<u32>;
+
+@compute @workgroup_size(64)
+fn cs_patch(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let i = gid.x;
+    if i >= range.y {
+        return;
+    }
+    let p = patches[range.x + i];
+    occ[p.x] = p.y;
+}
+"#;
+
+const MAX_OCC_PATCH_PAIRS: usize = 65_536;
+const OCC_PATCH_UNIFORM_STRIDE: u64 = 256;
+
 /// Shared compute pipelines and bind group layouts for [`LightVolume`] so scene switches reuse
 /// compiled `light_volume.wgsl` and `light_fade.wgsl` pipelines without shader recompilation.
 #[derive(Clone)]
@@ -991,6 +1010,8 @@ pub struct LightVolumePipelines {
     fetch_layout: wgpu::BindGroupLayout,
     fade_pipeline: wgpu::ComputePipeline,
     fade_layout: wgpu::BindGroupLayout,
+    occ_patch_pipeline: wgpu::ComputePipeline,
+    occ_patch_layout: wgpu::BindGroupLayout,
 }
 
 impl LightVolumePipelines {
@@ -1095,7 +1116,66 @@ impl LightVolumePipelines {
             compilation_options: wgpu::PipelineCompilationOptions::default(),
             cache: None,
         });
-        Self { pipeline, layout, fetch_layout, fade_pipeline, fade_layout }
+        let occ_patch_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("light occ patch"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Storage { read_only: true },
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Storage { read_only: false },
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 2,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: true,
+                        min_binding_size: wgpu::BufferSize::new(16),
+                    },
+                    count: None,
+                },
+            ],
+        });
+        let occ_patch_module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("light occ patch"),
+            source: wgpu::ShaderSource::Wgsl(OCC_PATCH_WGSL.into()),
+        });
+        let occ_patch_pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            label: Some("light occ patch"),
+            layout: Some(&device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some("light occ patch"),
+                bind_group_layouts: &[Some(&occ_patch_layout)],
+                immediate_size: 0,
+            })),
+            module: &occ_patch_module,
+            entry_point: Some("cs_patch"),
+            compilation_options: wgpu::PipelineCompilationOptions::default(),
+            cache: None,
+        });
+        Self {
+            pipeline,
+            layout,
+            fetch_layout,
+            fade_pipeline,
+            fade_layout,
+            occ_patch_pipeline,
+            occ_patch_layout,
+        }
     }
 }
 
@@ -1110,6 +1190,12 @@ pub struct LightVolume {
     solid_bits: [Vec<u32>; LEVELS],
     /// The windows of occupancy bits the shadow rays march through, and their GPU buffers.
     occ: [TrackedBuffer; LEVELS],
+    occ_uploaded: Option<[Vec<u32>; LEVELS]>,
+    occ_patch_count_buf: Option<TrackedBuffer>,
+    occ_patch_buf: Option<TrackedBuffer>,
+    occ_patch_cap_pairs: usize,
+    occ_patch_groups: Option<[wgpu::BindGroup; LEVELS]>,
+    pending_occ_patches: Vec<u32>,
     windows: ShadowWindows,
     cap: RayCap,
     stats: StatsReadback,
@@ -1236,6 +1322,12 @@ impl LightVolume {
             solid,
             solid_bits: std::array::from_fn(|_| vec![0; words]),
             occ,
+            occ_uploaded: None,
+            occ_patch_count_buf: None,
+            occ_patch_buf: None,
+            occ_patch_cap_pairs: 0,
+            occ_patch_groups: None,
+            pending_occ_patches: Vec::new(),
             windows: ShadowWindows::new(),
             cap: RayCap::new(None),
             stats,
@@ -1949,9 +2041,14 @@ impl LightVolume {
         if shadows {
             const Z_SLICE_WORDS: usize = (WINDOW as usize) * (WINDOW as usize / 32);
             const Z_SLICE_BYTES: u64 = (Z_SLICE_WORDS * size_of::<u32>()) as u64;
+            const WORDS_PER_ROW: usize = WINDOW as usize / 32;
             const MACRO_Z_SLICE_WORDS: usize = (MACRO_WINDOW as usize) * (MACRO_WINDOW as usize / 32);
             const MACRO_Z_SLICE_BYTES: u64 = (MACRO_Z_SLICE_WORDS * size_of::<u32>()) as u64;
             const MACRO_BYTE_BASE: u64 = (WINDOW_WORDS * size_of::<u32>()) as u64;
+            let occ_uploaded =
+                self.occ_uploaded.get_or_insert_with(|| std::array::from_fn(|_| vec![0u32; OCC_TOTAL_WORDS]));
+            self.pending_occ_patches.clear();
+            let mut level_patch_ranges = [(0u32, 0u32); LEVELS];
             for (k, &t) in touched.iter().enumerate().filter(|(_, t)| **t) {
                 debug_assert!(t);
                 let cells = self.clipmap.resident(k).unwrap_or_else(|| {
@@ -1968,65 +2065,268 @@ impl LightVolume {
                 self.windows.sync(k, &cells);
                 if self.windows.is_dirty(k) {
                     let dirty_z = self.windows.dirty_z(k);
+                    let (_, dirty_mz) = self.windows.sync_macro(k);
+                    let macro_words = self.windows.grid(k).macro_words();
                     let words = self.windows.words(k);
+                    let uploaded_occ = &mut occ_uploaded[k];
                     if dirty_z == [u64::MAX; 4] {
                         tracked::write_buffer(gpu, &self.occ[k], 0, bytemuck::cast_slice(words));
-                        self.uploads += 1;
-                    } else if dirty_z != [0; 4] {
-                        let mut z = 0usize;
-                        let win_z = WINDOW as usize;
-                        while z < win_z {
-                            let bit = (dirty_z[z >> 6] >> (z & 63)) & 1;
-                            if bit == 0 {
-                                z += 1;
-                                continue;
-                            }
-                            let z0 = z;
-                            while z < win_z && ((dirty_z[z >> 6] >> (z & 63)) & 1) == 1 {
-                                z += 1;
-                            }
-                            let w0 = z0 * Z_SLICE_WORDS;
-                            let w1 = z * Z_SLICE_WORDS;
-                            tracked::write_buffer(
-                                gpu,
-                                &self.occ[k],
-                                z0 as u64 * Z_SLICE_BYTES,
-                                bytemuck::cast_slice(&words[w0..w1]),
-                            );
-                        }
-                        self.uploads += 1;
-                    }
-                    let (macro_words, dirty_mz) = self.windows.sync_macro(k);
-                    if dirty_mz == u64::MAX {
+                        uploaded_occ[..WINDOW_WORDS].copy_from_slice(words);
                         tracked::write_buffer(
                             gpu,
                             &self.occ[k],
                             MACRO_BYTE_BASE,
                             bytemuck::cast_slice(macro_words),
                         );
-                    } else if dirty_mz != 0 {
-                        let mut mz = 0usize;
-                        let macro_z = MACRO_WINDOW as usize;
-                        while mz < macro_z {
-                            if ((dirty_mz >> mz) & 1) == 0 {
-                                mz += 1;
-                                continue;
+                        uploaded_occ[WINDOW_WORDS..].copy_from_slice(macro_words);
+                        self.uploads += 1;
+                    } else {
+                        let level_patch_start = self.pending_occ_patches.len();
+                        let mut z_min = WINDOW as usize;
+                        let mut z_max = 0usize;
+                        for (wi, &w_mask) in dirty_z.iter().enumerate() {
+                            let mut bits = w_mask;
+                            while bits != 0 {
+                                let b = bits.trailing_zeros() as usize;
+                                bits &= bits - 1;
+                                let z = wi * 64 + b;
+                                z_min = z_min.min(z);
+                                z_max = z_max.max(z + 1);
                             }
-                            let mz0 = mz;
-                            while mz < macro_z && ((dirty_mz >> mz) & 1) == 1 {
-                                mz += 1;
-                            }
-                            let w0 = mz0 * MACRO_Z_SLICE_WORDS;
-                            let w1 = mz * MACRO_Z_SLICE_WORDS;
-                            tracked::write_buffer(
-                                gpu,
-                                &self.occ[k],
-                                MACRO_BYTE_BASE + mz0 as u64 * MACRO_Z_SLICE_BYTES,
-                                bytemuck::cast_slice(&macro_words[w0..w1]),
-                            );
                         }
+                        let mut overflowed = false;
+                        let use_touched_boxes = self.windows.touched_boxes(k).is_some_and(|boxes| {
+                            !boxes.is_empty()
+                                && boxes.iter().map(Box3::cells).sum::<u64>() < (WINDOW_WORDS as u64 * 16)
+                        });
+                        if use_touched_boxes {
+                            let boxes = self.windows.touched_boxes(k).expect("checked above");
+                            let mask_i64 = i64::from(WINDOW - 1);
+                            let w_i64 = i64::from(WINDOW);
+                            'outer_boxes: for e in boxes {
+                                if (0..3).any(|a| e.hi[a] <= e.lo[a]) {
+                                    continue;
+                                }
+                                let len_x = (e.hi[0] - e.lo[0]).min(w_i64) as usize;
+                                let len_y = (e.hi[1] - e.lo[1]).min(w_i64);
+                                let len_z = (e.hi[2] - e.lo[2]).min(w_i64);
+                                let x0 = (e.lo[0] & mask_i64) as usize;
+                                let mut x_wspans = [(0usize, 0usize); 2];
+                                let n_wspans = if x0 + len_x <= WINDOW as usize {
+                                    x_wspans[0] = (x0 / 32, (x0 + len_x - 1) / 32);
+                                    1
+                                } else {
+                                    x_wspans[0] = (x0 / 32, WORDS_PER_ROW - 1);
+                                    x_wspans[1] = (0, (x0 + len_x - WINDOW as usize - 1) / 32);
+                                    2
+                                };
+                                for dz in 0..len_z {
+                                    let z = ((e.lo[2] + dz) & mask_i64) as usize;
+                                    if (dirty_z[z >> 6] >> (z & 63)) & 1 == 0 {
+                                        continue;
+                                    }
+                                    let z_off = z * Z_SLICE_WORDS;
+                                    for dy in 0..len_y {
+                                        let y = ((e.lo[1] + dy) & mask_i64) as usize;
+                                        let row_base = z_off + y * WORDS_PER_ROW;
+                                        for &(w0, w1) in &x_wspans[..n_wspans] {
+                                            for w in w0..=w1 {
+                                                let word_idx = row_base + w;
+                                                let s_val = words[word_idx];
+                                                let d_val = &mut uploaded_occ[word_idx];
+                                                if s_val != *d_val {
+                                                    if (self.pending_occ_patches.len() / 2)
+                                                        >= MAX_OCC_PATCH_PAIRS
+                                                    {
+                                                        overflowed = true;
+                                                        break 'outer_boxes;
+                                                    }
+                                                    *d_val = s_val;
+                                                    self.pending_occ_patches.push(word_idx as u32);
+                                                    self.pending_occ_patches.push(s_val);
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        } else if dirty_z != [0; 4] {
+                            'outer_slices: for (wi, &w_mask) in dirty_z.iter().enumerate() {
+                                let mut bits = w_mask;
+                                while bits != 0 {
+                                    let b = bits.trailing_zeros() as usize;
+                                    bits &= bits - 1;
+                                    let z = wi * 64 + b;
+                                    let z_off = z * Z_SLICE_WORDS;
+                                    let src = &words[z_off..z_off + Z_SLICE_WORDS];
+                                    let dst = &mut uploaded_occ[z_off..z_off + Z_SLICE_WORDS];
+                                    for (idx, (&s_val, d_val)) in src.iter().zip(dst.iter_mut()).enumerate() {
+                                        if s_val != *d_val {
+                                            if (self.pending_occ_patches.len() / 2) >= MAX_OCC_PATCH_PAIRS {
+                                                overflowed = true;
+                                                break 'outer_slices;
+                                            }
+                                            *d_val = s_val;
+                                            self.pending_occ_patches.push((z_off + idx) as u32);
+                                            self.pending_occ_patches.push(s_val);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        if overflowed && z_min < z_max {
+                            self.pending_occ_patches.truncate(level_patch_start);
+                            let mut z = z_min;
+                            while z < z_max {
+                                if ((dirty_z[z >> 6] >> (z & 63)) & 1) == 0 {
+                                    z += 1;
+                                    continue;
+                                }
+                                let z0 = z;
+                                while z < z_max && ((dirty_z[z >> 6] >> (z & 63)) & 1) == 1 {
+                                    z += 1;
+                                }
+                                let w0 = z0 * Z_SLICE_WORDS;
+                                let w1 = z * Z_SLICE_WORDS;
+                                tracked::write_buffer(
+                                    gpu,
+                                    &self.occ[k],
+                                    z0 as u64 * Z_SLICE_BYTES,
+                                    bytemuck::cast_slice(&words[w0..w1]),
+                                );
+                                uploaded_occ[w0..w1].copy_from_slice(&words[w0..w1]);
+                            }
+                        }
+                        let macro_patch_start = self.pending_occ_patches.len();
+                        let mut macro_overflow = overflowed;
+                        if !macro_overflow && dirty_mz != 0 {
+                            let mut mz_bits = dirty_mz;
+                            'outer_macro: while mz_bits != 0 {
+                                let mz = mz_bits.trailing_zeros() as usize;
+                                mz_bits &= mz_bits - 1;
+                                let w0 = mz * MACRO_Z_SLICE_WORDS;
+                                let w1 = w0 + MACRO_Z_SLICE_WORDS;
+                                let m_src = &macro_words[w0..w1];
+                                let m_dst = &mut uploaded_occ[WINDOW_WORDS + w0..WINDOW_WORDS + w1];
+                                for (idx, (&ms, md)) in m_src.iter().zip(m_dst.iter_mut()).enumerate() {
+                                    if ms != *md {
+                                        if (self.pending_occ_patches.len() / 2) >= MAX_OCC_PATCH_PAIRS {
+                                            macro_overflow = true;
+                                            break 'outer_macro;
+                                        }
+                                        *md = ms;
+                                        self.pending_occ_patches.push((WINDOW_WORDS + w0 + idx) as u32);
+                                        self.pending_occ_patches.push(ms);
+                                    }
+                                }
+                            }
+                        }
+                        if macro_overflow && dirty_mz != 0 {
+                            self.pending_occ_patches.truncate(macro_patch_start);
+                            let mut mz = 0usize;
+                            let macro_z = MACRO_WINDOW as usize;
+                            while mz < macro_z {
+                                if ((dirty_mz >> mz) & 1) == 0 {
+                                    mz += 1;
+                                    continue;
+                                }
+                                let mz0 = mz;
+                                while mz < macro_z && ((dirty_mz >> mz) & 1) == 1 {
+                                    mz += 1;
+                                }
+                                let w0 = mz0 * MACRO_Z_SLICE_WORDS;
+                                let w1 = mz * MACRO_Z_SLICE_WORDS;
+                                tracked::write_buffer(
+                                    gpu,
+                                    &self.occ[k],
+                                    MACRO_BYTE_BASE + mz0 as u64 * MACRO_Z_SLICE_BYTES,
+                                    bytemuck::cast_slice(&macro_words[w0..w1]),
+                                );
+                                uploaded_occ[WINDOW_WORDS + w0..WINDOW_WORDS + w1]
+                                    .copy_from_slice(&macro_words[w0..w1]);
+                            }
+                        }
+                        let pair_start = (level_patch_start / 2) as u32;
+                        let pair_end = (self.pending_occ_patches.len() / 2) as u32;
+                        level_patch_ranges[k] = (pair_start, pair_end - pair_start);
+                        self.uploads += 1;
                     }
                     self.windows.clean(k);
+                }
+            }
+            let total_pairs = self.pending_occ_patches.len() / 2;
+            if total_pairs > 0 {
+                let count_buf = self.occ_patch_count_buf.get_or_insert_with(|| {
+                    tracked::buffer(
+                        gpu,
+                        K::Globals,
+                        "light occ patch counts",
+                        OCC_PATCH_UNIFORM_STRIDE * LEVELS as u64,
+                        wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                    )
+                });
+                if total_pairs > self.occ_patch_cap_pairs || self.occ_patch_groups.is_none() {
+                    let new_cap = total_pairs.next_power_of_two().max(4096);
+                    let patch_buf = tracked::buffer(
+                        gpu,
+                        K::Other,
+                        "light occ patches",
+                        (new_cap * 8) as u64,
+                        wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+                    );
+                    let groups = std::array::from_fn(|k| {
+                        gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                            label: Some("light occ patch"),
+                            layout: &self.pipelines.occ_patch_layout,
+                            entries: &[
+                                wgpu::BindGroupEntry { binding: 0, resource: patch_buf.as_entire_binding() },
+                                wgpu::BindGroupEntry {
+                                    binding: 1,
+                                    resource: self.occ[k].as_entire_binding(),
+                                },
+                                wgpu::BindGroupEntry {
+                                    binding: 2,
+                                    resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                                        buffer: count_buf,
+                                        offset: 0,
+                                        size: wgpu::BufferSize::new(16),
+                                    }),
+                                },
+                            ],
+                        })
+                    });
+                    self.occ_patch_buf = Some(patch_buf);
+                    self.occ_patch_cap_pairs = new_cap;
+                    self.occ_patch_groups = Some(groups);
+                }
+                let patch_buf = self.occ_patch_buf.as_ref().expect("allocated above");
+                tracked::write_buffer(gpu, patch_buf, 0, bytemuck::cast_slice(&self.pending_occ_patches));
+                for (k, &(start, count)) in level_patch_ranges.iter().enumerate() {
+                    if count > 0 {
+                        let range_u = [start, count, 0, 0];
+                        tracked::write_buffer(
+                            gpu,
+                            count_buf,
+                            k as u64 * OCC_PATCH_UNIFORM_STRIDE,
+                            bytemuck::bytes_of(&range_u),
+                        );
+                    }
+                }
+                let groups = self.occ_patch_groups.as_ref().expect("allocated above");
+                let mut patch_pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                    label: Some("light occ patch"),
+                    timestamp_writes: None,
+                });
+                patch_pass.set_pipeline(&self.pipelines.occ_patch_pipeline);
+                for (k, &(_, count)) in level_patch_ranges.iter().enumerate() {
+                    if count > 0 {
+                        patch_pass.set_bind_group(
+                            0,
+                            &groups[k],
+                            &[(k as u64 * OCC_PATCH_UNIFORM_STRIDE) as u32],
+                        );
+                        patch_pass.dispatch_workgroups(count.div_ceil(64), 1, 1);
+                    }
                 }
             }
             cav_prof::count!(work, "light.shadow_blocks", self.windows.take_asked());

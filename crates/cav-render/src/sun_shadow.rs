@@ -242,6 +242,7 @@ pub struct SunShadowWindows {
     stamp_cache: FastHashMap<(usize, u32), ChunkBitStamp>,
     entering_boxes: [Vec<Box3>; SUN_SHADOW_LEVELS],
     pure_entering_only: [bool; SUN_SHADOW_LEVELS],
+    dirty_macro_wx: [[u8; 1024]; SUN_SHADOW_LEVELS],
     macro_occ: [[u32; SUN_MACRO_WORDS_PER_LEVEL as usize]; SUN_SHADOW_LEVELS],
 }
 
@@ -270,6 +271,7 @@ impl SunShadowWindows {
             stamp_cache: FastHashMap::default(),
             entering_boxes: Default::default(),
             pure_entering_only: [false; SUN_SHADOW_LEVELS],
+            dirty_macro_wx: [[0; 1024]; SUN_SHADOW_LEVELS],
             macro_occ: [[0; SUN_MACRO_WORDS_PER_LEVEL as usize]; SUN_SHADOW_LEVELS],
         }
     }
@@ -319,6 +321,7 @@ impl SunShadowWindows {
             self.last_world_rev = None;
             self.last_omit_coarse = omit_coarse_bricks;
             self.last_occ_fp = None;
+            self.dirty_macro_wx = [[0xFF; 1024]; SUN_SHADOW_LEVELS];
             self.macro_occ = [[0; SUN_MACRO_WORDS_PER_LEVEL as usize]; SUN_SHADOW_LEVELS];
         }
         let occ_changed = if !reset && frame.revision != 0 && self.last_world_rev == Some(frame.revision) {
@@ -333,6 +336,8 @@ impl SunShadowWindows {
 
         let mut new_chunks: Vec<(ChunkKey, &Arc<ChunkCells>)> = Vec::new();
         let mut new_bricks: Vec<(u8, ChunkKey, &Arc<Brick>)> = Vec::new();
+        let mut removed_chunks: Vec<ChunkKey> = Vec::new();
+        let mut removed_bricks: Vec<(u8, ChunkKey)> = Vec::new();
         if occ_changed {
             self.cached_lookup = None;
             if !reset {
@@ -341,6 +346,7 @@ impl SunShadowWindows {
                     let keep = frame.chunks.get(ck).is_some_and(|c| Arc::as_ptr(c) as usize == *ptr);
                     if !keep {
                         purge_stamp_ptr(stamp_cache, *ptr);
+                        removed_chunks.push(*ck);
                     }
                     keep
                 });
@@ -350,13 +356,15 @@ impl SunShadowWindows {
                         if !keep {
                             purge_stamp_ptr(stamp_cache, *b_ptr);
                             purge_stamp_ptr(stamp_cache, *c_ptr);
+                            removed_bricks.push(*bk);
                         }
                         keep
                     });
                 } else {
-                    for (_, (b_ptr, c_ptr)) in self.prev_bricks.drain() {
+                    for (bk, (b_ptr, c_ptr)) in self.prev_bricks.drain() {
                         purge_stamp_ptr(stamp_cache, b_ptr);
                         purge_stamp_ptr(stamp_cache, c_ptr);
+                        removed_bricks.push(bk);
                     }
                 }
                 for (&ck, cells) in frame.chunks.iter() {
@@ -394,33 +402,83 @@ impl SunShadowWindows {
             let want =
                 Box3 { lo: c.map(|v| v - i64::from(WINDOW) / 2), hi: c.map(|v| v + i64::from(WINDOW) / 2) };
             let entering_slot = &mut self.entering_boxes[k];
-            let moved = windows.sync_box_with(k, want, |block_grid, entering| {
+            let dirty_wx = &mut self.dirty_macro_wx[k];
+            let _moved = windows.sync_box_with(k, want, |block_grid, entering| {
                 entering_slot.extend_from_slice(entering);
-                let lkp = cached_lookup.get_or_insert_with(|| StampLookup::build(frame));
+                if !reset {
+                    for &b in entering {
+                        mark_macro_box(dirty_wx, b);
+                    }
+                }
+                let lkp = cached_lookup.get_or_insert_with(|| StampLookup::build(frame, omit_coarse_bricks));
                 stamp_boxes(block_grid, entering, frame, omit_coarse_bricks, lkp, stamp_cache);
             });
-            if moved && !reset && !occ_changed {
-                self.pure_entering_only[k] = true;
-            }
-            if occ_changed && !reset && (!new_chunks.is_empty() || !new_bricks.is_empty()) {
+            if occ_changed && !reset {
+                let max_prev_brick_lvl = self.prev_bricks.keys().map(|&(lvl, _)| lvl).max().unwrap_or(0);
+                let mut restamp_boxes: Vec<Box3> = Vec::new();
+                for &ck in &removed_chunks {
+                    if let Some(clipped) = chunk_clipped_box(ck, shift, want) {
+                        restamp_boxes.push(clipped);
+                    }
+                }
+                for &(lvl, bk) in &removed_bricks {
+                    if let Some(clipped) = brick_clipped_box(lvl, bk, shift, want) {
+                        restamp_boxes.push(clipped);
+                    }
+                }
                 for &(ck, cells) in &new_chunks {
-                    if chunk_overlaps_box(ck, shift, want) {
+                    let Some(clipped) = chunk_clipped_box(ck, shift, want) else { continue };
+                    let needs_clear = removed_chunks.contains(&ck)
+                        || (1..=max_prev_brick_lvl)
+                            .any(|lvl| self.prev_bricks.contains_key(&(lvl, ancestor(0, ck, lvl))));
+                    if needs_clear {
+                        restamp_boxes.push(clipped);
+                    } else {
                         let grid = windows.grid_mut_dirty(k);
                         stamp_chunk(grid, want, ck, cells, stamp_cache);
+                        self.entering_boxes[k].push(clipped);
+                        mark_macro_box(&mut self.dirty_macro_wx[k], clipped);
                     }
                 }
                 if !omit_coarse_bricks && !new_bricks.is_empty() {
-                    let lkp = cached_lookup.get_or_insert_with(|| StampLookup::build(frame));
+                    let lkp =
+                        cached_lookup.get_or_insert_with(|| StampLookup::build(frame, omit_coarse_bricks));
                     for &(lvl, bk, brick) in &new_bricks {
-                        if brick_overlaps_box(lvl, bk, shift, want) {
+                        let Some(clipped) = brick_clipped_box(lvl, bk, shift, want) else { continue };
+                        let has_coarser_ancestor = ((lvl + 1)..=max_prev_brick_lvl)
+                            .any(|lvl2| self.prev_bricks.contains_key(&(lvl2, ancestor(lvl, bk, lvl2))));
+                        if removed_bricks.contains(&(lvl, bk)) || has_coarser_ancestor {
+                            restamp_boxes.push(clipped);
+                        } else {
                             let grid = windows.grid_mut_dirty(k);
                             stamp_brick(grid, want, lvl, bk, brick, lkp, stamp_cache);
+                            self.entering_boxes[k].push(clipped);
+                            mark_macro_box(&mut self.dirty_macro_wx[k], clipped);
                         }
                     }
                 }
+                if !restamp_boxes.is_empty() {
+                    let grid = windows.grid_mut_dirty(k);
+                    for &b in &restamp_boxes {
+                        grid.clear_box(b.lo, b.hi);
+                        self.entering_boxes[k].push(b);
+                        mark_macro_box(&mut self.dirty_macro_wx[k], b);
+                    }
+                    let lkp =
+                        cached_lookup.get_or_insert_with(|| StampLookup::build(frame, omit_coarse_bricks));
+                    stamp_boxes(grid, &restamp_boxes, frame, omit_coarse_bricks, lkp, stamp_cache);
+                }
+            }
+            if !reset && windows.is_dirty(k) {
+                self.pure_entering_only[k] = true;
             }
             if windows.is_dirty(k) {
-                rebuild_dirty_macro_slabs(windows.words(k), windows.dirty_z(k), &mut self.macro_occ[k]);
+                rebuild_dirty_macro_slabs(
+                    windows.words(k),
+                    windows.dirty_z(k),
+                    &mut self.dirty_macro_wx[k],
+                    &mut self.macro_occ[k],
+                );
             }
         }
 
@@ -888,45 +946,122 @@ fn macro_axis_steps(
     s
 }
 
+fn mark_macro_box(dirty_wx: &mut [u8; 1024], b: Box3) {
+    if (0..3).any(|a| b.hi[a] <= b.lo[a]) {
+        return;
+    }
+    let w_i64 = i64::from(WINDOW);
+    let mask_i64 = w_i64 - 1;
+    let len_x = (b.hi[0] - b.lo[0]).min(w_i64) as usize;
+    let len_y = (b.hi[1] - b.lo[1]).min(w_i64);
+    let len_z = (b.hi[2] - b.lo[2]).min(w_i64);
+    let x0 = (b.lo[0] & mask_i64) as usize;
+    let mut wx_mask = 0u8;
+    if x0 + len_x <= WINDOW as usize {
+        let w0 = x0 >> 5;
+        let w1 = (x0 + len_x - 1) >> 5;
+        for w in w0..=w1 {
+            wx_mask |= 1u8 << w;
+        }
+    } else {
+        let w0 = x0 >> 5;
+        let w1 = (x0 + len_x - WINDOW as usize - 1) >> 5;
+        for w in w0..8 {
+            wx_mask |= 1u8 << w;
+        }
+        for w in 0..=w1 {
+            wx_mask |= 1u8 << w;
+        }
+    }
+    let mut my_mask = 0u32;
+    for dy in 0..len_y {
+        let y = ((b.lo[1] + dy) & mask_i64) as usize;
+        my_mask |= 1u32 << (y >> 3);
+    }
+    let mut mz_mask = 0u32;
+    for dz in 0..len_z {
+        let z = ((b.lo[2] + dz) & mask_i64) as usize;
+        mz_mask |= 1u32 << (z >> 3);
+    }
+    let mut mzs = mz_mask;
+    while mzs != 0 {
+        let mz = mzs.trailing_zeros() as usize;
+        mzs &= mzs - 1;
+        let row_base = mz * 32;
+        let mut mys = my_mask;
+        while mys != 0 {
+            let my = mys.trailing_zeros() as usize;
+            mys &= mys - 1;
+            dirty_wx[row_base + my] |= wx_mask;
+        }
+    }
+}
+
 fn rebuild_dirty_macro_slabs(
     words: &[u32],
     dirty_z: [u64; 4],
+    dirty_wx: &mut [u8; 1024],
     macro_words: &mut [u32; SUN_MACRO_WORDS_PER_LEVEL as usize],
 ) {
     const WORDS_PER_ROW: usize = WINDOW as usize / 32;
     const Z_SLICE_WORDS: usize = (WINDOW as usize) * WORDS_PER_ROW;
     for mz in 0..32usize {
         let z_mask = (dirty_z[mz >> 3] >> ((mz & 7) * 8)) & 0xFF;
+        let m_base = mz * 32;
         if z_mask == 0 {
+            dirty_wx[m_base..m_base + 32].fill(0);
             continue;
         }
         let z0 = mz * 8;
-        let m_base = mz * 32;
         for my in 0..32usize {
+            let mut wx_mask = dirty_wx[m_base + my];
+            if wx_mask == 0 {
+                continue;
+            }
+            dirty_wx[m_base + my] = 0;
             let y0 = my * 8;
-            let mut acc = [0u32; WORDS_PER_ROW];
-            for dz in 0..8usize {
-                let z_off = (z0 + dz) * Z_SLICE_WORDS;
-                for dy in 0..8usize {
-                    let row_off = z_off + (y0 + dy) * WORDS_PER_ROW;
-                    for wx in 0..WORDS_PER_ROW {
-                        acc[wx] |= words[row_off + wx];
+            let mut m_word = macro_words[m_base + my];
+            while wx_mask != 0 {
+                let wx = wx_mask.trailing_zeros() as usize;
+                wx_mask &= wx_mask - 1;
+                let mut acc = 0u32;
+                for dz in 0..8usize {
+                    let z_off = (z0 + dz) * Z_SLICE_WORDS + y0 * WORDS_PER_ROW + wx;
+                    for dy in 0..8usize {
+                        acc |= words[z_off + dy * WORDS_PER_ROW];
                     }
                 }
-            }
-            let mut m_word = 0u32;
-            for (wx, &w) in acc.iter().enumerate() {
-                if w != 0 {
+                let mut nibble = 0u32;
+                if acc != 0 {
                     for lane in 0..4usize {
-                        if ((w >> (lane * 8)) & 0xFF) != 0 {
-                            m_word |= 1u32 << (wx * 4 + lane);
+                        if ((acc >> (lane * 8)) & 0xFF) != 0 {
+                            nibble |= 1u32 << lane;
                         }
                     }
                 }
+                let shift = wx * 4;
+                m_word = (m_word & !(0xFu32 << shift)) | (nibble << shift);
             }
             macro_words[m_base + my] = m_word;
         }
     }
+}
+
+fn chunk_clipped_box(key: ChunkKey, shift: u32, box_blocks: Box3) -> Option<Box3> {
+    let vox_lo = [key.x * 32, key.y * 32, key.z * 32];
+    let vox_hi = [vox_lo[0] + 32, vox_lo[1] + 32, vox_lo[2] + 32];
+    let lo = [0, 1, 2].map(|a| (vox_lo[a] >> shift).max(box_blocks.lo[a]));
+    let hi = [0, 1, 2].map(|a| (((vox_hi[a] - 1) >> shift) + 1).min(box_blocks.hi[a]));
+    (0..3).all(|a| hi[a] > lo[a]).then_some(Box3 { lo, hi })
+}
+
+fn brick_clipped_box(level: u8, key: ChunkKey, shift: u32, box_blocks: Box3) -> Option<Box3> {
+    let side_vox = 32i64 << level;
+    let vox_lo = [key.x * side_vox, key.y * side_vox, key.z * side_vox];
+    let vox_hi = [vox_lo[0] + side_vox, vox_lo[1] + side_vox, vox_lo[2] + side_vox];
+    let lo = [0, 1, 2].map(|a| (vox_lo[a] >> shift).max(box_blocks.lo[a]));
+    let hi = [0, 1, 2].map(|a| (((vox_hi[a] - 1) >> shift) + 1).min(box_blocks.hi[a]));
+    (0..3).all(|a| hi[a] > lo[a]).then_some(Box3 { lo, hi })
 }
 
 fn chunk_overlaps_box(key: ChunkKey, shift: u32, box_blocks: Box3) -> bool {
@@ -950,22 +1085,33 @@ fn brick_overlaps_box(level: u8, key: ChunkKey, shift: u32, box_blocks: Box3) ->
     })
 }
 
+type ChunkXyBuckets = FastHashMap<(i64, i64), Vec<(ChunkKey, Arc<ChunkCells>)>>;
+type BrickXyBuckets = FastHashMap<(i64, i64), Vec<(ChunkKey, Arc<Brick>)>>;
+
+#[derive(Default)]
 struct StampLookup {
     covered_l0: FastHashSet<ChunkKey>,
     has_finer: FastHashSet<(u8, ChunkKey)>,
+    chunk_xy: ChunkXyBuckets,
+    brick_xy_by_level: Vec<BrickXyBuckets>,
+    brick_counts: Vec<usize>,
+    max_brick_level: u8,
 }
 
 impl StampLookup {
-    fn build(frame: &WorldFrame) -> Self {
+    fn build(frame: &WorldFrame, omit_coarse_bricks: bool) -> Self {
         let mut covered_l0: FastHashSet<ChunkKey> = FastHashSet::default();
         covered_l0.reserve(frame.chunks.len() + frame.empty.len());
         let mut has_finer: FastHashSet<(u8, ChunkKey)> = FastHashSet::default();
-        let max_brick_level = frame.bricks.keys().map(|&(l, _)| l).max().unwrap_or(0);
+        let max_brick_level =
+            if omit_coarse_bricks { 0 } else { frame.bricks.keys().map(|&(l, _)| l).max().unwrap_or(0) };
         if max_brick_level > 0 {
             has_finer.reserve(frame.chunks.len() + frame.bricks.len());
         }
-        for &ck in frame.chunks.keys() {
+        let mut chunk_xy = ChunkXyBuckets::default();
+        for (&ck, cells) in frame.chunks.iter() {
             covered_l0.insert(ck);
+            chunk_xy.entry((ck.x, ck.y)).or_default().push((ck, Arc::clone(cells)));
             for lvl in 1..=max_brick_level {
                 has_finer.insert((lvl, ancestor(0, ck, lvl)));
             }
@@ -978,7 +1124,22 @@ impl StampLookup {
                 }
             }
         }
-        Self { covered_l0, has_finer }
+        let n_levels = usize::from(max_brick_level) + 1;
+        let mut brick_xy_by_level: Vec<BrickXyBuckets> =
+            (0..n_levels).map(|_| BrickXyBuckets::default()).collect();
+        let mut brick_counts = vec![0usize; n_levels];
+        if !omit_coarse_bricks && max_brick_level > 0 {
+            for (&(lvl, bk), brick) in frame.bricks.iter() {
+                if lvl > 0 && lvl <= max_brick_level {
+                    brick_counts[usize::from(lvl)] += 1;
+                    brick_xy_by_level[usize::from(lvl)]
+                        .entry((bk.x, bk.y))
+                        .or_default()
+                        .push((bk, Arc::clone(brick)));
+                }
+            }
+        }
+        Self { covered_l0, has_finer, chunk_xy, brick_xy_by_level, brick_counts, max_brick_level }
     }
 }
 
@@ -1381,22 +1542,81 @@ fn stamp_boxes(
         return;
     };
     let shift = grid.level();
-    for (&ck, cells) in frame.chunks.iter() {
-        if !chunk_overlaps_box(ck, shift, union) {
-            continue;
-        }
-        for &b in boxes {
-            if chunk_overlaps_box(ck, shift, b) {
-                stamp_chunk(grid, b, ck, cells, stamp_cache);
+    let vox_lo = union.lo.map(|c| c << shift);
+    let vox_hi = union.hi.map(|c| c << shift);
+    if !frame.chunks.is_empty() && (0..3).all(|a| vox_hi[a] > vox_lo[a]) {
+        let k_lo = vox_lo.map(|c| c.div_euclid(32));
+        let k_hi = vox_hi.map(|c| (c - 1).div_euclid(32));
+        let xy_area = (k_hi[0] - k_lo[0] + 1).saturating_mul(k_hi[1] - k_lo[1] + 1);
+        if xy_area >= 0 && (xy_area as usize) <= frame.chunks.len() {
+            for cx in k_lo[0]..=k_hi[0] {
+                for cy in k_lo[1]..=k_hi[1] {
+                    if let Some(col) = lookup.chunk_xy.get(&(cx, cy)) {
+                        for (ck, cells) in col {
+                            if ck.z < k_lo[2] || ck.z > k_hi[2] {
+                                continue;
+                            }
+                            for &b in boxes {
+                                if chunk_overlaps_box(*ck, shift, b) {
+                                    stamp_chunk(grid, b, *ck, cells, stamp_cache);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        } else {
+            for (&ck, cells) in frame.chunks.iter() {
+                if !chunk_overlaps_box(ck, shift, union) {
+                    continue;
+                }
+                for &b in boxes {
+                    if chunk_overlaps_box(ck, shift, b) {
+                        stamp_chunk(grid, b, ck, cells, stamp_cache);
+                    }
+                }
             }
         }
     }
-    if !omit_coarse_bricks {
-        for (&(lvl, bk), brick) in frame.bricks.iter() {
-            if lvl > 0 && brick_overlaps_box(lvl, bk, shift, union) {
-                for &b in boxes {
-                    if brick_overlaps_box(lvl, bk, shift, b) {
-                        stamp_brick(grid, b, lvl, bk, brick, lookup, stamp_cache);
+    if !omit_coarse_bricks && (0..3).all(|a| vox_hi[a] > vox_lo[a]) {
+        for lvl in 1u8..=lookup.max_brick_level {
+            let count = lookup.brick_counts[usize::from(lvl)];
+            if count == 0 {
+                continue;
+            }
+            let side_vox = 32i64 << lvl;
+            let b_lo = vox_lo.map(|c| c.div_euclid(side_vox));
+            let b_hi = vox_hi.map(|c| (c - 1).div_euclid(side_vox));
+            let xy_area = (b_hi[0] - b_lo[0] + 1).saturating_mul(b_hi[1] - b_lo[1] + 1);
+            let by_xy = &lookup.brick_xy_by_level[usize::from(lvl)];
+            if xy_area >= 0 && (xy_area as usize) <= count {
+                for bx in b_lo[0]..=b_hi[0] {
+                    for by in b_lo[1]..=b_hi[1] {
+                        if let Some(col) = by_xy.get(&(bx, by)) {
+                            for (bk, brick) in col {
+                                if bk.z < b_lo[2] || bk.z > b_hi[2] {
+                                    continue;
+                                }
+                                for &b in boxes {
+                                    if brick_overlaps_box(lvl, *bk, shift, b) {
+                                        stamp_brick(grid, b, lvl, *bk, brick, lookup, stamp_cache);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            } else {
+                for col in by_xy.values() {
+                    for (bk, brick) in col {
+                        if !brick_overlaps_box(lvl, *bk, shift, union) {
+                            continue;
+                        }
+                        for &b in boxes {
+                            if brick_overlaps_box(lvl, *bk, shift, b) {
+                                stamp_brick(grid, b, lvl, *bk, brick, lookup, stamp_cache);
+                            }
+                        }
                     }
                 }
             }
@@ -3018,8 +3238,7 @@ mod tests {
 
         let eff1 = l1.smeared_subblock_cells();
         let eff5 = l5.smeared_subblock_cells();
-        let empty_lookup =
-            StampLookup { covered_l0: FastHashSet::default(), has_finer: FastHashSet::default() };
+        let empty_lookup = StampLookup::default();
 
         for shift in 0..=5u32 {
             let b1_arc = Arc::new(l1.clone());
@@ -3243,25 +3462,32 @@ mod tests {
     fn sun_shadow_clear_box_partial_and_final_voxel_updates_macro_occ() {
         let mut grid = BlockGrid::new(0);
         let mut macro_occ = [0u32; SUN_MACRO_WORDS_PER_LEVEL as usize];
+        let mut dirty_wx = [0u8; 1024];
         // Both blocks reside inside macroblock (mx=1, my=2, mz=3) spanning [8..16, 16..24, 24..32].
         let b0 = [9i64, 17, 25];
         let b1 = [14i64, 22, 30];
         grid.set(b0, true);
         grid.set(b1, true);
-        rebuild_dirty_macro_slabs(grid.words(), grid.dirty_z(), &mut macro_occ);
+        mark_macro_box(&mut dirty_wx, Box3 { lo: b0, hi: [b0[0] + 1, b0[1] + 1, b0[2] + 1] });
+        mark_macro_box(&mut dirty_wx, Box3 { lo: b1, hi: [b1[0] + 1, b1[1] + 1, b1[2] + 1] });
+        rebuild_dirty_macro_slabs(grid.words(), grid.dirty_z(), &mut dirty_wx, &mut macro_occ);
         grid.clear_dirty_z();
         let bit_set = |occ: &[u32; SUN_MACRO_WORDS_PER_LEVEL as usize]| ((occ[3 * 32 + 2] >> 1) & 1) == 1;
         assert!(bit_set(&macro_occ), "macroblock bit must be set when b0 & b1 are solid");
 
         // Partial clear: remove b0 only; b1 remains inside the same macroblock -> bit MUST stay 1.
-        grid.clear_box(b0, [b0[0] + 1, b0[1] + 1, b0[2] + 1]);
-        rebuild_dirty_macro_slabs(grid.words(), grid.dirty_z(), &mut macro_occ);
+        let b0_box = Box3 { lo: b0, hi: [b0[0] + 1, b0[1] + 1, b0[2] + 1] };
+        grid.clear_box(b0_box.lo, b0_box.hi);
+        mark_macro_box(&mut dirty_wx, b0_box);
+        rebuild_dirty_macro_slabs(grid.words(), grid.dirty_z(), &mut dirty_wx, &mut macro_occ);
         grid.clear_dirty_z();
         assert!(bit_set(&macro_occ), "partial clear leaving b1 must keep macroblock bit = 1");
 
         // Final clear: remove last remaining voxel b1 -> macroblock bit MUST drop to 0.
-        grid.clear_box(b1, [b1[0] + 1, b1[1] + 1, b1[2] + 1]);
-        rebuild_dirty_macro_slabs(grid.words(), grid.dirty_z(), &mut macro_occ);
+        let b1_box = Box3 { lo: b1, hi: [b1[0] + 1, b1[1] + 1, b1[2] + 1] };
+        grid.clear_box(b1_box.lo, b1_box.hi);
+        mark_macro_box(&mut dirty_wx, b1_box);
+        rebuild_dirty_macro_slabs(grid.words(), grid.dirty_z(), &mut dirty_wx, &mut macro_occ);
         grid.clear_dirty_z();
         assert!(!bit_set(&macro_occ), "clearing final voxel must drop macroblock bit to 0");
     }
@@ -3648,5 +3874,161 @@ mod tests {
         eprintln!(
             "WAVE8G_BENCH sun_macro_dda_1m before_ms={before_ms:.2} after_ms={after_ms:.2} sum={acc_after}"
         );
+    }
+
+    #[test]
+    fn incremental_sun_shadow_scroll_macro_and_streaming_match_full_rebuild() {
+        let spec = cav_sim::load("alpine-valley").expect("alpine-valley");
+        let world_spec = spec.world.as_ref().expect("world");
+        let sim_world = cav_sim::world::World::new(world_spec);
+
+        let mut all_chunks = std::collections::BTreeMap::new();
+        for kz in -1..=1 {
+            for ky in -2..=2 {
+                for kx in -2..=2 {
+                    let key = ChunkKey::new(kx, ky, kz);
+                    if let Ok(Some(c)) = sim_world.chunk(key) {
+                        all_chunks.insert(key, Arc::new(ChunkCells::of(&c)));
+                    }
+                }
+            }
+        }
+        let mut all_bricks = std::collections::BTreeMap::new();
+        for lvl in 1u8..=2 {
+            for kz in -1..=0 {
+                for ky in -1..=0 {
+                    for kx in -1..=0 {
+                        let key = ChunkKey::new(kx, ky, kz);
+                        if let Some(b) = sim_world.brick(lvl, key) {
+                            all_bricks.insert((lvl, key), Arc::new(b));
+                        }
+                    }
+                }
+            }
+        }
+        // Start with half the chunks/bricks so subsequent steps exercise streaming arrivals (`occ_changed`).
+        let split = all_chunks.len() / 2;
+        let initial_chunks: std::collections::BTreeMap<_, _> =
+            all_chunks.iter().take(split).map(|(k, v)| (*k, Arc::clone(v))).collect();
+        let initial_bricks: std::collections::BTreeMap<_, _> =
+            all_bricks.iter().take(1).map(|(k, v)| (*k, Arc::clone(v))).collect();
+        let mut frame = WorldFrame {
+            grid: Some(sim_world.grid),
+            chunks: Arc::new(initial_chunks),
+            bricks: Arc::new(initial_bricks),
+            world: 77,
+            revision: 1,
+            ..Default::default()
+        };
+
+        let mut inc = SunShadowWindows::new();
+        let mut target = [0.0, 0.0, 0.0];
+        let view_dist = 120.0;
+        inc.sync_world_frame(&frame, target, view_dist, false);
+        for k in 0..SUN_SHADOW_LEVELS {
+            inc.windows.clean(k);
+        }
+
+        // Step 1..3: 1-block X, Y, Z scrolls with stationary occupancy (`occ_changed == false`).
+        let pitch = sim_world.grid.pitch;
+        for step_delta in [[pitch, 0.0, 0.0], [0.0, pitch, 0.0], [0.0, 0.0, pitch]] {
+            for a in 0..3 {
+                target[a] += step_delta[a];
+            }
+            inc.sync_world_frame(&frame, target, view_dist, false);
+            assert!(inc.windows().is_dirty(0), "level 0 must scroll by 1 block");
+            for k in 0..SUN_SHADOW_LEVELS {
+                if inc.windows().is_dirty(k) {
+                    assert!(inc.pure_entering_only[k], "dirty level {k} must stay in pure_entering_only");
+                    inc.windows.clean(k);
+                }
+            }
+        }
+
+        // Step 4: streaming arrival of remaining chunks/bricks + simultaneous 1-block X scroll (`occ_changed == true`).
+        frame.chunks = Arc::new(all_chunks);
+        frame.bricks = Arc::new(all_bricks);
+        frame.revision = 2;
+        target[0] += pitch;
+        inc.sync_world_frame(&frame, target, view_dist, false);
+        assert!(inc.windows().is_dirty(0), "level 0 must be dirty on streaming + X scroll");
+        for (k, &pure) in inc.pure_entering_only.iter().enumerate() {
+            if inc.windows().is_dirty(k) {
+                assert!(
+                    pure,
+                    "level {k}: streaming arrival without reset must keep pure_entering_only active"
+                );
+            }
+        }
+
+        let assert_parity = |inc_win: &SunShadowWindows, f: &WorldFrame, tgt: [f64; 3], label: &str| {
+            let mut fresh_win = SunShadowWindows::new();
+            fresh_win.sync_world_frame(f, tgt, view_dist, false);
+            for k in 0..SUN_SHADOW_LEVELS {
+                assert_eq!(
+                    inc_win.windows().words(k),
+                    fresh_win.windows().words(k),
+                    "{label} level {k}: incremental sun-shadow fine words must match fresh rebuild"
+                );
+                assert_eq!(
+                    inc_win.macro_words(k),
+                    fresh_win.macro_words(k),
+                    "{label} level {k}: incremental sun-shadow macro_occ must match fresh rebuild"
+                );
+            }
+        };
+        assert_parity(&inc, &frame, target, "step4-scroll-stream");
+
+        // Step 5: Finer L1 brick arriving under an existing coarser L2 brick whose solid cells
+        // become air in L1 must clear ghost solid bits via `restamp_boxes`.
+        let mut l2_solid = Brick::empty(2, ChunkKey::new(0, 0, 0));
+        l2_solid.set([12, 0, 0]);
+        l2_solid.set([13, 0, 0]);
+        Arc::make_mut(&mut frame.bricks).insert((2, ChunkKey::new(0, 0, 0)), Arc::new(l2_solid));
+        frame.revision += 1;
+        inc.sync_world_frame(&frame, target, view_dist, false);
+        for k in 0..SUN_SHADOW_LEVELS {
+            inc.windows.clean(k);
+        }
+        let mut l1_mostly_air = Brick::empty(1, ChunkKey::new(1, 0, 0));
+        // Only `[15, 0, 0]` is solid; L2 cells `[12,0,0]` / `[13,0,0]` become air and must clear.
+        l1_mostly_air.set([15, 0, 0]);
+        Arc::make_mut(&mut frame.bricks).insert((1, ChunkKey::new(1, 0, 0)), Arc::new(l1_mostly_air));
+        frame.revision += 1;
+        inc.sync_world_frame(&frame, target, view_dist, false);
+        assert_parity(&inc, &frame, target, "step5-l1-under-l2");
+        for k in 0..SUN_SHADOW_LEVELS {
+            inc.windows.clean(k);
+        }
+
+        // Step 6: L0 chunk arriving under a level-5 coarse brick with solid cells that are air in L0
+        // must clear ghost solid bits via `max_prev_brick_lvl`.
+        let mut l5_solid = Brick::empty(5, ChunkKey::new(0, 0, 0));
+        l5_solid.set([0, 3, 0]);
+        Arc::make_mut(&mut frame.bricks).insert((5, ChunkKey::new(0, 0, 0)), Arc::new(l5_solid));
+        frame.revision += 1;
+        inc.sync_world_frame(&frame, target, view_dist, false);
+        for k in 0..SUN_SHADOW_LEVELS {
+            inc.windows.clean(k);
+        }
+        let l0_key = ChunkKey::new(0, 3, 0);
+        let l0_air_except_one = ChunkCells {
+            key: l0_key,
+            leaves: vec![Leaf { key: morton::encode([15, 15, 15]), level: 0, count: 1, material: 0 }],
+            palette: vec![1],
+        };
+        Arc::make_mut(&mut frame.chunks).insert(l0_key, Arc::new(l0_air_except_one));
+        frame.revision += 1;
+        inc.sync_world_frame(&frame, target, view_dist, false);
+        assert_parity(&inc, &frame, target, "step6-l0-under-l5");
+        for k in 0..SUN_SHADOW_LEVELS {
+            inc.windows.clean(k);
+        }
+
+        // Step 7: Evicting the L0 chunk exposes the underlying L5 coarse brick (`restamp_boxes`).
+        Arc::make_mut(&mut frame.chunks).remove(&l0_key);
+        frame.revision += 1;
+        inc.sync_world_frame(&frame, target, view_dist, false);
+        assert_parity(&inc, &frame, target, "step7-evict-l0-expose-l5");
     }
 }
