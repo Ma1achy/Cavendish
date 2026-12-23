@@ -525,7 +525,7 @@ impl EmitterSplatPipelines {
                         store: wgpu::StoreOp::Store,
                     }),
                     stencil_ops: Some(wgpu::Operations {
-                        load: wgpu::LoadOp::Load,
+                        load: wgpu::LoadOp::Clear(0),
                         store: wgpu::StoreOp::Discard,
                     }),
                 }),

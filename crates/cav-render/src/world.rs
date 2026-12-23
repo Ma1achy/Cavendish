@@ -687,6 +687,8 @@ struct Persistent {
     visible_clusters: crate::tracked::TrackedBuffer,
     visible_clusters_cap: u32,
     cull_uniform: crate::tracked::TrackedBuffer,
+    last_uniform: Option<[u8; size_of::<WorldUniform>()]>,
+    last_cull_uniform: Option<[u8; size_of::<CullUniform>()]>,
     bind_group_lit: wgpu::BindGroup,
     bind_group_data: wgpu::BindGroup,
     cull_group: wgpu::BindGroup,
@@ -3536,7 +3538,7 @@ fn promotable_staged_keys(
 pub struct WorldPipelines {
     layout: wgpu::BindGroupLayout,
     /// Zeroed 4 KiB emitter palette bound at `@group(0) @binding(8)` in data-look / unlit draws.
-    emitter_dummy: crate::tracked::TrackedBuffer,
+    emitter_dummy: Arc<crate::tracked::TrackedBuffer>,
     /// Bind group 1 of the render pipelines: the light volume's fetch (`light_fetch.wgsl`).
     light_layout: wgpu::BindGroupLayout,
     /// What group 1 is when no light volume is set: `on = 0`, so nothing is read.
@@ -3544,11 +3546,11 @@ pub struct WorldPipelines {
     /// Bind group 2 of the render pipelines: aerial perspective (`aerial.wgsl`, `TASK-S21-29`).
     aerial_layout: wgpu::BindGroupLayout,
     /// What group 2 is when `aerial_perspective` is off (the data look): `on = 0`, nothing read.
-    aerial_dummy: crate::aerial::AerialDummy,
+    aerial_dummy: Arc<crate::aerial::AerialDummy>,
     /// Bind group 3 of the render pipelines: direct sun cast shadows (`sun_shadow.wgsl`, `TASK-S21-03`).
     sun_shadow_layout: wgpu::BindGroupLayout,
     /// What group 3 is when `sun_shadows` is off: `params.x = 0`, `0` shadow-volume bytes.
-    sun_shadow_dummy: crate::sun_shadow::SunShadowDummy,
+    sun_shadow_dummy: Arc<crate::sun_shadow::SunShadowDummy>,
     chunk: wgpu::RenderPipeline,
     quads: wgpu::RenderPipeline,
     surface: wgpu::RenderPipeline,
@@ -3558,20 +3560,20 @@ pub struct WorldPipelines {
     cull_layout: wgpu::BindGroupLayout,
     dispatch_layout: wgpu::BindGroupLayout,
     hiz_cull_layout: wgpu::BindGroupLayout,
-    _hiz_dummy_tex: crate::tracked::TrackedTexture,
+    _hiz_dummy_tex: Arc<crate::tracked::TrackedTexture>,
     hiz_dummy_group: wgpu::BindGroup,
     hiz_downsample_layout: wgpu::BindGroupLayout,
-    hiz_downsample: wgpu::ComputePipeline,
+    hiz_downsample: Arc<wgpu::ComputePipeline>,
     hiz_resolve_msaa_layout: wgpu::BindGroupLayout,
     hiz_resolve_single_layout: wgpu::BindGroupLayout,
-    hiz_resolve_msaa: wgpu::ComputePipeline,
-    hiz_resolve_single: wgpu::ComputePipeline,
+    hiz_resolve_msaa: Arc<wgpu::ComputePipeline>,
+    hiz_resolve_single: Arc<wgpu::ComputePipeline>,
     hiz_stamp: crate::renderer::ResourceStamp,
-    cull: wgpu::ComputePipeline,
-    cull_phase2: wgpu::ComputePipeline,
-    scan: wgpu::ComputePipeline,
-    scan_phase2: wgpu::ComputePipeline,
-    scatter: wgpu::ComputePipeline,
+    cull: Arc<wgpu::ComputePipeline>,
+    cull_phase2: Arc<wgpu::ComputePipeline>,
+    scan: Arc<wgpu::ComputePipeline>,
+    scan_phase2: Arc<wgpu::ComputePipeline>,
+    scatter: Arc<wgpu::ComputePipeline>,
     cull_mode: Option<wgpu::Face>,
     stencil_state: wgpu::StencilState,
 }
@@ -3711,7 +3713,7 @@ impl WorldPipelines {
         &self.hiz_downsample_layout
     }
 
-    pub(crate) const fn hiz_downsample(&self) -> &wgpu::ComputePipeline {
+    pub(crate) fn hiz_downsample(&self) -> &wgpu::ComputePipeline {
         &self.hiz_downsample
     }
 
@@ -3723,11 +3725,11 @@ impl WorldPipelines {
         &self.hiz_resolve_single_layout
     }
 
-    pub(crate) const fn hiz_resolve_msaa(&self) -> &wgpu::ComputePipeline {
+    pub(crate) fn hiz_resolve_msaa(&self) -> &wgpu::ComputePipeline {
         &self.hiz_resolve_msaa
     }
 
-    pub(crate) const fn hiz_resolve_single(&self) -> &wgpu::ComputePipeline {
+    pub(crate) fn hiz_resolve_single(&self) -> &wgpu::ComputePipeline {
         &self.hiz_resolve_single
     }
 
@@ -3875,13 +3877,18 @@ impl WorldPipelines {
                 },
             ],
         });
-        cav_prof::count!(work, "gpu.buffers_created", 1);
-        let emitter_dummy = crate::tracked::buffer(
-            gpu,
-            crate::tracked::GpuMemoryKind::Globals,
-            "world emitter palette off",
-            256 * 16,
-            wgpu::BufferUsages::UNIFORM,
+        let emitter_dummy = shared.map_or_else(
+            || {
+                cav_prof::count!(work, "gpu.buffers_created", 1);
+                Arc::new(crate::tracked::buffer(
+                    gpu,
+                    crate::tracked::GpuMemoryKind::Globals,
+                    "world emitter palette off",
+                    256 * 16,
+                    wgpu::BufferUsages::UNIFORM,
+                ))
+            },
+            |s| Arc::clone(&s.emitter_dummy),
         );
         let light_layout =
             shared.map_or_else(|| crate::light_volume::fetch_layout(device), |s| s.light_layout.clone());
@@ -3891,10 +3898,16 @@ impl WorldPipelines {
         );
         let aerial_layout =
             shared.map_or_else(|| crate::aerial::fetch_layout(device), |s| s.aerial_layout.clone());
-        let aerial_dummy = crate::aerial::AerialDummy::new(gpu, &aerial_layout);
+        let aerial_dummy = shared.map_or_else(
+            || Arc::new(crate::aerial::AerialDummy::new(gpu, &aerial_layout)),
+            |s| Arc::clone(&s.aerial_dummy),
+        );
         let sun_shadow_layout =
             shared.map_or_else(|| crate::sun_shadow::fetch_layout(device), |s| s.sun_shadow_layout.clone());
-        let sun_shadow_dummy = crate::sun_shadow::SunShadowDummy::new(gpu, &sun_shadow_layout);
+        let sun_shadow_dummy = shared.map_or_else(
+            || Arc::new(crate::sun_shadow::SunShadowDummy::new(gpu, &sun_shadow_layout)),
+            |s| Arc::clone(&s.sun_shadow_dummy),
+        );
         let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("world"),
             bind_group_layouts: &[
@@ -4030,89 +4043,80 @@ impl WorldPipelines {
             cache: None,
         });
 
-        let cull_module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("world cull"),
-            source: wgpu::ShaderSource::Wgsl(include_str!("world_cull.wgsl").into()),
-        });
-        let compute = |binding, ty| wgpu::BindGroupLayoutEntry {
-            binding,
-            visibility: wgpu::ShaderStages::COMPUTE,
-            ty,
-            count: None,
-        };
-        let storage_rw = wgpu::BindingType::Buffer {
-            ty: wgpu::BufferBindingType::Storage { read_only: false },
-            has_dynamic_offset: false,
-            min_binding_size: None,
-        };
-        let cull_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("world cull"),
-            entries: &[
-                compute(0, uniform),
-                compute(1, storage),
-                compute(2, storage),
-                compute(3, storage_rw),
-                compute(4, storage_rw),
-                compute(5, storage_rw),
-                compute(6, storage_rw),
-                compute(7, storage_rw),
-            ],
-        });
-        let dispatch_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("world cull dispatch"),
-            entries: &[compute(0, storage_rw)],
-        });
-        let hiz_cull_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("world cull hiz"),
-            entries: &[wgpu::BindGroupLayoutEntry {
-                binding: 0,
+        let (
+            cull_layout,
+            dispatch_layout,
+            hiz_cull_layout,
+            _hiz_dummy_tex,
+            hiz_dummy_group,
+            hiz_downsample_layout,
+            hiz_downsample,
+            hiz_resolve_msaa_layout,
+            hiz_resolve_single_layout,
+            hiz_resolve_msaa,
+            hiz_resolve_single,
+            hiz_stamp,
+            cull,
+            cull_phase2,
+            scan,
+            scan_phase2,
+            scatter,
+        ) = if let Some(s) = shared {
+            (
+                s.cull_layout.clone(),
+                s.dispatch_layout.clone(),
+                s.hiz_cull_layout.clone(),
+                Arc::clone(&s._hiz_dummy_tex),
+                s.hiz_dummy_group.clone(),
+                s.hiz_downsample_layout.clone(),
+                Arc::clone(&s.hiz_downsample),
+                s.hiz_resolve_msaa_layout.clone(),
+                s.hiz_resolve_single_layout.clone(),
+                Arc::clone(&s.hiz_resolve_msaa),
+                Arc::clone(&s.hiz_resolve_single),
+                s.hiz_stamp.clone(),
+                Arc::clone(&s.cull),
+                Arc::clone(&s.cull_phase2),
+                Arc::clone(&s.scan),
+                Arc::clone(&s.scan_phase2),
+                Arc::clone(&s.scatter),
+            )
+        } else {
+            let cull_module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+                label: Some("world cull"),
+                source: wgpu::ShaderSource::Wgsl(include_str!("world_cull.wgsl").into()),
+            });
+            let compute = |binding, ty| wgpu::BindGroupLayoutEntry {
+                binding,
                 visibility: wgpu::ShaderStages::COMPUTE,
-                ty: wgpu::BindingType::Texture {
-                    sample_type: wgpu::TextureSampleType::Float { filterable: false },
-                    view_dimension: wgpu::TextureViewDimension::D2,
-                    multisampled: false,
-                },
+                ty,
                 count: None,
-            }],
-        });
-        let _hiz_dummy_tex = crate::tracked::texture(
-            gpu,
-            crate::tracked::GpuMemoryKind::Targets,
-            &wgpu::TextureDescriptor {
-                label: Some("world hiz dummy"),
-                size: wgpu::Extent3d { width: 1, height: 1, depth_or_array_layers: 1 },
-                mip_level_count: 1,
-                sample_count: 1,
-                dimension: wgpu::TextureDimension::D2,
-                format: wgpu::TextureFormat::R32Float,
-                usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
-                view_formats: &[],
-            },
-        );
-        gpu.queue.write_texture(
-            wgpu::TexelCopyTextureInfo {
-                texture: _hiz_dummy_tex.raw(),
-                mip_level: 0,
-                origin: wgpu::Origin3d::ZERO,
-                aspect: wgpu::TextureAspect::All,
-            },
-            &0.0f32.to_le_bytes(),
-            wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(4), rows_per_image: Some(1) },
-            wgpu::Extent3d { width: 1, height: 1, depth_or_array_layers: 1 },
-        );
-        let hiz_dummy_view = _hiz_dummy_tex.create_view(&wgpu::TextureViewDescriptor::default());
-        let hiz_dummy_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("world hiz dummy"),
-            layout: &hiz_cull_layout,
-            entries: &[wgpu::BindGroupEntry {
-                binding: 0,
-                resource: wgpu::BindingResource::TextureView(&hiz_dummy_view),
-            }],
-        });
-        let hiz_downsample_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("world hiz downsample"),
-            entries: &[
-                wgpu::BindGroupLayoutEntry {
+            };
+            let storage_rw = wgpu::BindingType::Buffer {
+                ty: wgpu::BufferBindingType::Storage { read_only: false },
+                has_dynamic_offset: false,
+                min_binding_size: None,
+            };
+            let cull_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                label: Some("world cull"),
+                entries: &[
+                    compute(0, uniform),
+                    compute(1, storage),
+                    compute(2, storage),
+                    compute(3, storage_rw),
+                    compute(4, storage_rw),
+                    compute(5, storage_rw),
+                    compute(6, storage_rw),
+                    compute(7, storage_rw),
+                ],
+            });
+            let dispatch_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                label: Some("world cull dispatch"),
+                entries: &[compute(0, storage_rw)],
+            });
+            let hiz_cull_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                label: Some("world cull hiz"),
+                entries: &[wgpu::BindGroupLayoutEntry {
                     binding: 0,
                     visibility: wgpu::ShaderStages::COMPUTE,
                     ty: wgpu::BindingType::Texture {
@@ -4121,40 +4125,55 @@ impl WorldPipelines {
                         multisampled: false,
                     },
                     count: None,
+                }],
+            });
+            let hiz_dummy_tex = Arc::new(crate::tracked::texture(
+                gpu,
+                crate::tracked::GpuMemoryKind::Targets,
+                &wgpu::TextureDescriptor {
+                    label: Some("world hiz dummy"),
+                    size: wgpu::Extent3d { width: 1, height: 1, depth_or_array_layers: 1 },
+                    mip_level_count: 1,
+                    sample_count: 1,
+                    dimension: wgpu::TextureDimension::D2,
+                    format: wgpu::TextureFormat::R32Float,
+                    usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+                    view_formats: &[],
                 },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 1,
-                    visibility: wgpu::ShaderStages::COMPUTE,
-                    ty: wgpu::BindingType::StorageTexture {
-                        access: wgpu::StorageTextureAccess::WriteOnly,
-                        format: wgpu::TextureFormat::R32Float,
-                        view_dimension: wgpu::TextureViewDimension::D2,
-                    },
-                    count: None,
+            ));
+            gpu.queue.write_texture(
+                wgpu::TexelCopyTextureInfo {
+                    texture: hiz_dummy_tex.raw(),
+                    mip_level: 0,
+                    origin: wgpu::Origin3d::ZERO,
+                    aspect: wgpu::TextureAspect::All,
                 },
-            ],
-        });
-        let hiz_module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("world hiz"),
-            source: wgpu::ShaderSource::Wgsl(include_str!("world_hiz.wgsl").into()),
-        });
-        let hiz_downsample_pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("world hiz downsample"),
-            bind_group_layouts: &[Some(&hiz_downsample_layout)],
-            immediate_size: 0,
-        });
-        let hiz_downsample = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-            label: Some("world hiz downsample"),
-            layout: Some(&hiz_downsample_pipeline_layout),
-            module: &hiz_module,
-            entry_point: Some("cs_hiz_downsample"),
-            compilation_options: wgpu::PipelineCompilationOptions::default(),
-            cache: None,
-        });
-        let make_resolve_layout = |label, depth_binding, multisampled| {
-            device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-                label: Some(label),
+                &0.0f32.to_le_bytes(),
+                wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(4), rows_per_image: Some(1) },
+                wgpu::Extent3d { width: 1, height: 1, depth_or_array_layers: 1 },
+            );
+            let hiz_dummy_view = hiz_dummy_tex.create_view(&wgpu::TextureViewDescriptor::default());
+            let hiz_dummy_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("world hiz dummy"),
+                layout: &hiz_cull_layout,
+                entries: &[wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::TextureView(&hiz_dummy_view),
+                }],
+            });
+            let hiz_downsample_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                label: Some("world hiz downsample"),
                 entries: &[
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 0,
+                        visibility: wgpu::ShaderStages::COMPUTE,
+                        ty: wgpu::BindingType::Texture {
+                            sample_type: wgpu::TextureSampleType::Float { filterable: false },
+                            view_dimension: wgpu::TextureViewDimension::D2,
+                            multisampled: false,
+                        },
+                        count: None,
+                    },
                     wgpu::BindGroupLayoutEntry {
                         binding: 1,
                         visibility: wgpu::ShaderStages::COMPUTE,
@@ -4165,74 +4184,129 @@ impl WorldPipelines {
                         },
                         count: None,
                     },
-                    wgpu::BindGroupLayoutEntry {
-                        binding: depth_binding,
-                        visibility: wgpu::ShaderStages::COMPUTE,
-                        ty: wgpu::BindingType::Texture {
-                            sample_type: wgpu::TextureSampleType::Depth,
-                            view_dimension: wgpu::TextureViewDimension::D2,
-                            multisampled,
-                        },
-                        count: None,
-                    },
                 ],
-            })
-        };
-        let hiz_resolve_msaa_layout = make_resolve_layout("world hiz resolve msaa", 2, true);
-        let hiz_resolve_single_layout = make_resolve_layout("world hiz resolve single", 3, false);
-        let make_resolve_pipe = |label, bg_layout: &wgpu::BindGroupLayout, entry| {
-            let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-                label: Some(label),
-                bind_group_layouts: &[Some(bg_layout)],
+            });
+            let hiz_module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+                label: Some("world hiz"),
+                source: wgpu::ShaderSource::Wgsl(include_str!("world_hiz.wgsl").into()),
+            });
+            let hiz_downsample_pipeline_layout =
+                device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                    label: Some("world hiz downsample"),
+                    bind_group_layouts: &[Some(&hiz_downsample_layout)],
+                    immediate_size: 0,
+                });
+            let hiz_downsample = Arc::new(device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                label: Some("world hiz downsample"),
+                layout: Some(&hiz_downsample_pipeline_layout),
+                module: &hiz_module,
+                entry_point: Some("cs_hiz_downsample"),
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+                cache: None,
+            }));
+            let make_resolve_layout = |label, depth_binding, multisampled| {
+                device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                    label: Some(label),
+                    entries: &[
+                        wgpu::BindGroupLayoutEntry {
+                            binding: 1,
+                            visibility: wgpu::ShaderStages::COMPUTE,
+                            ty: wgpu::BindingType::StorageTexture {
+                                access: wgpu::StorageTextureAccess::WriteOnly,
+                                format: wgpu::TextureFormat::R32Float,
+                                view_dimension: wgpu::TextureViewDimension::D2,
+                            },
+                            count: None,
+                        },
+                        wgpu::BindGroupLayoutEntry {
+                            binding: depth_binding,
+                            visibility: wgpu::ShaderStages::COMPUTE,
+                            ty: wgpu::BindingType::Texture {
+                                sample_type: wgpu::TextureSampleType::Depth,
+                                view_dimension: wgpu::TextureViewDimension::D2,
+                                multisampled,
+                            },
+                            count: None,
+                        },
+                    ],
+                })
+            };
+            let hiz_resolve_msaa_layout = make_resolve_layout("world hiz resolve msaa", 2, true);
+            let hiz_resolve_single_layout = make_resolve_layout("world hiz resolve single", 3, false);
+            let make_resolve_pipe = |label, bg_layout: &wgpu::BindGroupLayout, entry| {
+                let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                    label: Some(label),
+                    bind_group_layouts: &[Some(bg_layout)],
+                    immediate_size: 0,
+                });
+                Arc::new(device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                    label: Some(label),
+                    layout: Some(&layout),
+                    module: &hiz_module,
+                    entry_point: Some(entry),
+                    compilation_options: wgpu::PipelineCompilationOptions::default(),
+                    cache: None,
+                }))
+            };
+            let hiz_resolve_msaa =
+                make_resolve_pipe("world hiz resolve msaa", &hiz_resolve_msaa_layout, "cs_hiz_resolve_msaa");
+            let hiz_resolve_single = make_resolve_pipe(
+                "world hiz resolve single",
+                &hiz_resolve_single_layout,
+                "cs_hiz_resolve_single",
+            );
+            let cull_pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some("world cull"),
+                bind_group_layouts: &[Some(&cull_layout), Some(&dispatch_layout), Some(&hiz_cull_layout)],
                 immediate_size: 0,
             });
-            device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-                label: Some(label),
-                layout: Some(&layout),
-                module: &hiz_module,
-                entry_point: Some(entry),
-                compilation_options: wgpu::PipelineCompilationOptions::default(),
-                cache: None,
-            })
+            let scan_pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some("world scan"),
+                bind_group_layouts: &[Some(&cull_layout), Some(&dispatch_layout)],
+                immediate_size: 0,
+            });
+            let scatter_pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some("world cull scatter"),
+                bind_group_layouts: &[Some(&cull_layout)],
+                immediate_size: 0,
+            });
+            let cull_compute = |label, layout: &wgpu::PipelineLayout, entry_point| {
+                Arc::new(device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                    label: Some(label),
+                    layout: Some(layout),
+                    module: &cull_module,
+                    entry_point: Some(entry_point),
+                    compilation_options: wgpu::PipelineCompilationOptions::default(),
+                    cache: None,
+                }))
+            };
+            let cull = cull_compute("world cull", &cull_pipeline_layout, "cs_cull");
+            let cull_phase2 = cull_compute("world cull phase2", &cull_pipeline_layout, "cs_cull_phase2");
+            let scan = cull_compute("world scan draws", &scan_pipeline_layout, "cs_scan_draws");
+            let scan_phase2 =
+                cull_compute("world scan draws phase2", &scan_pipeline_layout, "cs_scan_draws_phase2");
+            let scatter =
+                cull_compute("world scatter clusters", &scatter_pipeline_layout, "cs_scatter_clusters");
+            (
+                cull_layout,
+                dispatch_layout,
+                hiz_cull_layout,
+                hiz_dummy_tex,
+                hiz_dummy_group,
+                hiz_downsample_layout,
+                hiz_downsample,
+                hiz_resolve_msaa_layout,
+                hiz_resolve_single_layout,
+                hiz_resolve_msaa,
+                hiz_resolve_single,
+                crate::renderer::ResourceStamp::new(),
+                cull,
+                cull_phase2,
+                scan,
+                scan_phase2,
+                scatter,
+            )
         };
-        let hiz_resolve_msaa =
-            make_resolve_pipe("world hiz resolve msaa", &hiz_resolve_msaa_layout, "cs_hiz_resolve_msaa");
-        let hiz_resolve_single = make_resolve_pipe(
-            "world hiz resolve single",
-            &hiz_resolve_single_layout,
-            "cs_hiz_resolve_single",
-        );
-        let cull_pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("world cull"),
-            bind_group_layouts: &[Some(&cull_layout), Some(&dispatch_layout), Some(&hiz_cull_layout)],
-            immediate_size: 0,
-        });
-        let scan_pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("world scan"),
-            bind_group_layouts: &[Some(&cull_layout), Some(&dispatch_layout)],
-            immediate_size: 0,
-        });
-        let scatter_pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("world cull scatter"),
-            bind_group_layouts: &[Some(&cull_layout)],
-            immediate_size: 0,
-        });
-        let cull_compute = |label, layout: &wgpu::PipelineLayout, entry_point| {
-            device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-                label: Some(label),
-                layout: Some(layout),
-                module: &cull_module,
-                entry_point: Some(entry_point),
-                compilation_options: wgpu::PipelineCompilationOptions::default(),
-                cache: None,
-            })
-        };
-        let cull = cull_compute("world cull", &cull_pipeline_layout, "cs_cull");
-        let cull_phase2 = cull_compute("world cull phase2", &cull_pipeline_layout, "cs_cull_phase2");
-        let scan = cull_compute("world scan draws", &scan_pipeline_layout, "cs_scan_draws");
-        let scan_phase2 =
-            cull_compute("world scan draws phase2", &scan_pipeline_layout, "cs_scan_draws_phase2");
-        let scatter = cull_compute("world scatter clusters", &scatter_pipeline_layout, "cs_scatter_clusters");
         Self {
             layout,
             emitter_dummy,
@@ -4259,7 +4333,7 @@ impl WorldPipelines {
             hiz_resolve_single_layout,
             hiz_resolve_msaa,
             hiz_resolve_single,
-            hiz_stamp: crate::renderer::ResourceStamp::new(),
+            hiz_stamp,
             cull,
             cull_phase2,
             scan,
@@ -9734,9 +9808,13 @@ impl WorldGpu {
                 }
                 p.grow_visible_clusters(gpu, pipelines, arena, sv, si, new_cap);
             }
-            let p = self.persistent.as_ref().expect("made above");
-            crate::tracked::write_buffer(gpu, &p.uniform, 0, bytemuck::bytes_of(uniform));
-            uploaded_bytes += size_of::<WorldUniform>() as u64;
+            let p = self.persistent.as_mut().expect("made above");
+            let uniform_bytes: &[u8; size_of::<WorldUniform>()] = bytemuck::cast_ref(uniform);
+            if p.last_uniform.as_ref() != Some(uniform_bytes) {
+                crate::tracked::write_buffer(gpu, &p.uniform, 0, uniform_bytes);
+                p.last_uniform = Some(*uniform_bytes);
+                uploaded_bytes += size_of::<WorldUniform>() as u64;
+            }
             if let Some(palette) = &palette_data {
                 crate::tracked::write_buffer(gpu, &p.palette, 0, bytemuck::cast_slice(palette));
                 uploaded_bytes += size_of_val(palette) as u64;
@@ -9783,8 +9861,13 @@ impl WorldGpu {
                     hiz,
                 );
                 cull.hiz_params[3] = if sway_on { self.wind_state.wind2[3].max(0.0) } else { 0.0 };
-                crate::tracked::write_buffer(gpu, &p.cull_uniform, 0, bytemuck::bytes_of(&cull));
-                uploaded_bytes += size_of::<CullUniform>() as u64;
+                let cull_bytes: &[u8; size_of::<CullUniform>()] = bytemuck::cast_ref(&cull);
+                let p = self.persistent.as_mut().expect("made above");
+                if p.last_cull_uniform.as_ref() != Some(cull_bytes) {
+                    crate::tracked::write_buffer(gpu, &p.cull_uniform, 0, cull_bytes);
+                    p.last_cull_uniform = Some(*cull_bytes);
+                    uploaded_bytes += size_of::<CullUniform>() as u64;
+                }
                 uploaded_bytes += upload_diff_slice(gpu, &p.draws, 0, draws, &mut self.uploaded_draws);
             }
             if palette_dirty {
@@ -11860,6 +11943,8 @@ impl Persistent {
             visible_clusters,
             visible_clusters_cap,
             cull_uniform,
+            last_uniform: None,
+            last_cull_uniform: None,
             bind_group_lit,
             bind_group_data,
             cull_group,

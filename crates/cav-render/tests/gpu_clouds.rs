@@ -1847,3 +1847,50 @@ fn gpu_cd2_cd4_k_slice_convergence_and_1080p_three_way_benchmark() {
         }
     }
 }
+
+#[test]
+fn gpu_c2_noise_compute_matches_cpu_within_one_code() {
+    let gpu = Gpu::new().expect("the GPU tier needs an adapter");
+    let renderer = Renderer::new(&gpu);
+    {
+        let mut cg = renderer.clouds_gpu().lock().unwrap();
+        cg.rung = CloudRung::VolumetricC2;
+        cg.spec = CloudSpec::fair_weather_cumulus();
+    }
+    let scene = empty_sky_scene();
+    let mut view = ViewSpec::framing(&scene, NamedView::South, Projection::Perspective, DrawStyle::Shaded);
+    view.pitch = 15.0;
+    view.look = Some(LookSpec::beauty());
+    let target = PaneTarget::new(&gpu, [64, 64]);
+    let frame = Frame {
+        scene: &scene,
+        view: &view,
+        highlight: None,
+        time: Time::ZERO,
+        content: PaneContent::Scene,
+        span: None,
+        voxels: None,
+        world: None,
+        lod: None,
+    };
+    renderer.draw_complete(&gpu, &target, frame).expect("draw_complete C2 noise init");
+
+    let (gpu_shape, gpu_erosion) = renderer
+        .clouds_gpu()
+        .lock()
+        .unwrap()
+        .read_c2_noise_textures(&gpu)
+        .expect("readback C2 noise")
+        .expect("C2 resources must be allocated");
+    let cpu_shape = cav_core::clouds::canonical_shape_noise_128();
+    let cpu_erosion = cav_core::clouds::canonical_erosion_noise_32();
+    assert_eq!(gpu_shape.len(), cpu_shape.len());
+    assert_eq!(gpu_erosion.len(), cpu_erosion.len());
+
+    let max_shape_diff =
+        gpu_shape.iter().zip(cpu_shape.iter()).map(|(a, b)| a.abs_diff(*b)).max().unwrap_or(0);
+    let max_erosion_diff =
+        gpu_erosion.iter().zip(cpu_erosion.iter()).map(|(a, b)| a.abs_diff(*b)).max().unwrap_or(0);
+    assert!(max_shape_diff <= 1, "GPU vs CPU 128^3 shape noise max texel diff = {max_shape_diff} > 1");
+    assert!(max_erosion_diff <= 1, "GPU vs CPU 32^3 erosion noise max texel diff = {max_erosion_diff} > 1");
+}
