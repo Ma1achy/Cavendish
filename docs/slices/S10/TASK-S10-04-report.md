@@ -59,3 +59,37 @@ Let $\Omega = \mathbf{x}_0 + [0, n_x h) \times [0, n_y h) \times [0, n_z h)$ be 
 | WS4 | River (`steady_river_silent` 3600 s + `river_level_change`) | Steady river (`7200` steps = `3600 s`, `CFL < 0.5`): `std(Delta_Phi) < 1.2e-6 rad` via `WaterResponseWeights::dot_clsvof`, `OpenBoundaryMassLedger` rel remainder `<= 1e-12`, `max |div u| <= 1e-12 1/s`. Transient level change (`>= 40` steps): monotonic stage gauge, `OpenBoundaryMassLedger` rel remainder `<= 1e-12`, phase tracks rising slab within `<= 3e-3` relative. | **`InflowPlus1PctControl`** (`u_in = 1.01 * U_0`, `u_out = U_0`) produces stage rise `> 1%` of depth and phase `std > 1.2e-6 rad`. |
 | WS5 | Waterfall stand-in (continuity-thinning ballistic sheet) | Exact analytic & grid mass (`<= 1e-12` analytic / `<= 1e-3` grid), open flux balance `<= 1e-12`, linear $Q$-sweep (`<= 1e-12` analytic / `<= 1e-2` grid), and $H$-sweep matching 1D Gauss–Legendre line integral (`<= 1e-10` analytic / `<= 5e-3` grid via `WaterResponseWeights`). | **`ConstantThicknessSheetControl`** ($d(z) = d_0$) overpredicts mass & phase by `> 20%`; **`BoussinesqOnlyControl`** fails by `> 90%`. |
 | WS6 | Validation suite integration (`cav_validate::case!`) | `"fluid.water_scenarios"` registers and passes `WS1`–`WS5` gates and all paired failing controls in `< 10 s` total debug runtime (`water_scenarios_tests`). | All paired controls (`DepthHalvedControl`, `BoussinesqOnlyControl`, `0.8 * g`, unshifted $t = 0$, `OmitDisplacedWaterControl`, `DensityPlus10PctControl`, `InflowPlus1PctControl`, `ConstantThicknessSheetControl`) fail their respective gates. |
+
+
+## 2. Measured Results
+
+### Implementation summary
+
+- **`crates/cav-core/src/fluid/free_surface.rs` (re-exported from `crates/cav-core/src/fluid/mod.rs`):**
+  - Added [`FaceFlowBc`] (`Wall`, `Inflow { velocity_m_s, surface_z_m }`, `OutflowMatchedVelocity { velocity_m_s }`, `OutflowPressure { p_kin_prime }`) and [`DomainFlowBcs`] (default `DomainFlowBcs::sealed()`, `is_all_wall()`, `validate()`) plus `flow_bcs: DomainFlowBcs` on [`FreeSurfaceParams`] and `last_boundary_inflow_m3` / `last_boundary_outflow_m3` accessors on [`ClsvofGrid`].
+  - Updated `sweep_vof_axis`, `advect_diffuse_momentum`, `project_ghost_fluid_pressure`, `extrapolate_velocity_into_air`, `face_vel_{x,y,z}`, and `max_speed` to honour open inflow/outflow BCs while keeping all-`Wall` (`TASK-S10-01..03`) execution bit-identical.
+  - Added `pub(crate) tvd_momentum: bool` (default `false`) on `FreeSurfaceParams` for second-order van Leer TVD momentum advection on the sharp-front Martin & Moyce dam break, and masked degenerate 1-cell slab axes in `reconstruct_mixed_normal` so 2D slab sloshing preserves `~5e-13` odd symmetry.
+- **`crates/cav-core/src/fluid/water_scenarios.rs` (re-exported from `crates/cav-core/src/fluid/mod.rs`):**
+  - Implemented `WaterScenarioControl`, `OpenBoundaryMassLedger`, `MARTIN_MOYCE_N2_TABLE2`, `WaterfallStandIn`, report structs, and scenario runners: `run_tank_slosh`, `run_tank_fill`, `run_dam_break_martin_moyce`, `run_boat_floating_and_passing`, `run_steady_river`, `run_steady_river_pressure_outlet`, `run_river_level_change`, and `run_waterfall_stand_in`.
+- **`crates/cav-core/src/fluid/water_scenarios_tests.rs` (wired in `crates/cav-core/src/fluid/mod.rs`):**
+  - Implemented `ws1_tank_slosh_and_open_patch_fill`, `ws2_dam_break_martin_moyce_table2`, `ws3_boat_floating_and_passing_dipole`, `ws4_steady_river_one_hour_and_level_change`, `ws5_waterfall_stand_in_continuity_thinning`, and `cav_validate::case!` `validation_water_scenarios` (`"fluid.water_scenarios"`).
+
+### Measured results (`cav-core::fluid::water_scenarios_tests`, 6 tests passed in `9.535 s`)
+
+| Gate | Measured value | Criterion | Paired failing control | Status |
+|---|---|---|---|---|
+| WS1 (`ws1_tank_slosh_and_open_patch_fill`, `0.436 s`) | Slosh: `freq_rel_err = 0.0034` (`0.34%`), `odd_symmetry_err = 5.380e-13`, `ledger_rel_remainder = 1.237e-15`. Fill (`>= 40` steps): `delta_z_rel_err = 0.0000`, `rel_rem = 2.102e-16`, `phase_rel_err = 1.322e-4`. | Slosh `<= 1%` freq, `<= 1e-12` odd sym, `<= 1e-13` rem; Fill `<= 1%` $\Delta z$, `<= 1e-12` rem, `<= 2e-3` phase. | `DepthHalvedControl`: `0.2068` (`20.68% > 5%`); `BoussinesqOnlyControl`: `1.0000` (`100% > 90%`). | PASS |
+| WS2 (`ws2_dam_break_martin_moyce_table2`, `0.932 s`) | `table_norm_err = 0.9269` (`max_table_rel_err = 0.0506`), `peak_dZ_dT = 1.6777`, `max_mass_rel_err = 1.974e-15`, `max_ledger_rel_remainder = 1.550e-15`. | Table 2 norm err `<= 1.0` (`max(5%, 1*h)`), peak `dZ/dT` in `[1.5, 1.8]`, mass & rem `<= 1e-12`. | `0.8 * g`: `0.1267` (`12.67% > 9%`); unshifted `t = 0`: `0.1637` (`16.37% > 15%`). | PASS |
+| WS3 (`ws3_boat_floating_and_passing_dipole`, `2.177 s`) | `draught_rel_err = 0.0000`, `max_coupled_div = 2.117e-13 1/s`, `water_mass_rel_err = 2.124e-15`, `dipole_to_bare_ratio = 0.0683`. | Draught `<= 2%`, div `<= 1e-11 1/s`, mass `<= 1e-12`, dipole `< 0.5x` bare-boat monopole. | `OmitDisplacedWaterControl`: `14.64x` (`> 2x`); `DensityPlus10PctControl`: `0.1047` (`10.47% > 5%`). | PASS |
+| WS4 (`ws4_steady_river_one_hour_and_level_change`, `0.371 s`) | Steady (`7200` steps = `3600 s`): `phase_std_rad = 1.574e-12 rad`, `rel_rem = 0.000e0`, `max_div_liquid = 0.000e0 1/s`, `elapsed_s = 0.188 s` (`OutflowPressure` 40-step also `< 1.2e-6 rad`, `<= 1e-12` rem/div). Rise (`>= 40` steps): monotonic, `rel_rem = 1.304e-16`, `max_phase_rel_err = 1.624e-3`. | Steady: `std < 1.2e-6 rad`, rem & div `<= 1e-12`. Rise: monotonic, rem `<= 1e-12`, phase `<= 3e-3`. | `InflowPlus1PctControl`: `stage_rise_frac = 0.0250` (`2.50% > 1%`), `phase_std_rad = 4.092e-2 rad` (`> 1.2e-6 rad`). | PASS |
+| WS5 (`ws5_waterfall_stand_in_continuity_thinning`, `0.852 s`) | `analytic_mass_rel_err = 3.917e-16`, `grid_mass_rel_err = 8.226e-15`, `flux_balance_rel_err = 1.579e-16`, `q_sweep_analytic = 8.200e-15`, `q_sweep_grid = 3.381e-3`, `h_sweep_analytic = 2.987e-14`, `h_sweep_grid = 3.586e-3`. | Analytic mass `<= 1e-12`, grid mass `<= 1e-3`, flux `<= 1e-12`, `Q`-sweep `<= 1e-12` / `<= 1e-2`, `H`-sweep `<= 1e-10` / `<= 5e-3`. | `ConstantThicknessSheetControl`: mass `1.9771` (`197.7% > 20%`), phase `2.7071` (`270.7% > 20%`); `BoussinesqOnlyControl`: `1.0000` (`100% > 90%`). | PASS |
+| WS6 (`validation_water_scenarios`, `4.753 s`) | `"fluid.water_scenarios"` passed (asserts `elapsed_s < 10.0 s`; suite total `9.535 s`). | All `WS1`–`WS5` gates & 8 paired failing controls in `< 10 s` debug runtime. | All paired controls verified failing their gates. | PASS |
+
+### Verification ledger (via `cargo-s25.ps1`)
+
+- **Formatting:** `cargo fmt --check` — passed (exit `0`).
+- **Clippy:** `cargo clippy -p cav-core --all-targets -- -D warnings` — passed (exit `0`, zero warnings).
+- **`water_scenarios_tests` (`cargo nextest run -p cav-core -E 'test(fluid::water_scenarios_tests::)' --nocapture`):** `6 passed; 0 failed` (`629` skipped) in `9.535 s`.
+- **Quick fluid suite (`cargo nextest run -p cav-core -E 'test(fluid::) and not test(slow_) and not test(gpu_)'`):** `90 passed; 0 failed` (`545` skipped) in `35.461 s`, including all `TASK-S8`, `TASK-S9`, and `TASK-S10-01..03` tests.
+- **Static checks:** Zero `unsafe` and zero `#[cfg(target_arch = "wasm32")]` across `free_surface.rs`, `water_scenarios.rs`, and `water_scenarios_tests.rs`; zero files added to `scenes/library/`.
+- **Test floor (`xtask/floors.txt`):** bumped `quick 2599` -> `quick 2605` (`+6` quick tests).
