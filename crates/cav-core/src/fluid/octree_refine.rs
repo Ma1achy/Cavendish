@@ -27,13 +27,16 @@ use super::octree_projection::{OctreeFluidState, OctreeMgHierarchy, OctreePoisso
 use super::response::{FluidResponseMap, FluidResponseSpec, collect_flight_nodes, eval_cell_response};
 use super::{FluidError, FluidResponseControl};
 use crate::Vec3;
+use crate::forward::Reading;
+use crate::voxel::kernel::cube_potential;
 use crate::voxel::morton::{block, child};
 
-/// Paired failing control-arm selector for goal-oriented octree refinement (`TASK-S9-03`).
+/// Paired failing control-arm selector for goal-oriented octree refinement (`TASK-S9-03`, `TASK-S9-05`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum GoalRefinementControl {
     /// Production goal-oriented dual-weighted tower-response indicator, hysteresis dead band,
-    /// budget-capped 2:1 balanced refinement, and conservative regrid + MGPCG re-projection.
+    /// budget-capped 2:1 balanced refinement, conservative perturbation transfer, and dipole-augmented
+    /// piecewise-linear gravity readout.
     #[default]
     None,
     /// `GR2` Control A: refines the entire domain uniformly down to `min_level` (ignoring spatial
@@ -46,9 +49,18 @@ pub enum GoalRefinementControl {
     /// `GR3` failing control: eliminates the hysteresis dead band (`coarsen_threshold = refine_threshold`),
     /// causing refine/coarsen chatter across small indicator oscillations.
     NoHysteresisControl,
-    /// `GR4` failing control: performs non-conservative unweighted injection during regrid,
+    /// `GR4` / `RS3` failing control: performs non-conservative unweighted injection during regrid,
     /// breaking scalar mass conservation (`> 1e-3`).
     NonConservativeRegridControl,
+    /// `RS1` failing control: omits the piecewise-linear dipole moment $\mathbf{m}^{(1)}_\ell \cdot \mathbf{g}_\ell$
+    /// during gravity readout, creating $O(h^2 \nabla R \cdot \mathbf{g})$ step jumps across regrids.
+    MonopoleOnlyReadoutControl,
+    /// `RS2` failing control: transfers raw $\theta$ rather than perturbation $\theta' = \theta - \theta_{\text{ref}}(z)$
+    /// across regrids, causing $O(h^2 \theta''_{\text{ref}})$ curvature mismatch on nonlinear profiles.
+    RawThetaTransferControl,
+    /// `RS1` / `RS3` failing control: uses piecewise-constant injection prolongation (`OctreeControl::PiecewiseConstantProlongControl`)
+    /// when splitting leaves during regridding.
+    PiecewiseConstantProlongControl,
 }
 
 /// Instantaneous tower gravitational response map over the leaves of an [`OctreeGrid`] (`TASK-S9-03`).
@@ -62,6 +74,9 @@ pub struct OctreeResponseMap {
     pub mass_weights_rad_kg: Vec<f64>,
     /// Per-leaf volume-integrated density-anomaly weight `w_l = V_l * W_mass[l]` in `rad/(kg/m^3)`.
     pub density_weights_rad_per_kg_m3: Vec<f64>,
+    /// Per-leaf first-order dipole moment $\mathbf{m}^{(1)}_\ell = \int_{\Omega_\ell} R(\mathbf{x})(\mathbf{x} - \mathbf{c}_\ell)\,dV$
+    /// in `rad*m/(kg/m^3)` (empty unless built via [`Self::build_with_dipole`] / [`Self::build_readout_with_dipole`]).
+    pub dipole_weights_rad_m_per_kg_m3: Vec<Vec3>,
     /// Spatial gradient `grad R(c_l)` of mass sensitivity in `rad/(kg*m)`.
     pub grad_r_rad_per_kg_m: Vec<Vec3>,
     /// Leaf cell volumes `V_l = h_l^3` in cubic metres.
@@ -74,7 +89,7 @@ impl OctreeResponseMap {
     /// # Errors
     /// Returns [`FluidError::InvalidParams`] if `spec` is invalid.
     pub fn build(grid: &OctreeGrid, spec: FluidResponseSpec) -> Result<Self, FluidError> {
-        Self::build_internal(grid, spec, &[], true)
+        Self::build_internal(grid, spec, &[], true, false)
     }
 
     /// Builds an instantaneous tower response map without computing spatial gradients `grad_r`
@@ -83,7 +98,7 @@ impl OctreeResponseMap {
     /// # Errors
     /// Returns [`FluidError::InvalidParams`] if `spec` is invalid.
     pub fn build_readout(grid: &OctreeGrid, spec: FluidResponseSpec) -> Result<Self, FluidError> {
-        Self::build_internal(grid, spec, &[], false)
+        Self::build_internal(grid, spec, &[], false, false)
     }
 
     /// Builds an instantaneous tower response map using explicit flight-time panel `breaks_s`.
@@ -95,7 +110,43 @@ impl OctreeResponseMap {
         spec: FluidResponseSpec,
         breaks_s: &[f64],
     ) -> Result<Self, FluidError> {
-        Self::build_internal(grid, spec, breaks_s, true)
+        Self::build_internal(grid, spec, breaks_s, true, false)
+    }
+
+    /// Builds an instantaneous tower response map including spatial gradients `grad_r` and
+    /// converged first-order dipole moments [`Self::dipole_weights_rad_m_per_kg_m3`].
+    ///
+    /// # Errors
+    /// Returns [`FluidError::InvalidParams`] if `spec` is invalid.
+    pub fn build_with_dipole(grid: &OctreeGrid, spec: FluidResponseSpec) -> Result<Self, FluidError> {
+        Self::build_internal(grid, spec, &[], true, true)
+    }
+
+    /// Builds a readout tower response map with converged first-order dipole moments
+    /// [`Self::dipole_weights_rad_m_per_kg_m3`] and zero-filled `grad_r`.
+    ///
+    /// # Errors
+    /// Returns [`FluidError::InvalidParams`] if `spec` is invalid.
+    pub fn build_readout_with_dipole(grid: &OctreeGrid, spec: FluidResponseSpec) -> Result<Self, FluidError> {
+        Self::build_internal(grid, spec, &[], false, true)
+    }
+
+    /// Builds a dipole-equipped tower response map using explicit flight-time panel `breaks_s`.
+    ///
+    /// # Errors
+    /// Returns [`FluidError::InvalidParams`] if `spec` is invalid.
+    pub fn build_with_dipole_and_breaks(
+        grid: &OctreeGrid,
+        spec: FluidResponseSpec,
+        breaks_s: &[f64],
+    ) -> Result<Self, FluidError> {
+        Self::build_internal(grid, spec, breaks_s, true, true)
+    }
+
+    /// Returns `true` when first-order dipole weights are populated for all leaves.
+    #[must_use]
+    pub fn has_dipole_weights(&self) -> bool {
+        self.dipole_weights_rad_m_per_kg_m3.len() == self.density_weights_rad_per_kg_m3.len()
     }
 
     fn build_internal(
@@ -103,14 +154,18 @@ impl OctreeResponseMap {
         spec: FluidResponseSpec,
         breaks_s: &[f64],
         compute_grad: bool,
+        compute_dipole: bool,
     ) -> Result<Self, FluidError> {
         spec.validate()?;
         let nodes = collect_flight_nodes(&spec.instrument, breaks_s);
         let n = grid.leaf_count();
         let mut mass_weights_rad_kg = Vec::with_capacity(n);
         let mut density_weights_rad_per_kg_m3 = Vec::with_capacity(n);
+        let mut dipole_weights_rad_m_per_kg_m3 =
+            if compute_dipole { Vec::with_capacity(n) } else { Vec::new() };
         let mut grad_r_rad_per_kg_m = Vec::with_capacity(n);
         let mut leaf_volumes_m3 = Vec::with_capacity(n);
+        let dipole_ctx = if compute_dipole { Some(DipoleContext::new(spec, &nodes)) } else { None };
 
         for &leaf in grid.leaves() {
             let centre = leaf.centre(&grid.dims);
@@ -179,8 +234,12 @@ impl OctreeResponseMap {
                 Vec3::ZERO
             };
 
+            let w_rho = w_mass * vol;
+            if let Some(ref ctx) = dipole_ctx {
+                dipole_weights_rad_m_per_kg_m3.push(ctx.eval_leaf_dipole(centre, h, w_rho));
+            }
             mass_weights_rad_kg.push(w_mass);
-            density_weights_rad_per_kg_m3.push(w_mass * vol);
+            density_weights_rad_per_kg_m3.push(w_rho);
             grad_r_rad_per_kg_m.push(grad_r);
             leaf_volumes_m3.push(vol);
         }
@@ -190,6 +249,7 @@ impl OctreeResponseMap {
             spec,
             mass_weights_rad_kg,
             density_weights_rad_per_kg_m3,
+            dipole_weights_rad_m_per_kg_m3,
             grad_r_rad_per_kg_m,
             leaf_volumes_m3,
         })
@@ -269,6 +329,125 @@ impl OctreeResponseMap {
         }
         let delta_rho = state_density_anomaly(state)?;
         self.contribute_density_anomaly(&delta_rho)
+    }
+
+    /// Evaluates the piecewise-linear dipole-augmented octree gravity signal
+    /// `sum_l (w_l * delta_rho_l + m^(1)_l . g_l)` (`rad`), skipping solid cells when `solid` is
+    /// provided (`0` = fluid, `!= 0` = solid).
+    ///
+    /// # Errors
+    /// Returns [`FluidError::InvalidParams`] if dipole weights were not built or `delta_rho` has
+    /// non-finite entries, or [`FluidError::MaskMismatch`] if buffer lengths/dims mismatch.
+    pub fn dot_density_anomaly_linear(
+        &self,
+        grid: &OctreeGrid,
+        delta_rho: &[f64],
+        solid: Option<&[u8]>,
+    ) -> Result<f64, FluidError> {
+        Ok(self.contribute_density_anomaly_linear(grid, delta_rho, solid)?.total_phase_rad)
+    }
+
+    /// Builds signed per-leaf dipole-augmented gravity phase contributions
+    /// `C_l = w_l * delta_rho_l + m^(1)_l . g_l` (`rad`), skipping solid cells when `solid` is provided.
+    ///
+    /// # Errors
+    /// Returns [`FluidError::InvalidParams`] if dipole weights were not built or `delta_rho` has
+    /// non-finite entries, or [`FluidError::MaskMismatch`] if buffer lengths/dims mismatch.
+    pub fn contribute_density_anomaly_linear(
+        &self,
+        grid: &OctreeGrid,
+        delta_rho: &[f64],
+        solid: Option<&[u8]>,
+    ) -> Result<OctreeContributionMap, FluidError> {
+        let n = self.density_weights_rad_per_kg_m3.len();
+        if grid.dims != self.dims || grid.leaf_count() != n {
+            return Err(FluidError::MaskMismatch(
+                "OctreeGrid dims or leaf count do not match OctreeResponseMap".into(),
+            ));
+        }
+        if !self.has_dipole_weights() {
+            return Err(FluidError::InvalidParams(
+                "OctreeResponseMap was built without dipole weights; use build_with_dipole or build_readout_with_dipole"
+                    .into(),
+            ));
+        }
+        if delta_rho.len() != n {
+            return Err(FluidError::MaskMismatch(format!(
+                "delta_rho length {} does not match octree leaf count {n}",
+                delta_rho.len()
+            )));
+        }
+        if let Some(s) = solid
+            && s.len() != n
+        {
+            return Err(FluidError::MaskMismatch(format!(
+                "solid length {} does not match octree leaf count {n}",
+                s.len()
+            )));
+        }
+        let mut leaf_mass_kg = Vec::with_capacity(n);
+        let mut leaf_phase_rad = Vec::with_capacity(n);
+        let mut total_phase_rad = 0.0_f64;
+
+        for i in 0..n {
+            let dr = delta_rho[i];
+            if !dr.is_finite() {
+                return Err(FluidError::InvalidParams(format!(
+                    "non-finite density anomaly at leaf {i}: {dr}"
+                )));
+            }
+            if solid.is_some_and(|s| s[i] != 0) {
+                leaf_mass_kg.push(0.0);
+                leaf_phase_rad.push(0.0);
+                continue;
+            }
+            let mass = dr * self.leaf_volumes_m3[i];
+            let grad_dr = grid.reconstruct_gradient_with_solid(i, delta_rho, solid);
+            let phase = self.density_weights_rad_per_kg_m3[i] * dr
+                + self.dipole_weights_rad_m_per_kg_m3[i].dot(grad_dr);
+            leaf_mass_kg.push(mass);
+            leaf_phase_rad.push(phase);
+            total_phase_rad += phase;
+        }
+
+        Ok(OctreeContributionMap { spec: self.spec, leaf_mass_kg, leaf_phase_rad, total_phase_rad })
+    }
+
+    /// Evaluates dipole-augmented piecewise-linear per-leaf contributions from an [`OctreeFluidState`],
+    /// skipping solid cells and using solid-aware gradient reconstruction.
+    ///
+    /// # Errors
+    /// Returns [`FluidError::MaskMismatch`] if `state` domain dims or leaf count mismatches this map,
+    /// or [`FluidError::InvalidParams`] if dipole weights are missing or any `theta` entry is non-finite.
+    pub fn contribute_fluid_state_linear(
+        &self,
+        state: &OctreeFluidState,
+    ) -> Result<OctreeContributionMap, FluidError> {
+        if state.op.grid.dims != self.dims {
+            return Err(FluidError::MaskMismatch(
+                "OctreeFluidState dims do not match OctreeResponseMap".into(),
+            ));
+        }
+        let delta_rho = state_density_anomaly(state)?;
+        self.contribute_density_anomaly_linear(&state.op.grid, &delta_rho, Some(&state.op.mask.solid))
+    }
+
+    /// Evaluates fluid-state gravity readout under `control`: uses [`Self::contribute_fluid_state`]
+    /// (monopole-only) under [`GoalRefinementControl::MonopoleOnlyReadoutControl`], and
+    /// [`Self::contribute_fluid_state_linear`] otherwise.
+    ///
+    /// # Errors
+    /// Propagates errors from [`Self::contribute_fluid_state`] or [`Self::contribute_fluid_state_linear`].
+    pub fn contribute_fluid_state_with_control(
+        &self,
+        state: &OctreeFluidState,
+        control: GoalRefinementControl,
+    ) -> Result<OctreeContributionMap, FluidError> {
+        if control == GoalRefinementControl::MonopoleOnlyReadoutControl {
+            self.contribute_fluid_state(state)
+        } else {
+            self.contribute_fluid_state_linear(state)
+        }
     }
 
     /// Reorders weights onto a uniform [`FluidResponseMap`] when `grid` is fully refined (`level == 0`).
@@ -783,6 +962,228 @@ pub struct GoalRefinementReport {
     pub max_div_after: f64,
 }
 
+/// Ledger record for a single adaptive regrid event (`TASK-S9-05`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct RegridEvent {
+    /// Simulation step index at which the regrid occurred.
+    pub step: usize,
+    /// Octree leaf count immediately before regridding.
+    pub leaves_before: usize,
+    /// Octree leaf count immediately after regridding.
+    pub leaves_after: usize,
+    /// Fluid scalar mass immediately before regridding (`scalar_mass()`).
+    pub mass_before: f64,
+    /// Fluid scalar mass immediately after regridding (`scalar_mass()`).
+    pub mass_after: f64,
+    /// Tower gravity signal `Delta phi` immediately before regridding, radians.
+    pub phi_before: f64,
+    /// Tower gravity signal `Delta phi` immediately after regridding, radians.
+    pub phi_after: f64,
+    /// Regrid signal jump `phi_after - phi_before`, radians.
+    pub delta_phi_regrid: f64,
+}
+
+struct GlRule {
+    nodes: Vec<f64>,
+    weights: Vec<f64>,
+}
+
+impl GlRule {
+    fn new(order: usize) -> Self {
+        let mut nodes = vec![0.0_f64; order];
+        let mut weights = vec![0.0_f64; order];
+        let m = order.div_ceil(2);
+        let n_f = order as f64;
+        for i in 0..m {
+            let mut z = (std::f64::consts::PI * (i as f64 + 0.75) / (n_f + 0.5)).cos();
+            let mut pp = 0.0_f64;
+            for _ in 0..16 {
+                let mut p1 = 1.0_f64;
+                let mut p2 = 0.0_f64;
+                for j in 1..=order {
+                    let p3 = p2;
+                    p2 = p1;
+                    let j_f = j as f64;
+                    p1 = ((2.0 * j_f - 1.0) * z * p2 - (j_f - 1.0) * p3) / j_f;
+                }
+                pp = n_f * (z * p1 - p2) / (z * z - 1.0);
+                let z1 = z;
+                z = z1 - p1 / pp;
+                if (z - z1).abs() <= 1e-16 {
+                    break;
+                }
+            }
+            let w = 2.0 / ((1.0 - z * z) * pp * pp);
+            nodes[i] = -z;
+            nodes[order - 1 - i] = z;
+            weights[i] = w;
+            weights[order - 1 - i] = w;
+        }
+        Self { nodes, weights }
+    }
+}
+
+struct DipoleContext<'a> {
+    spec: FluidResponseSpec,
+    nodes: &'a [(f64, f64, f64, f64)],
+    singularities: Vec<Vec3>,
+    gl4: GlRule,
+    gl5: GlRule,
+    gl6: GlRule,
+}
+
+impl<'a> DipoleContext<'a> {
+    fn new(spec: FluidResponseSpec, nodes: &'a [(f64, f64, f64, f64)]) -> Self {
+        let mut singularities = Vec::with_capacity(nodes.len() * 4);
+        let heights = [0.0, spec.instrument.ifo_separation];
+        for &(_, _, lower, upper) in nodes {
+            for h_sep in heights {
+                singularities.push(Vec3::new(spec.tower.x, spec.tower.y, spec.tower.z + h_sep + lower));
+                singularities.push(Vec3::new(spec.tower.x, spec.tower.y, spec.tower.z + h_sep + upper));
+            }
+        }
+        Self { spec, nodes, singularities, gl4: GlRule::new(4), gl5: GlRule::new(5), gl6: GlRule::new(6) }
+    }
+
+    fn box_dist_to_singularities(&self, centre: Vec3, h: f64) -> f64 {
+        let half = 0.5 * h;
+        let mut min_d2 = f64::INFINITY;
+        for &s in &self.singularities {
+            let dx = ((s.x - centre.x).abs() - half).max(0.0);
+            let dy = ((s.y - centre.y).abs() - half).max(0.0);
+            let dz = ((s.z - centre.z).abs() - half).max(0.0);
+            min_d2 = min_d2.min(dx * dx + dy * dy + dz * dz);
+        }
+        min_d2.sqrt()
+    }
+
+    fn eval_dipole_gl(&self, centre: Vec3, h: f64, rule: &GlRule) -> Vec3 {
+        let half = 0.5 * h;
+        let dip_scale = half * half * half * half;
+        let heights = [0.0, self.spec.instrument.ifo_separation];
+        let phase_scale = self.spec.instrument.phase_scale();
+        let mut m_sum = Vec3::ZERO;
+        for (&xi, &wx) in rule.nodes.iter().zip(rule.weights.iter()) {
+            let dx = centre.x + half * xi - self.spec.tower.x;
+            let dx2 = dx * dx;
+            for (&eta, &wy) in rule.nodes.iter().zip(rule.weights.iter()) {
+                let dy = centre.y + half * eta - self.spec.tower.y;
+                let across = dx2 + dy * dy;
+                let wxy = wx * wy;
+                for (&zeta, &wz) in rule.nodes.iter().zip(rule.weights.iter()) {
+                    let dz = centre.z + half * zeta - self.spec.tower.z;
+                    let mut sum0 = 0.0_f64;
+                    let mut sum1 = 0.0_f64;
+                    for &(_, weight, lower, upper) in self.nodes {
+                        let b0 = heights[0] + lower - dz;
+                        let a0 = heights[0] + upper - dz;
+                        let d0 = -((across + a0 * a0).sqrt().recip() - (across + b0 * b0).sqrt().recip());
+                        let b1 = heights[1] + lower - dz;
+                        let a1 = heights[1] + upper - dz;
+                        let d1 = -((across + a1 * a1).sqrt().recip() - (across + b1 * b1).sqrt().recip());
+                        sum0 += weight * d0;
+                        sum1 += weight * d1;
+                    }
+                    let r_val = Reading { lower: phase_scale * sum0, upper: phase_scale * sum1 }
+                        .channel(self.spec.channel, self.spec.instrument.sign);
+                    let w = wxy * wz * r_val;
+                    m_sum = m_sum + Vec3::new(xi * w, eta * w, zeta * w);
+                }
+            }
+        }
+        m_sum * dip_scale
+    }
+
+    fn eval_leaf_dipole(&self, centre: Vec3, h: f64, _w_rho: f64) -> Vec3 {
+        let dist = self.box_dist_to_singularities(centre, h);
+        if dist >= 10.0 * h {
+            return self.eval_dipole_gl(centre, h, &self.gl4);
+        }
+        if dist >= 5.0 * h {
+            return self.eval_dipole_gl(centre, h, &self.gl5);
+        }
+        if dist >= 2.8 * h {
+            return self.eval_dipole_gl(centre, h, &self.gl6);
+        }
+        self.eval_dipole_closed_form(centre, h)
+    }
+
+    /// Exact closed-form evaluation of `int_Omega R(x) (x - c) dV` for near-tower / singular leaves
+    /// via the Divergence Theorem `int_Omega (x - s)/r dV = oint r n dS` and `cube_potential`.
+    fn eval_dipole_closed_form(&self, centre: Vec3, h: f64) -> Vec3 {
+        let heights = [0.0, self.spec.instrument.ifo_separation];
+        let mut sum = [Vec3::ZERO; 2];
+        for &(_, weight, lower, upper) in self.nodes {
+            for (idx, &h_sep) in heights.iter().enumerate() {
+                let s_below =
+                    Vec3::new(self.spec.tower.x, self.spec.tower.y, self.spec.tower.z + h_sep + lower);
+                let s_above =
+                    Vec3::new(self.spec.tower.x, self.spec.tower.y, self.spec.tower.z + h_sep + upper);
+                let dip = point_inv_r_dipole(centre, h, s_below) - point_inv_r_dipole(centre, h, s_above);
+                sum[idx] = sum[idx] + dip * weight;
+            }
+        }
+        let scale = self.spec.instrument.phase_scale();
+        let x = Reading { lower: scale * sum[0].x, upper: scale * sum[1].x }
+            .channel(self.spec.channel, self.spec.instrument.sign);
+        let y = Reading { lower: scale * sum[0].y, upper: scale * sum[1].y }
+            .channel(self.spec.channel, self.spec.instrument.sign);
+        let z = Reading { lower: scale * sum[0].z, upper: scale * sum[1].z }
+            .channel(self.spec.channel, self.spec.instrument.sign);
+        Vec3::new(x, y, z)
+    }
+}
+
+/// Evaluates `int_Omega (x - c) / |x - s| dV` over cube `centre + [-h/2, h/2]^3` in closed form.
+fn point_inv_r_dipole(centre: Vec3, h: f64, s: Vec3) -> Vec3 {
+    let half = 0.5 * h;
+    let d = centre - s;
+    let xs = [d.x - half, d.x + half];
+    let ys = [d.y - half, d.y + half];
+    let zs = [d.z - half, d.z + half];
+
+    let mut surf = Vec3::ZERO;
+    for (i, &x) in xs.iter().enumerate() {
+        for (j, &y) in ys.iter().enumerate() {
+            for (k, &z) in zs.iter().enumerate() {
+                let sign = if (i + j + k) % 2 == 1 { 1.0 } else { -1.0 };
+                let r = (x * x + y * y + z * z).sqrt();
+                let fx = face_antideriv_r(y, z, x, r);
+                let fy = face_antideriv_r(z, x, y, r);
+                let fz = face_antideriv_r(x, y, z, r);
+                surf = surf + Vec3::new(fx, fy, fz) * sign;
+            }
+        }
+    }
+
+    let vol = h * h * h;
+    let int_inv_r = -cube_potential(vol, h, d);
+    surf + (s - centre) * int_inv_r
+}
+
+/// Exact antiderivative `F(u, v; a)` satisfying `d^2 F / (du dv) = sqrt(a^2 + u^2 + v^2)`.
+#[inline]
+fn face_antideriv_r(u: f64, v: f64, a: f64, r: f64) -> f64 {
+    if r == 0.0 {
+        return 0.0;
+    }
+    let a2 = a * a;
+    let u2 = u * u;
+    let v2 = v * v;
+    let safe_ln = |t: f64, others: f64| -> f64 {
+        let sum = t + r;
+        let arg = if t < 0.0 && sum < 1e-6 * r { others / (r - t) } else { sum };
+        if arg > 0.0 { arg.ln() } else { 0.0 }
+    };
+    let t_uvr = (1.0 / 3.0) * u * v * r;
+    let c_u = (1.0 / 6.0) * u * (u2 + 3.0 * a2);
+    let t_ln_v = if c_u == 0.0 { 0.0 } else { c_u * safe_ln(v, a2 + u2) };
+    let c_v = (1.0 / 6.0) * v * (v2 + 3.0 * a2);
+    let t_ln_u = if c_v == 0.0 { 0.0 } else { c_v * safe_ln(u, a2 + v2) };
+    let t_atan = if a == 0.0 { 0.0 } else { (1.0 / 3.0) * a * a2 * ((u * v) / (a * r)).atan() };
+    t_uvr + t_ln_v + t_ln_u - t_atan
+}
+
 /// Evaluates the conservative sub-cell average of continuous field `f(x)` over `leaf` (exact
 /// average over all `level == 0` sub-cells up to 4x4x4 quadrature).
 fn leaf_average_field<F: Fn(Vec3) -> f64>(leaf: OctreeLeaf, dims: &OctreeDims, f: &F) -> f64 {
@@ -957,8 +1358,9 @@ where
 }
 
 /// Regrids an [`OctreeFluidState`] using goal-oriented tower-response indicators with hysteresis,
-/// leaf-budget enforcement, strictly conservative scalar transfer, conservative face-velocity
-/// transfer, and `S9-02` `MGPCG` divergence-free re-projection.
+/// leaf-budget enforcement, strictly conservative scalar perturbation transfer
+/// ($\theta' = \theta - \theta_{\text{ref}}(z)$), conservative face-velocity transfer, and `S9-02`
+/// `MGPCG` divergence-free re-projection.
 ///
 /// # Errors
 /// Returns [`FluidError`] if `config`/`specs` fail validation, `dt <= 0` or non-finite, or
@@ -975,25 +1377,63 @@ pub fn regrid_fluid_state_by_response(
         return Err(FluidError::InvalidParams(format!("dt must be positive and finite, got {dt}")));
     }
     let leaves_before = state.op.grid.leaf_count();
-    let mass_before = state.scalar_mass();
+    let pert_mass_before = state.perturbation_scalar_mass();
+    let raw_theta_mode = config.control == GoalRefinementControl::RawThetaTransferControl;
+    let pwc_prolong = config.control == GoalRefinementControl::PiecewiseConstantProlongControl;
+    let non_conservative = config.control == GoalRefinementControl::NonConservativeRegridControl;
+    let href = state.params.hydrostatic_ref;
+
+    let to_transferred_scalar = |grid: &OctreeGrid, theta: &[f64], solid: &[u8]| -> Vec<f64> {
+        if raw_theta_mode {
+            theta.to_vec()
+        } else {
+            grid.leaves()
+                .iter()
+                .enumerate()
+                .map(
+                    |(i, leaf)| {
+                        if solid[i] != 0 { 0.0 } else { theta[i] - href.eval(leaf.centre(&grid.dims).z) }
+                    },
+                )
+                .collect()
+        }
+    };
+
+    let from_transferred_scalar = |grid: &OctreeGrid, scalar: &[f64], solid: &[u8]| -> Vec<f64> {
+        if raw_theta_mode {
+            scalar.to_vec()
+        } else {
+            grid.leaves()
+                .iter()
+                .enumerate()
+                .map(
+                    |(i, leaf)| {
+                        if solid[i] != 0 { 0.0 } else { scalar[i] + href.eval(leaf.centre(&grid.dims).z) }
+                    },
+                )
+                .collect()
+        }
+    };
 
     if config.control == GoalRefinementControl::UniformGridControl {
         let mut cur_grid = state.op.grid.clone();
-        let mut cur_theta = state.theta.clone();
         let mut cur_solid: Vec<u8> = state.op.mask.solid.clone();
+        let mut cur_scalar = to_transferred_scalar(&cur_grid, &state.theta, &cur_solid);
         while cur_grid.leaves().iter().any(|l| l.level > config.min_level) {
             let split_mask: Vec<bool> =
                 cur_grid.leaves().iter().map(|l| l.level > config.min_level).collect();
-            let (next_g, next_th) = cur_grid.prolong_selected(&cur_theta, &split_mask)?;
+            let (next_g, next_sc) =
+                cur_grid.prolong_selected_with_solid(&cur_scalar, &split_mask, Some(&cur_solid))?;
             let next_sol =
                 inherit_solid_on_split(&cur_grid, &cur_solid, &step_from_mask(&cur_grid, &split_mask));
             cur_grid = next_g;
-            cur_theta = next_th;
+            cur_scalar = next_sc;
             cur_solid = next_sol;
         }
-        let next_state = rebuild_and_project_state(state, cur_grid, cur_theta, &cur_solid, dt)?;
-        let mass_after = next_state.scalar_mass();
-        let mass_rel_err = (mass_after - mass_before).abs() / mass_before.abs().max(1.0);
+        let new_theta = from_transferred_scalar(&cur_grid, &cur_scalar, &cur_solid);
+        let next_state = rebuild_and_project_state(state, cur_grid, new_theta, &cur_solid, dt)?;
+        let pert_mass_after = next_state.perturbation_scalar_mass();
+        let mass_rel_err = (pert_mass_after - pert_mass_before).abs() / pert_mass_before.abs().max(1.0);
         let max_div_after = next_state.max_divergence();
         let leaves_after = next_state.op.grid.leaf_count();
         return Ok((
@@ -1011,23 +1451,22 @@ pub fn regrid_fluid_state_by_response(
     }
 
     let mut cur_grid = state.op.grid.clone();
-    let mut cur_theta = state.theta.clone();
     let mut cur_solid: Vec<u8> = state.op.mask.solid.clone();
+    let mut cur_scalar = to_transferred_scalar(&cur_grid, &state.theta, &cur_solid);
     let mut passes = 0usize;
     let mut total_refined = 0usize;
     let mut total_coarsened = 0usize;
     let eff_coarsen = config.effective_coarsen_threshold();
-    let non_conservative = config.control == GoalRefinementControl::NonConservativeRegridControl;
 
     if cur_grid.leaf_count() > config.max_leaves {
-        let dr = density_anomaly_from_theta(&cur_grid, &cur_theta, &cur_solid, state);
+        let dr = density_anomaly_from_scalar(&cur_grid, &cur_scalar, &cur_solid, state, raw_theta_mode);
         let resp = MultiTowerResponseMap::build(&cur_grid, specs, mode.clone())?;
         let ind =
             compute_goal_indicators_with_solid(&cur_grid, &resp, &dr, Some(&cur_solid), config.control)?;
         let etas: Vec<f64> = ind.iter().map(|b| b.eta_rad).collect();
-        let (next_g, next_th, next_sol, merged_init) = enforce_leaf_budget(
+        let (next_g, next_sc, next_sol, merged_init) = enforce_leaf_budget(
             cur_grid,
-            cur_theta,
+            cur_scalar,
             cur_solid,
             etas,
             config.max_level,
@@ -1035,23 +1474,23 @@ pub fn regrid_fluid_state_by_response(
             non_conservative,
         )?;
         cur_grid = next_g;
-        cur_theta = next_th;
+        cur_scalar = next_sc;
         cur_solid = next_sol;
         total_coarsened += merged_init;
     }
 
     for _ in 0..config.max_passes {
         passes += 1;
-        let dr = density_anomaly_from_theta(&cur_grid, &cur_theta, &cur_solid, state);
+        let dr = density_anomaly_from_scalar(&cur_grid, &cur_scalar, &cur_solid, state, raw_theta_mode);
         let resp = MultiTowerResponseMap::build(&cur_grid, specs, mode.clone())?;
         let indicators =
             compute_goal_indicators_with_solid(&cur_grid, &resp, &dr, Some(&cur_solid), config.control)?;
         let etas: Vec<f64> = indicators.iter().map(|b| b.eta_rad).collect();
 
         // Phase A: conservative coarsening of homogeneous sibling groups (all-fluid or all-solid).
-        let (next_g, next_th, next_sol, merged_here) = coarsen_homogeneous_pass(
+        let (next_g, next_sc, next_sol, merged_here) = coarsen_homogeneous_pass(
             cur_grid,
-            cur_theta,
+            cur_scalar,
             cur_solid,
             etas,
             eff_coarsen,
@@ -1059,13 +1498,13 @@ pub fn regrid_fluid_state_by_response(
             non_conservative,
         )?;
         cur_grid = next_g;
-        cur_theta = next_th;
+        cur_scalar = next_sc;
         cur_solid = next_sol;
         total_coarsened += merged_here;
 
         // Re-evaluate indicators after coarsening if any merge occurred.
         let indicators = if merged_here > 0 {
-            let dr2 = density_anomaly_from_theta(&cur_grid, &cur_theta, &cur_solid, state);
+            let dr2 = density_anomaly_from_scalar(&cur_grid, &cur_scalar, &cur_solid, state, raw_theta_mode);
             let resp2 = MultiTowerResponseMap::build(&cur_grid, specs, mode.clone())?;
             compute_goal_indicators_with_solid(&cur_grid, &resp2, &dr2, Some(&cur_solid), config.control)?
         } else {
@@ -1092,10 +1531,16 @@ pub fn regrid_fluid_state_by_response(
         let split_here =
             target_opt.as_ref().map_or(0, |tg| (tg.leaf_count().saturating_sub(cur_grid.leaf_count())) / 7);
         if let Some(target_grid) = target_opt {
-            let (next_g, next_th, next_sol) =
-                transfer_fields_to_target(&cur_grid, &target_grid, &cur_theta, &cur_solid, non_conservative)?;
+            let (next_g, next_sc, next_sol) = transfer_fields_to_target(
+                &cur_grid,
+                &target_grid,
+                &cur_scalar,
+                &cur_solid,
+                non_conservative,
+                pwc_prolong,
+            )?;
             cur_grid = next_g;
-            cur_theta = next_th;
+            cur_scalar = next_sc;
             cur_solid = next_sol;
             total_refined += split_here;
         }
@@ -1104,9 +1549,14 @@ pub fn regrid_fluid_state_by_response(
         }
     }
 
-    let next_state = rebuild_and_project_state(state, cur_grid, cur_theta, &cur_solid, dt)?;
-    let mass_after = next_state.scalar_mass();
-    let mass_rel_err = (mass_after - mass_before).abs() / mass_before.abs().max(1.0);
+    let new_theta = from_transferred_scalar(&cur_grid, &cur_scalar, &cur_solid);
+    let next_state = rebuild_and_project_state(state, cur_grid, new_theta, &cur_solid, dt)?;
+    let pert_mass_after = next_state.perturbation_scalar_mass();
+    let mass_rel_err = if raw_theta_mode {
+        (next_state.scalar_mass() - state.scalar_mass()).abs() / state.scalar_mass().abs().max(1.0)
+    } else {
+        (pert_mass_after - pert_mass_before).abs() / pert_mass_before.abs().max(1.0)
+    };
     let max_div_after = next_state.max_divergence();
     let leaves_after = next_state.op.grid.leaf_count();
 
@@ -1122,6 +1572,99 @@ pub fn regrid_fluid_state_by_response(
             max_div_after,
         },
     ))
+}
+
+/// Regrids an [`OctreeFluidState`] via [`regrid_fluid_state_by_response`] and returns an explicit
+/// [`RegridEvent`] ledger entry recording pre/post leaf counts, scalar masses, and tower gravity
+/// phase signals (dipole-augmented under production [`GoalRefinementControl::None`], or monopole-only
+/// under [`GoalRefinementControl::MonopoleOnlyReadoutControl`]).
+///
+/// # Errors
+/// Returns [`FluidError`] if `specs` are invalid, `mode` weights mismatch `specs`, or regridding fails.
+pub fn regrid_fluid_state_with_ledger(
+    state: &OctreeFluidState,
+    specs: &[FluidResponseSpec],
+    mode: ResponseCombineMode,
+    config: GoalRefinementConfig,
+    dt: f64,
+    step: usize,
+) -> Result<(OctreeFluidState, GoalRefinementReport, RegridEvent), FluidError> {
+    if specs.is_empty() {
+        return Err(FluidError::InvalidParams(
+            "regrid_fluid_state_with_ledger requires at least one FluidResponseSpec".into(),
+        ));
+    }
+    if let ResponseCombineMode::WeightedDifference { ref weights } = mode
+        && weights.len() != specs.len()
+    {
+        return Err(FluidError::InvalidParams(format!(
+            "WeightedDifference weights length {} != tower count {}",
+            weights.len(),
+            specs.len()
+        )));
+    }
+    let phi_before = evaluate_fluid_state_signal(state, specs, &mode, config.control)?;
+    let mass_before = state.scalar_mass();
+    let (next_state, report) = regrid_fluid_state_by_response(state, specs, mode.clone(), config, dt)?;
+    let phi_after = evaluate_fluid_state_signal(&next_state, specs, &mode, config.control)?;
+    let mass_after = next_state.scalar_mass();
+    let event = RegridEvent {
+        step,
+        leaves_before: report.leaves_before,
+        leaves_after: report.leaves_after,
+        mass_before,
+        mass_after,
+        phi_before,
+        phi_after,
+        delta_phi_regrid: phi_after - phi_before,
+    };
+    Ok((next_state, report, event))
+}
+
+fn evaluate_fluid_state_signal(
+    state: &OctreeFluidState,
+    specs: &[FluidResponseSpec],
+    mode: &ResponseCombineMode,
+    control: GoalRefinementControl,
+) -> Result<f64, FluidError> {
+    let monopole_only = control == GoalRefinementControl::MonopoleOnlyReadoutControl;
+    let build_map = |spec: FluidResponseSpec| -> Result<OctreeResponseMap, FluidError> {
+        if monopole_only {
+            OctreeResponseMap::build_readout(&state.op.grid, spec)
+        } else {
+            OctreeResponseMap::build_readout_with_dipole(&state.op.grid, spec)
+        }
+    };
+    match mode {
+        ResponseCombineMode::MaxAbs => {
+            if specs.len() == 1 {
+                let map = build_map(specs[0])?;
+                Ok(map.contribute_fluid_state_with_control(state, control)?.total_phase_rad)
+            } else {
+                let mut max_abs = 0.0_f64;
+                for &spec in specs {
+                    let map = build_map(spec)?;
+                    let sig = map.contribute_fluid_state_with_control(state, control)?.total_phase_rad;
+                    max_abs = max_abs.max(sig.abs());
+                }
+                Ok(max_abs)
+            }
+        }
+        ResponseCombineMode::WeightedDifference { weights } => {
+            let mut sum = 0.0_f64;
+            for (&spec, &alpha) in specs.iter().zip(weights.iter()) {
+                if !alpha.is_finite() {
+                    return Err(FluidError::InvalidParams(
+                        "WeightedDifference weights must all be finite".into(),
+                    ));
+                }
+                let map = build_map(spec)?;
+                let sig = map.contribute_fluid_state_with_control(state, control)?.total_phase_rad;
+                sum += alpha * sig;
+            }
+            Ok(sum)
+        }
+    }
 }
 
 fn step_from_mask(grid: &OctreeGrid, mask: &[bool]) -> OctreeGrid {
@@ -1333,11 +1876,167 @@ fn enforce_leaf_budget(
     Ok((cur_grid, cur_theta, cur_solid, total_merged))
 }
 
-fn density_anomaly_from_theta(
+/// Regrids `state` directly onto a pre-built 2:1 balanced `target_grid` using conservative
+/// perturbation transfer ($\theta' = \theta - \theta_{\text{ref}}(z)$) and `MGPCG` re-projection.
+#[cfg(test)]
+pub(super) fn regrid_fluid_state_to_target(
+    state: &OctreeFluidState,
+    target_grid: &OctreeGrid,
+    control: GoalRefinementControl,
+    dt: f64,
+) -> Result<(OctreeFluidState, GoalRefinementReport), FluidError> {
+    if state.op.grid.dims != target_grid.dims {
+        return Err(FluidError::MaskMismatch("target_grid dims do not match OctreeFluidState dims".into()));
+    }
+    target_grid
+        .check_balanced()
+        .map_err(|_| FluidError::InvalidDims("target_grid must satisfy 2:1 balance".into()))?;
+    if !dt.is_finite() || dt <= 0.0 {
+        return Err(FluidError::InvalidParams(format!("dt must be positive and finite, got {dt}")));
+    }
+
+    let leaves_before = state.op.grid.leaf_count();
+    let pert_mass_before = state.perturbation_scalar_mass();
+    let raw_theta_mode = control == GoalRefinementControl::RawThetaTransferControl;
+    let pwc_prolong = control == GoalRefinementControl::PiecewiseConstantProlongControl;
+    let non_conservative = control == GoalRefinementControl::NonConservativeRegridControl;
+    let href = state.params.hydrostatic_ref;
+
+    let mut cur_grid = state.op.grid.clone();
+    let mut cur_solid: Vec<u8> = state.op.mask.solid.clone();
+    let mut cur_scalar: Vec<f64> = if raw_theta_mode {
+        state.theta.clone()
+    } else {
+        cur_grid
+            .leaves()
+            .iter()
+            .enumerate()
+            .map(|(i, leaf)| {
+                if cur_solid[i] != 0 {
+                    0.0
+                } else {
+                    state.theta[i] - href.eval(leaf.centre(&cur_grid.dims).z)
+                }
+            })
+            .collect()
+    };
+
+    // Step 1: coarsen homogeneous sibling groups in cur_grid that lie inside coarser leaves of target_grid.
+    let mut total_coarsened = 0usize;
+    loop {
+        let mut coarsen_keys: BTreeSet<(u32, u8)> = BTreeSet::new();
+        let leaves = cur_grid.leaves();
+        let n_leaves = leaves.len();
+        let mut i = 0usize;
+        while i < n_leaves {
+            let first = leaves[i];
+            if first.level < target_grid.dims.max_level
+                && i + 7 < n_leaves
+                && block(first.key, first.level + 1) == first.key
+            {
+                let s0 = cur_solid[i];
+                let p_key = first.key;
+                let p_lvl = first.level + 1;
+                let same_group = (0..8).all(|o| {
+                    let sib = leaves[i + o];
+                    sib.level == first.level
+                        && sib.key == child(p_key, p_lvl, o as u32)
+                        && cur_solid[i + o] == s0
+                });
+                let target_is_coarser = target_grid.index_table().get(first.key, first.level).is_none()
+                    && (p_lvl..=target_grid.dims.max_level)
+                        .any(|lvl| target_grid.index_table().get(block(first.key, lvl), lvl).is_some());
+                if same_group && target_is_coarser {
+                    for o in 0..8 {
+                        coarsen_keys.insert((leaves[i + o].key, first.level));
+                    }
+                    i += 8;
+                    continue;
+                }
+            }
+            i += 1;
+        }
+        if coarsen_keys.is_empty() {
+            break;
+        }
+        let prev_control = cur_grid.control;
+        if non_conservative {
+            cur_grid.control = OctreeControl::NonConservativeFluxControl;
+        }
+        let res = cur_grid
+            .coarsen_where(&cur_scalar, None, |leaf, _| coarsen_keys.contains(&(leaf.key, leaf.level)))?;
+        let merged_here = (cur_grid.leaf_count().saturating_sub(res.grid.leaf_count())) / 7;
+        if merged_here == 0 {
+            cur_grid.control = prev_control;
+            break;
+        }
+        let dummy_etas = vec![0.0_f64; cur_grid.leaf_count()];
+        let (next_sol, _) = inherit_solid_and_etas_on_coarsen(&cur_grid, &cur_solid, &dummy_etas, &res.grid);
+        cur_grid = res.grid;
+        cur_grid.control = prev_control;
+        cur_scalar = res.field;
+        cur_solid = next_sol;
+        total_coarsened += merged_here;
+    }
+
+    // Step 2: prolong remaining coarse leaves down to match target_grid.
+    let leaves_mid = cur_grid.leaf_count();
+    let (next_g, next_sc, next_sol) = transfer_fields_to_target(
+        &cur_grid,
+        target_grid,
+        &cur_scalar,
+        &cur_solid,
+        non_conservative,
+        pwc_prolong,
+    )?;
+    cur_grid = next_g;
+    cur_scalar = next_sc;
+    cur_solid = next_sol;
+    let total_refined = cur_grid.leaf_count().saturating_sub(leaves_mid) / 7;
+
+    let new_theta: Vec<f64> = if raw_theta_mode {
+        cur_scalar
+    } else {
+        cur_grid
+            .leaves()
+            .iter()
+            .enumerate()
+            .map(|(i, leaf)| {
+                if cur_solid[i] != 0 { 0.0 } else { cur_scalar[i] + href.eval(leaf.centre(&cur_grid.dims).z) }
+            })
+            .collect()
+    };
+
+    let next_state = rebuild_and_project_state(state, cur_grid, new_theta, &cur_solid, dt)?;
+    let pert_mass_after = next_state.perturbation_scalar_mass();
+    let mass_rel_err = if raw_theta_mode {
+        (next_state.scalar_mass() - state.scalar_mass()).abs() / state.scalar_mass().abs().max(1.0)
+    } else {
+        (pert_mass_after - pert_mass_before).abs() / pert_mass_before.abs().max(1.0)
+    };
+    let max_div_after = next_state.max_divergence();
+    let leaves_after = next_state.op.grid.leaf_count();
+
+    Ok((
+        next_state,
+        GoalRefinementReport {
+            passes: 1,
+            refined_leaves: total_refined,
+            coarsened_groups: total_coarsened,
+            leaves_before,
+            leaves_after,
+            mass_rel_err,
+            max_div_after,
+        },
+    ))
+}
+
+fn density_anomaly_from_scalar(
     grid: &OctreeGrid,
-    theta: &[f64],
+    scalar: &[f64],
     solid: &[u8],
     state: &OctreeFluidState,
+    raw_theta_mode: bool,
 ) -> Vec<f64> {
     let factor = -state.params.rho0 * state.params.beta;
     grid.leaves()
@@ -1346,9 +2045,11 @@ fn density_anomaly_from_theta(
         .map(|(i, leaf)| {
             if solid[i] != 0 {
                 0.0
-            } else {
+            } else if raw_theta_mode {
                 let z = leaf.centre(&grid.dims).z;
-                factor * (theta[i] - state.params.hydrostatic_ref.eval(z))
+                factor * (scalar[i] - state.params.hydrostatic_ref.eval(z))
+            } else {
+                factor * scalar[i]
             }
         })
         .collect()
@@ -1427,18 +2128,20 @@ fn select_budget_capped_target(
     Ok(best)
 }
 
-/// Transfers `theta` and `solid` level-by-level from `cur_grid` onto `target_grid` using
-/// conservative minmod-linear prolongation for `theta` (or deliberately biased transfer under
-/// `non_conservative`) and exact piecewise-constant parent inheritance for `solid`.
+/// Transfers `scalar` and `solid` level-by-level from `cur_grid` onto `target_grid` using
+/// conservative minmod-linear prolongation (or piecewise-constant injection under `pwc_prolong`, or
+/// deliberately biased transfer under `non_conservative`) and exact piecewise-constant parent
+/// inheritance for `solid`.
 fn transfer_fields_to_target(
     cur_grid: &OctreeGrid,
     target_grid: &OctreeGrid,
-    cur_theta: &[f64],
+    cur_scalar: &[f64],
     cur_solid: &[u8],
     non_conservative: bool,
+    pwc_prolong: bool,
 ) -> Result<(OctreeGrid, Vec<f64>, Vec<u8>), FluidError> {
     let mut grid = cur_grid.clone();
-    let mut theta = cur_theta.to_vec();
+    let mut theta = cur_scalar.to_vec();
     let mut solid = cur_solid.to_vec();
 
     loop {
@@ -1456,7 +2159,12 @@ fn transfer_fields_to_target(
             .iter()
             .map(|l| l.level == split_lvl && target_grid.index_table().get(l.key, l.level).is_none())
             .collect();
-        let (next_g, mut next_th) = grid.prolong_selected(&theta, &step_mask)?;
+        let prev_control = grid.control;
+        if pwc_prolong {
+            grid.control = OctreeControl::PiecewiseConstantProlongControl;
+        }
+        let (mut next_g, mut next_th) = grid.prolong_selected_with_solid(&theta, &step_mask, Some(&solid))?;
+        next_g.control = prev_control;
         let next_sol = inherit_solid_on_split(&grid, &solid, &next_g);
         if non_conservative {
             for v in &mut next_th {

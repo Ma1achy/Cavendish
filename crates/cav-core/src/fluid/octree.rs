@@ -1215,20 +1215,49 @@ impl OctreeGrid {
         field: &[f64],
         split_mask: &[bool],
     ) -> Result<(Self, Vec<f64>), FluidError> {
-        self.prolong_selected_with_limit(field, split_mask, MAX_OCTREE_LEAVES)
+        self.prolong_selected_with_limit_and_solid(field, split_mask, MAX_OCTREE_LEAVES, None)
     }
 
+    pub(super) fn prolong_selected_with_solid(
+        &self,
+        field: &[f64],
+        split_mask: &[bool],
+        solid: Option<&[u8]>,
+    ) -> Result<(Self, Vec<f64>), FluidError> {
+        self.prolong_selected_with_limit_and_solid(field, split_mask, MAX_OCTREE_LEAVES, solid)
+    }
+
+    #[cfg(test)]
     fn prolong_selected_with_limit(
         &self,
         field: &[f64],
         split_mask: &[bool],
         max_leaves: usize,
     ) -> Result<(Self, Vec<f64>), FluidError> {
+        self.prolong_selected_with_limit_and_solid(field, split_mask, max_leaves, None)
+    }
+
+    fn prolong_selected_with_limit_and_solid(
+        &self,
+        field: &[f64],
+        split_mask: &[bool],
+        max_leaves: usize,
+        solid: Option<&[u8]>,
+    ) -> Result<(Self, Vec<f64>), FluidError> {
         if field.len() != self.leaves.len() || split_mask.len() != self.leaves.len() {
             return Err(FluidError::MaskMismatch(format!(
                 "field/mask lengths ({}, {}) != leaf count {}",
                 field.len(),
                 split_mask.len(),
+                self.leaves.len()
+            )));
+        }
+        if let Some(s) = solid
+            && s.len() != self.leaves.len()
+        {
+            return Err(FluidError::MaskMismatch(format!(
+                "solid length {} != leaf count {}",
+                s.len(),
                 self.leaves.len()
             )));
         }
@@ -1247,7 +1276,7 @@ impl OctreeGrid {
         let mut pairs: Vec<(OctreeLeaf, f64)> = Vec::with_capacity(next_len);
         for (i, &leaf) in self.leaves.iter().enumerate() {
             if split_mask[i] && leaf.level > 0 {
-                let grad = self.reconstruct_gradient(i, field);
+                let grad = self.reconstruct_gradient_with_solid(i, field, solid);
                 let h = leaf.pitch(&self.dims);
                 let q = 0.25 * h;
                 let phi_p = field[i];
@@ -1422,9 +1451,16 @@ impl OctreeGrid {
         true
     }
 
-    /// Reconstructs a conservative cell gradient `(gx, gy, gz)` in leaf `leaf_idx` for prolongation.
-    fn reconstruct_gradient(&self, leaf_idx: usize, field: &[f64]) -> Vec3 {
-        if self.control == OctreeControl::PiecewiseConstantProlongControl {
+    /// Reconstructs a conservative cell gradient `(gx, gy, gz)` in leaf `leaf_idx` for prolongation,
+    /// optionally ignoring solid cells (`solid[i] != 0`).
+    pub(super) fn reconstruct_gradient_with_solid(
+        &self,
+        leaf_idx: usize,
+        field: &[f64],
+        solid: Option<&[u8]>,
+    ) -> Vec3 {
+        let is_solid = |idx: usize| solid.is_some_and(|s| s[idx] != 0);
+        if self.control == OctreeControl::PiecewiseConstantProlongControl || is_solid(leaf_idx) {
             return Vec3::ZERO;
         }
         let leaf = self.leaves[leaf_idx];
@@ -1440,25 +1476,37 @@ impl OctreeGrid {
             for (dir_idx, &positive) in [false, true].iter().enumerate() {
                 let nb = self.face_neighbour(leaf_idx, axis, positive);
                 let slot = ax_idx * 2 + dir_idx;
-                face_nbs[slot] = nb;
                 match nb {
-                    FaceNeighbour::Boundary => {}
-                    FaceNeighbour::Same(nb_idx) => {
-                        let d = self.leaves[nb_idx].centre(&self.dims) - p;
-                        samples.push((d, field[nb_idx] - phi_p));
+                    FaceNeighbour::Boundary => {
+                        face_nbs[slot] = FaceNeighbour::Boundary;
                     }
-                    FaceNeighbour::Coarse(nb_idx) => {
-                        let d = self.leaves[nb_idx].centre(&self.dims) - p;
-                        samples.push((d, field[nb_idx] - phi_p));
+                    FaceNeighbour::Same(nb_idx) | FaceNeighbour::Coarse(nb_idx) => {
+                        if is_solid(nb_idx) {
+                            face_nbs[slot] = FaceNeighbour::Boundary;
+                        } else {
+                            face_nbs[slot] = nb;
+                            let d = self.leaves[nb_idx].centre(&self.dims) - p;
+                            samples.push((d, field[nb_idx] - phi_p));
+                        }
                     }
                     FaceNeighbour::Fine(sub) => {
                         let mut avg_phi = 0.0;
                         let mut avg_c = Vec3::ZERO;
+                        let mut cnt = 0usize;
                         for &s_idx in &sub {
-                            avg_phi += 0.25 * field[s_idx];
-                            avg_c = avg_c + self.leaves[s_idx].centre(&self.dims) * 0.25;
+                            if !is_solid(s_idx) {
+                                avg_phi += field[s_idx];
+                                avg_c = avg_c + self.leaves[s_idx].centre(&self.dims);
+                                cnt += 1;
+                            }
                         }
-                        samples.push((avg_c - p, avg_phi - phi_p));
+                        if cnt == 0 {
+                            face_nbs[slot] = FaceNeighbour::Boundary;
+                        } else {
+                            face_nbs[slot] = nb;
+                            let inv = 1.0 / (cnt as f64);
+                            samples.push((avg_c * inv - p, avg_phi * inv - phi_p));
+                        }
                     }
                 }
             }
@@ -1466,7 +1514,8 @@ impl OctreeGrid {
 
         // Collect 26-neighbourhood bounds & samples (used for exact rank fallback, affine check,
         // and universal Barth-Jespersen monotonicity clamping).
-        let (nb_min, nb_max, extra_samples) = self.collect_26_neighbourhood(leaf_idx, field);
+        let (nb_min, nb_max, extra_samples) =
+            self.collect_26_neighbourhood_with_solid(leaf_idx, field, solid);
         if samples.len() < 3 {
             samples.extend(extra_samples.iter().map(|&(d, v)| (d, v - phi_p)));
         }
@@ -1507,7 +1556,7 @@ impl OctreeGrid {
                     s2_matches_affine = false;
                 }
                 (FaceNeighbour::Boundary, nb) => {
-                    if let Some(s2) = self.second_axial_slope(axis, true, nb, field, g_lin) {
+                    if let Some(s2) = self.second_axial_slope(axis, true, nb, field, g_lin, solid) {
                         if (s2 - g_ax).abs() > 1e-11 * scale {
                             s2_matches_affine = false;
                         }
@@ -1516,7 +1565,7 @@ impl OctreeGrid {
                     }
                 }
                 (nb, FaceNeighbour::Boundary) => {
-                    if let Some(s2) = self.second_axial_slope(axis, false, nb, field, g_lin) {
+                    if let Some(s2) = self.second_axial_slope(axis, false, nb, field, g_lin, solid) {
                         if (s2 - g_ax).abs() > 1e-11 * scale {
                             s2_matches_affine = false;
                         }
@@ -1543,16 +1592,16 @@ impl OctreeGrid {
             let neg_nb = face_nbs[ax_idx * 2];
             let pos_nb = face_nbs[ax_idx * 2 + 1];
 
-            let s_neg = self.axial_slope_from_face(p, h, phi_p, axis, false, neg_nb, field, g_lin);
-            let s_pos = self.axial_slope_from_face(p, h, phi_p, axis, true, pos_nb, field, g_lin);
+            let s_neg = self.axial_slope_from_face(p, h, phi_p, axis, false, neg_nb, field, g_lin, solid);
+            let s_pos = self.axial_slope_from_face(p, h, phi_p, axis, true, pos_nb, field, g_lin, solid);
 
             g_lim[ax_idx] = match (s_neg, s_pos) {
                 (Some(sn), Some(sp)) => minmod2(sn, sp),
                 (Some(sn), None) => self
-                    .second_axial_slope(axis, false, neg_nb, field, g_lin)
+                    .second_axial_slope(axis, false, neg_nb, field, g_lin, solid)
                     .map_or(0.0, |s2| minmod2(sn, s2)),
                 (None, Some(sp)) => self
-                    .second_axial_slope(axis, true, pos_nb, field, g_lin)
+                    .second_axial_slope(axis, true, pos_nb, field, g_lin, solid)
                     .map_or(0.0, |s2| minmod2(sp, s2)),
                 (None, None) => 0.0,
             };
@@ -1588,27 +1637,46 @@ impl OctreeGrid {
         nb: FaceNeighbour,
         field: &[f64],
         g_lin: Vec3,
+        solid: Option<&[u8]>,
     ) -> Option<f64> {
         let ax = axis.index();
         let [u_ax, v_ax] = axis.transverse_axes();
         let g_arr = [g_lin.x, g_lin.y, g_lin.z];
         let p_arr = [p.x, p.y, p.z];
+        let is_solid = |idx: usize| solid.is_some_and(|s| s[idx] != 0);
 
         match nb {
             FaceNeighbour::Boundary => None,
             FaceNeighbour::Same(nb_idx) => {
+                if is_solid(nb_idx) {
+                    return None;
+                }
                 let dist = h;
                 let s =
                     if positive { (field[nb_idx] - phi_p) / dist } else { (phi_p - field[nb_idx]) / dist };
                 Some(s)
             }
             FaceNeighbour::Fine(sub) => {
-                let avg = 0.25 * (field[sub[0]] + field[sub[1]] + field[sub[2]] + field[sub[3]]);
+                let mut sum = 0.0_f64;
+                let mut cnt = 0usize;
+                for &s_idx in &sub {
+                    if !is_solid(s_idx) {
+                        sum += field[s_idx];
+                        cnt += 1;
+                    }
+                }
+                if cnt == 0 {
+                    return None;
+                }
+                let avg = sum / (cnt as f64);
                 let dist = 0.75 * h;
                 let s = if positive { (avg - phi_p) / dist } else { (phi_p - avg) / dist };
                 Some(s)
             }
             FaceNeighbour::Coarse(nb_idx) => {
+                if is_solid(nb_idx) {
+                    return None;
+                }
                 let c = self.leaves[nb_idx].centre(&self.dims);
                 let c_arr = [c.x, c.y, c.z];
                 let du = c_arr[u_ax] - p_arr[u_ax];
@@ -1628,21 +1696,39 @@ impl OctreeGrid {
         first_nb: FaceNeighbour,
         field: &[f64],
         g_lin: Vec3,
+        solid: Option<&[u8]>,
     ) -> Option<f64> {
+        let is_solid = |idx: usize| solid.is_some_and(|s| s[idx] != 0);
         match first_nb {
             FaceNeighbour::Boundary => None,
             FaceNeighbour::Same(nb_idx) | FaceNeighbour::Coarse(nb_idx) => {
+                if is_solid(nb_idx) {
+                    return None;
+                }
                 let nb_leaf = self.leaves[nb_idx];
                 let nb_p = nb_leaf.centre(&self.dims);
                 let nb_h = nb_leaf.pitch(&self.dims);
                 let next_nb = self.face_neighbour(nb_idx, axis, positive);
-                self.axial_slope_from_face(nb_p, nb_h, field[nb_idx], axis, positive, next_nb, field, g_lin)
+                self.axial_slope_from_face(
+                    nb_p,
+                    nb_h,
+                    field[nb_idx],
+                    axis,
+                    positive,
+                    next_nb,
+                    field,
+                    g_lin,
+                    solid,
+                )
             }
             FaceNeighbour::Fine(sub) => {
-                // Aggregate slopes across all 4 fine sub-cells via minmod so affine fields match
-                // while T-junction steps never extrapolate from a single sub-cell.
+                // Aggregate slopes across all non-solid fine sub-cells via minmod so affine fields
+                // match while T-junction steps never extrapolate from a single sub-cell.
                 let mut combined: Option<f64> = None;
                 for &s_idx in &sub {
+                    if is_solid(s_idx) {
+                        continue;
+                    }
                     let s_leaf = self.leaves[s_idx];
                     let s_p = s_leaf.centre(&self.dims);
                     let s_h = s_leaf.pitch(&self.dims);
@@ -1656,6 +1742,7 @@ impl OctreeGrid {
                         next_nb,
                         field,
                         g_lin,
+                        solid,
                     )?;
                     combined = Some(match combined {
                         None => s_val,
@@ -1667,13 +1754,19 @@ impl OctreeGrid {
         }
     }
 
-    fn collect_26_neighbourhood(&self, leaf_idx: usize, field: &[f64]) -> (f64, f64, Vec<(Vec3, f64)>) {
+    fn collect_26_neighbourhood_with_solid(
+        &self,
+        leaf_idx: usize,
+        field: &[f64],
+        solid: Option<&[u8]>,
+    ) -> (f64, f64, Vec<(Vec3, f64)>) {
         let leaf = self.leaves[leaf_idx];
         let p = leaf.centre(&self.dims);
         let c = leaf.coords();
         let span = leaf.side_finest() as i32;
         let side = self.dims.finest_side() as i32;
         let step = if leaf.level > 0 { 1i32 << (leaf.level - 1) } else { 1 };
+        let is_solid = |idx: usize| solid.is_some_and(|s| s[idx] != 0);
 
         let mut min_v = field[leaf_idx];
         let mut max_v = field[leaf_idx];
@@ -1716,6 +1809,7 @@ impl OctreeGrid {
                                 if let Some(nb_idx) =
                                     self.table.find_containing_from(qc, 0, self.dims.max_level)
                                     && !seen.contains(&nb_idx)
+                                    && !is_solid(nb_idx)
                                 {
                                     seen.push(nb_idx);
                                     let val = field[nb_idx];
