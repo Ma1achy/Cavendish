@@ -45,16 +45,16 @@ All Wave 8J optimisations are **100% lossless** (bit-identical `BlockGrid` fine 
 5. `cav-render::rig::tests::rig_fast_path_min_pitch_palette_cache_and_suffix_quad_refs_match_full_rebuild`
 6. `cav-engine::world::tests::coalesced_cut_refresh_and_in_place_sync_lods_cuts_match_full_refresh`
 
-### Hardware GTX 1660 SUPER GPU Verification *(Pending Coordinator Run)*
+### Hardware GTX 1660 SUPER GPU Verification (`86e450b1`)
 
-- *(To be filled by coordinator after GTX 1660 SUPER `gpu_` nextest run.)*
+- **`56 / 56` targeted hardware GPU tests passed** on NVIDIA GeForce GTX 1660 SUPER (`cargo nextest run -j 1` across `gpu_sun_shadows`, `gpu_instanced_rigs`, `gpu_light_shadow`, `gpu_relight`, `gpu_light`, `gpu_world`, and `cav-render --lib` `gpu_` tests) with `0` failures and `0` regressions.
 
-### Live Chrome WebGPU 60 FPS Measurements *(Pending Coordinator Run)*
+### Live Chrome WebGPU 60 FPS Measurements (1280×720, 300 frames, GTX 1660 SUPER)
 
-| Scene | Before (`236d6857`, Wave 8I) | After (+ Wave 8J) | Gain |
+| Scene | Before (`236d6857`, Wave 8I) | After (`86e450b1`, + Wave 8J) | Gain |
 |---|---|---|---|
-| `sway-garden` | `85.1 FPS` (`100% ≥60`) | *(pending)* | *(pending)* |
-| `lighting-plaza` | `85.2 FPS` (`100% ≥60`) | *(pending)* | *(pending)* |
-| `aegean-village` | `71.9 FPS` (`83% ≥60`) | *(pending)* | *(pending)* |
-| `alpine-valley` | `66.7 FPS` (`75% ≥60`) | *(pending)* | *(pending)* |
-| `tree-arboretum` | `52.8 FPS` | *(pending)* | *(pending)* |
+| `sway-garden` | `85.1 FPS` (`100% ≥60`) | **`85.5 FPS`** (`p50 11.7`, `p95 13.4`, `max 14.6 ms`, **`100% ≥60`**) | `+0.4 FPS` (display-capped) |
+| `lighting-plaza` | `85.2 FPS` (`100% ≥60`) | **`85.5 FPS`** (`p50 11.7`, `p95 13.5`, `max 15.4 ms`, **`100% ≥60`**) | `+0.3 FPS` (display-capped) |
+| `aegean-village` | `71.9 FPS` (`83% ≥60`) | **`80.1 FPS`** (`p50 11.4`, `p95 22.0`, `max 43.2 ms`, **`88% ≥60`**) | **`+8.2 FPS` (`+11.4%`)**; `engine_step p95 7.80 -> 2.70 ms`, `render_prep 3.95 -> 1.47 ms` |
+| `alpine-valley` | `66.7 FPS` (`75% ≥60`) | **`75.5 FPS`** (`p50 11.4`, `p95 27.5`, `max 51.4 ms`, **`85% ≥60`**) | **`+8.8 FPS` (`+13.2%`)**; `render_prep p95 8.40 -> 2.10 ms` (**4× faster**), `render_submit p95 9.80 -> 1.30 ms` (**7.5× faster**) |
+| `tree-arboretum` | `52.8 FPS` | **`55.7 FPS`** (`p50 17.8`, `p95 23.3`, `max 44.5 ms`) | **`+2.9 FPS` (`+5.5%`)**; `engine_step p95 7.40 -> 4.90 ms` (remaining `render_prep` is static `Layer::Forest` world-voxel trees, retired next in the Unified Articulated Trees PR) |
