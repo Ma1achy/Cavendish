@@ -20,7 +20,7 @@ use super::stamp::StampedField;
 pub use super::surface_mesh::{
     DEFAULT_MAX_OCTREE_WIRE_BOXES, FluidFreeSurfaceData, FluidSurfaceMesh, FluidSurfaceMode,
     OctreeWireVertex, SurfaceMeshVertex, extract_free_surface_mesh, extract_octree_wireframe_lines,
-    octree_level_colour,
+    extract_octree_wireframe_lines_local, octree_level_colour,
 };
 use super::{FluidDims, FluidScalar, MacGrid};
 

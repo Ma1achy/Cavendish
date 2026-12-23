@@ -172,7 +172,16 @@ fn chosen(shell: &Shell, pane: usize, line: &str) -> Option<bool> {
             ViewCommand::Style { style, .. } => Some(view.style == style),
             ViewCommand::Colour { colour, .. } => Some(view.colour == colour),
             ViewCommand::Overlay { overlay, .. } => Some(view.overlay == overlay),
-            ViewCommand::FluidVis { fluid, .. } => Some(view.overlay.fluid == fluid),
+            ViewCommand::FluidVis { fluid, .. } => {
+                let cur = view.overlay.fluid;
+                match line.trim() {
+                    "fluid mode smooth" => {
+                        Some(cur.render_mode == cav_sim::fluid_vis::FluidRenderMode::Smooth)
+                    }
+                    "fluid mode voxel" => Some(cur.render_mode == cav_sim::fluid_vis::FluidRenderMode::Voxel),
+                    _ => Some(cur == fluid),
+                }
+            }
             ViewCommand::Draw { draw, .. } => Some(view.body_draw == draw),
             ViewCommand::LodView { view: ref lod, .. } => Some(view.lod_view == *lod),
             ViewCommand::Seams { seams, .. } => Some(view.seams == seams),

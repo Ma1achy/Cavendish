@@ -2207,6 +2207,17 @@ fn fluid_render_mode_surface_and_octree_toggles_work() {
     assert!(rig.shell.engine.view(0).overlay.fluid.free_surface);
     rig.click_button("fluid octree @1");
     assert!(rig.shell.engine.view(0).overlay.fluid.octree_grid);
+    // With surface/octree enabled, switching render mode via menu rows still updates cleanly.
+    rig.click_button("fluid mode smooth @1");
+    assert_eq!(
+        rig.shell.engine.view(0).overlay.fluid.render_mode,
+        cav_sim::fluid_vis::FluidRenderMode::Smooth
+    );
+    rig.click_button("fluid mode voxel @1");
+    assert_eq!(
+        rig.shell.engine.view(0).overlay.fluid.render_mode,
+        cav_sim::fluid_vis::FluidRenderMode::Voxel
+    );
 
     // Overlays popover stays open; verify the interactive footer controls are laid out and toggle cleanly.
     assert!(rig.shell.layout().button("fluid mode smooth btn 1").is_some());

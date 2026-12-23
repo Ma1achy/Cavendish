@@ -2224,6 +2224,7 @@ impl Renderer {
                     frame.view.projection,
                     world_id,
                     resolved_look,
+                    effective_look.is_data_layers(),
                     &frame.view.overlay.fluid,
                     sun_direction,
                     frame.time,
@@ -2707,6 +2708,7 @@ impl Renderer {
         projection: cav_sim::Projection,
         world_id: u64,
         look: crate::look::ResolvedLook,
+        is_data_look: bool,
         fluid_spec: &cav_sim::fluid_vis::FluidVisSpec,
         sun_direction: [f32; 3],
         time: cav_core::time::Time,
@@ -3019,10 +3021,10 @@ impl Renderer {
             target.id(),
             fluid_slice_on,
             fluid_volume_on,
-            fluid_surface_on,
+            fluid_surface_on.then_some(fluid_spec.render_mode),
             fluid_octree_on,
         );
-        let fluid_data_look = !look.fluid_volume;
+        let fluid_data_look = is_data_look;
         let mut fluid_slice_bytes_uploaded = if fluid_slice_on {
             fluid_guard.prepare_slice(gpu, self.samples, self.depth_format, camera, target.size, fluid_spec)
         } else {
@@ -3185,7 +3187,12 @@ impl Renderer {
                     pass.set_bind_group(0, &sb.bind_group, &[]);
                 }
                 if fluid_surface_on
-                    && fluid_guard.draw_surface_in_pass(gpu, &mut pass, hdr_state.map(|_| self.samples))
+                    && fluid_guard.draw_surface_in_pass(
+                        gpu,
+                        &mut pass,
+                        hdr_state.map(|_| self.samples),
+                        fluid_spec.render_mode,
+                    )
                 {
                     fluid_slice_draws += 1;
                     pass.set_bind_group(0, &sb.bind_group, &[]);
@@ -3283,7 +3290,12 @@ impl Renderer {
                 fluid_slice_draws += 1;
             }
             if fluid_surface_on
-                && fluid_guard.draw_surface_in_pass(gpu, &mut pass2, hdr_state.map(|_| self.samples))
+                && fluid_guard.draw_surface_in_pass(
+                    gpu,
+                    &mut pass2,
+                    hdr_state.map(|_| self.samples),
+                    fluid_spec.render_mode,
+                )
             {
                 fluid_slice_draws += 1;
             }
@@ -3326,7 +3338,7 @@ impl Renderer {
             || rain_source.is_some()
             || fluid_volume_on
             || active_hdr.is_some();
-        let phase2_cpu_writes_depth = fluid_slice_on || fluid_surface_on || (line_bytes.is_some() && !xray);
+        let phase2_cpu_writes_depth = fluid_slice_on || (line_bytes.is_some() && !xray);
         let build_end_hiz = want_world_hiz && build_next_hiz;
         if build_end_hiz {
             let mode = match world_gpu.hiz_dispatch_indirect_buffer() {

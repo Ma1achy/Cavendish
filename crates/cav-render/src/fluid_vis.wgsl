@@ -401,24 +401,21 @@ fn vs_fluid_surface(
 @fragment
 fn fs_fluid_surface(in: SurfaceOut) -> @location(0) vec4<f32> {
     if has_flag(FLAG_DATA_LOOK) {
-        return vec4<f32>(0.12, 0.48, 0.86, 0.85);
+        return vec4<f32>(0.12, 0.48, 0.86, 1.0);
     }
     let raw_len = length(in.normal);
-    var n = select(vec3<f32>(0.0, 0.0, 1.0), in.normal / max(raw_len, 1.0e-6), raw_len > 1.0e-6);
+    let n = select(vec3<f32>(0.0, 0.0, 1.0), in.normal / max(raw_len, 1.0e-6), raw_len > 1.0e-6);
     let v_raw = fv.eye_far.xyz - in.pos_rel;
     let v_len = length(v_raw);
     let view_dir = select(vec3<f32>(0.0, 0.0, 1.0), v_raw / max(v_len, 1.0e-6), v_len > 1.0e-6);
-    if dot(n, view_dir) < 0.0 {
-        n = -n;
-    }
     let ndotv = clamp(dot(n, view_dir), 0.0, 1.0);
-    let fresnel = 0.02 + 0.98 * pow(1.0 - ndotv, 5.0);
+    let fresnel = 0.02 + 0.98 * pow(max(1.0 - ndotv, 1.0e-6), 5.0);
     let light_dir = normalize(vec3<f32>(-0.45, -0.55, 0.70));
     let ndotl = max(dot(n, light_dir), 0.0);
     let half_raw = light_dir + view_dir;
     let half_len = length(half_raw);
     let half_vec = select(n, half_raw / max(half_len, 1.0e-6), half_len > 1.0e-6);
-    let spec = pow(max(dot(n, half_vec), 0.0), 64.0) * 0.65;
+    let spec = pow(max(dot(n, half_vec), 1.0e-6), 64.0) * 0.65;
     let deep_tint = vec3<f32>(0.04, 0.24, 0.42);
     let sky_tint = vec3<f32>(0.45, 0.68, 0.92);
     let base = mix(deep_tint, sky_tint, fresnel) * (0.35 + 0.65 * ndotl) + vec3<f32>(spec);
