@@ -493,13 +493,28 @@ fn menu_rows(menu: &str, chosen: impl Fn(&str) -> bool) -> Vec<MenuRow> {
 /// a click on the opener or by its console line (`speed menu`: [`Shell::transport_menu`]), or by
 /// Enter on it from the keyboard (the keyboard's drop-down, the row the arrows are on lit). A
 /// row clicked or picked runs its action; a press anywhere else closes it.
-fn menu(shell: &mut Shell, ui: &egui::Ui, id: &'static str, opener: Rect, rows: &[MenuRow]) {
-    let stop = format!("{SCOPE}/{id}");
-    if let Some(row) = shell.take_pick(&stop).and_then(|index| rows.get(index)) {
+fn menu_lazy(
+    shell: &mut Shell,
+    ui: &egui::Ui,
+    id: &'static str,
+    opener: Rect,
+    build_rows: impl FnOnce(&Shell) -> Vec<MenuRow>,
+) {
+    let pick = if shell.has_pending_effects() { shell.take_pick(&format!("{SCOPE}/{id}")) } else { None };
+    let lit = shell
+        .keyboard
+        .popup
+        .as_ref()
+        .filter(|p| p.id.strip_prefix(SCOPE).and_then(|s| s.strip_prefix('/')) == Some(id))
+        .map(|p| p.at);
+    let by_pointer = shell.transport_menu.as_deref() == Some(id);
+    if pick.is_none() && !by_pointer && lit.is_none() {
+        return;
+    }
+    let rows = build_rows(shell);
+    if let Some(row) = pick.and_then(|index| rows.get(index)) {
         let _ = shell.run_action(&row.action);
     }
-    let lit = shell.keyboard.popup.as_ref().filter(|p| p.id == stop).map(|p| p.at);
-    let by_pointer = shell.transport_menu.as_deref() == Some(id);
     if !by_pointer && lit.is_none() {
         return;
     }
@@ -587,8 +602,16 @@ fn opener(shell: &mut Shell, ui: &mut egui::Ui, id: &'static str, text: &str, wi
 /// The end behaviour's button: its picture and a drop-down's mark; a click opens its menu.
 fn at_end_button(shell: &mut Shell, ui: &mut egui::Ui) {
     let at_end = shell.at_end;
-    let rows = menu_rows(END_MENU, |line| line == format!("end {}", at_end.name()));
-    let label = rows.iter().find(|row| row.chosen).map(|row| row.label.clone()).unwrap_or_default();
+    let expected = match at_end {
+        AtEnd::Loop => "end loop",
+        AtEnd::Stop => "end stop",
+        AtEnd::RunOn => "end run-on",
+    };
+    let label = table()
+        .actions
+        .iter()
+        .find(|a| a.menu == END_MENU && a.line == expected)
+        .map_or("", |a| a.label.as_str());
     let tip = format!(
         "At the end: {label}\nwhat playing does when the playhead reaches the end of the timeline: loop, stop \
          there, or run on (the duration grows)"
@@ -617,7 +640,10 @@ fn at_end_button(shell: &mut Shell, ui: &mut egui::Ui) {
         enabled: true,
         text: at_end.name().to_owned(),
     });
-    menu(shell, ui, "at-end", rect, &rows);
+    menu_lazy(shell, ui, "at-end", rect, |shell| {
+        let name = shell.at_end.name();
+        menu_rows(END_MENU, |line| line.strip_prefix("end ") == Some(name))
+    });
 }
 
 /// Draws the transport into the timeline's head row (after its title) and takes its input:
@@ -663,11 +689,22 @@ pub(crate) fn draw(shell: &mut Shell, ui: &mut egui::Ui, facts: &[String], capti
 
     // The speed: a drop-down of the table's speeds.
     let speed = shell.speed;
-    let rows = menu_rows(SPEED_MENU, |line| line == format!("speed {speed}"));
-    let widest = SPEEDS.iter().map(|s| mono_width(ui, &speed_text(*s))).fold(0.0, f32::max);
+    let ppp_bits = ui.ctx().pixels_per_point().to_bits();
+    let widest = if let Some((cached_bits, w)) = shell.speed_widest_cache
+        && cached_bits == ppp_bits
+    {
+        w
+    } else {
+        let w = SPEEDS.iter().map(|s| mono_width(ui, &speed_text(*s))).fold(0.0, f32::max);
+        shell.speed_widest_cache = Some((ppp_bits, w));
+        w
+    };
     let tip = "Speed\nhow fast the playhead moves while playing, as a multiple of the clock's rate";
     let speed_rect = opener(shell, ui, "speed", &speed_text(speed), widest + 24.0, tip);
-    menu(shell, ui, "speed", speed_rect, &rows);
+    menu_lazy(shell, ui, "speed", speed_rect, |shell| {
+        let target = speed_text_line(shell.speed);
+        menu_rows(SPEED_MENU, |line| line == target)
+    });
     ui.spacing_mut().item_spacing.x = theme::GRID;
     ui.add_space(2.0 * theme::GRID);
 
@@ -774,6 +811,10 @@ fn seek_shot(shell: &mut Shell, typed: &str) {
     }
 }
 
+fn speed_text_line(speed: f64) -> String {
+    format!("speed {speed}")
+}
+
 /// Registers the transport's stops with the keyboard, under [`SCOPE`]: every control of
 /// [`CONTROLS`], in that order (the order is the data's, whatever was drawn). A button that
 /// cannot be used now is there all the same, disabled.
@@ -784,8 +825,17 @@ fn register(shell: &mut Shell) {
         let kind = match control.id {
             "speed" => {
                 let speed = shell.speed;
-                let rows = menu_rows(SPEED_MENU, |line| line == format!("speed {speed}"));
-                Kind::Choice { count: rows.len(), current: rows.iter().position(|r| r.chosen).unwrap_or(0) }
+                let mut count = 0usize;
+                let mut current = 0usize;
+                for a in &table().actions {
+                    if a.menu == SPEED_MENU {
+                        if a.line.strip_prefix("speed ").and_then(|s| s.parse::<f64>().ok()) == Some(speed) {
+                            current = count;
+                        }
+                        count += 1;
+                    }
+                }
+                Kind::Choice { count, current }
             }
             "at-end" => {
                 let current = AtEnd::ALL.iter().position(|a| *a == shell.at_end).unwrap_or(0);

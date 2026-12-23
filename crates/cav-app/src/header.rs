@@ -311,13 +311,42 @@ fn type_rows(shell: &Shell, pane: usize) -> Vec<Row> {
         .collect()
 }
 
+fn camera_row_count() -> usize {
+    static COUNT: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *COUNT.get_or_init(|| {
+        let t = table();
+        let menus: usize = t.actions.iter().filter(|a| CAMERA_MENUS.contains(&a.menu.as_str())).count();
+        let modes = usize::from(t.action("fly").is_some() && t.action("walk").is_some()) * 3;
+        let noclip = usize::from(t.action("noclip").is_some());
+        let tail = ["frame", "view-home"].into_iter().filter(|id| t.action(id).is_some()).count();
+        menus + modes + noclip + tail
+    })
+}
+
+fn overlay_row_count() -> usize {
+    static COUNT: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *COUNT.get_or_init(|| {
+        let t = table();
+        let menus: usize =
+            OVERLAY_MENUS.iter().map(|(_, menu)| t.actions.iter().filter(|a| a.menu == *menu).count()).sum();
+        menus + 3
+    })
+}
+
+fn shading_actions() -> [Option<&'static Action>; 4] {
+    static ACTIONS: std::sync::OnceLock<[Option<&'static Action>; 4]> = std::sync::OnceLock::new();
+    *ACTIONS.get_or_init(|| {
+        let t = table();
+        std::array::from_fn(|i| {
+            let line = format!("style {}", SHADING[i].name());
+            t.actions.iter().find(|a| a.line == line)
+        })
+    })
+}
+
 /// The shading group's rows: one for each of [`SHADING`].
 fn shading_rows(shell: &Shell, pane: usize) -> Vec<Row> {
-    SHADING
-        .into_iter()
-        .filter_map(|style| table().actions.iter().find(|a| a.line == format!("style {}", style.name())))
-        .map(|action| action_row(shell, pane, action))
-        .collect()
+    shading_actions().into_iter().flatten().map(|action| action_row(shell, pane, action)).collect()
 }
 
 /// A header to draw: whose it is and where.
@@ -557,13 +586,14 @@ fn rows_ui(
     ran
 }
 
-/// The menu of `rows` of the control `stop`: by the pointer, under `opener` when it is clicked
-/// (a control with no opener, the shading's four buttons, has none); and, for the active
-/// viewport, by the keyboard: while its drop-down is open the same rows stand at `anchor` with
-/// the one the arrows are on lit, and Enter runs it. `stay` keeps a popover open after a click
-/// in it (the overlays: several things are set at once). `foot` draws what follows the rows.
+/// The menu of rows built lazily by `build_rows` of the control `stop`: by the pointer, under
+/// `opener` when it is clicked (a control with no opener, the shading's four buttons, has none);
+/// and, for the active viewport, by the keyboard: while its drop-down is open the same rows stand
+/// at `anchor` with the one the arrows are on lit, and Enter runs it. `stay` keeps a popover open
+/// after a click in it (the overlays: several things are set at once). `foot` draws what follows
+/// the rows.
 #[allow(clippy::too_many_arguments)]
-fn menu(
+fn menu_lazy(
     shell: &mut Shell,
     ui: &egui::Ui,
     asked: &mut Asked,
@@ -571,8 +601,8 @@ fn menu(
     stop: &str,
     opener: Option<&egui::Response>,
     anchor: Pos2,
-    rows: &[Row],
     stay: bool,
+    build_rows: impl Fn(&Shell, usize) -> Vec<Row>,
     foot: &dyn Fn(&mut Shell, &mut egui::Ui, &mut Asked),
 ) {
     if let Some(opener) = opener {
@@ -596,72 +626,82 @@ fn menu(
             egui::PopupCloseBehavior::CloseOnClick
         };
         egui::Popup::menu(opener).open_memory(toggle).close_behavior(behaviour).show(|ui| {
-            rows_ui(shell, ui, asked, head, rows, None);
+            let rows = build_rows(shell, head.pane);
+            rows_ui(shell, ui, asked, head, &rows, None);
             foot(shell, ui, asked);
         });
     }
     if !head.active {
         return;
     }
-    let id = format!("{SCOPE}/{stop}");
-    if let Some(at) = shell.keyboard.popup.as_ref().filter(|p| p.id == id).map(|p| p.at) {
+    let kb_at = shell
+        .keyboard
+        .popup
+        .as_ref()
+        .filter(|p| p.id.strip_prefix(SCOPE).and_then(|s| s.strip_prefix('/')) == Some(stop))
+        .map(|p| p.at);
+    let pick = if shell.has_pending_effects() { shell.take_pick(&format!("{SCOPE}/{stop}")) } else { None };
+    if kb_at.is_none() && pick.is_none() {
+        return;
+    }
+    let rows = build_rows(shell, head.pane);
+    if let Some(at) = kb_at {
         egui::Area::new(egui::Id::unique(("keyboard header menu", stop.to_owned())))
             .order(egui::Order::Foreground)
             .fixed_pos(anchor)
             .show(ui.ctx(), |ui| {
                 egui::Frame::popup(ui.style()).show(ui, |ui| {
-                    rows_ui(shell, ui, asked, head, rows, Some(at));
+                    rows_ui(shell, ui, asked, head, &rows, Some(at));
                 });
             });
     }
-    if let Some(row) = shell.take_pick(&id).and_then(|index| rows.get(index)) {
+    if let Some(row) = pick.and_then(|index| rows.get(index)) {
         run_row(asked, head, row);
     }
 }
 
-/// What pane `pane`'s viewport has to warn of, in words: for a plot of the signal, a signal
-/// that is stale or did not settle; for the scene, what the renderer thinned to keep it
-/// drawable, what it left out of the last picture, and what the voxel view drew in place of the
-/// leaves.
-#[must_use]
-pub fn warnings(shell: &Shell, pane: usize) -> Vec<String> {
+fn warnings_inner(shell: &Shell, pane: usize, cached_decimation: Option<&[String]>) -> Vec<String> {
     let mut notes = Vec::new();
     match shell.engine.content(pane) {
         PaneContent::Scene => {
-            notes.extend(cav_render::decimation(shell.engine.spec()));
-            notes.extend(shell.render_notes.iter().cloned());
-            if let Ok(frame) = shell.engine.frame(pane)
-                && let Some(voxels) = frame.voxels
-            {
-                notes.extend(voxels.notes.iter().cloned());
+            if let Some(dec) = cached_decimation {
+                notes.extend(dec.iter().cloned());
+            } else {
+                notes.extend(cav_render::decimation(shell.engine.spec()));
             }
-            // A look that shifts the world's colours over a colour map it draws (TASK-S21-06, S21-21, S21-38).
+            notes.extend(shell.render_notes.iter().cloned());
             if let Ok(frame) = shell.engine.frame(pane) {
+                if let Some(voxels) = frame.voxels {
+                    notes.extend(voxels.notes.iter().cloned());
+                }
+                // A look that shifts the world's colours over a colour map it draws (TASK-S21-06, S21-21, S21-38).
                 let world_drawn = frame.world.is_some_and(|w| w.grid.is_some());
                 notes.extend(cav_render::look::badge(frame.view, frame.scene, world_drawn));
-                if let Some(w_badge) = cav_render::look::weather_badge(frame.view, frame.scene) {
-                    let resolved_view = cav_render::look::with_scene_look(frame.view, frame.scene);
-                    let is_default_clear = cav_render::look::ResolvedLook::of(&resolved_view)
-                        .weather
-                        .is_some_and(|w| w == cav_sim::weather::WeatherSpec::clear());
-                    if !is_default_clear {
-                        notes.push(w_badge);
-                    }
+                let resolved = cav_render::look::ResolvedLook::of_pane(frame.view, frame.scene);
+                if let Some(weather) = resolved.weather
+                    && weather != cav_sim::weather::WeatherSpec::clear()
+                {
+                    notes.push(weather.badge());
                 }
-                if !notes.iter().any(|n| n.starts_with("post: unavailable")) {
-                    let cap_strings: Vec<String> = notes
-                        .iter()
-                        .filter_map(|n| {
-                            n.strip_prefix("post: ").filter(|s| s.starts_with("capped")).map(str::to_owned)
-                        })
-                        .collect();
-                    let caps: Vec<&str> = cap_strings.iter().map(String::as_str).collect();
-                    if let Some(post_line) =
-                        cav_render::look::post_badge_with_caps(frame.view, frame.scene, &caps)
-                    {
-                        if !caps.is_empty() {
+                if let Some(post_spec) = resolved.post
+                    && !notes.iter().any(|n| n.starts_with("post: unavailable"))
+                {
+                    let has_caps = notes.iter().any(|n| n.starts_with("post: capped"));
+                    if has_caps {
+                        let cap_strings: Vec<String> = notes
+                            .iter()
+                            .filter_map(|n| {
+                                n.strip_prefix("post: ")
+                                    .filter(|s| s.starts_with("capped"))
+                                    .map(str::to_owned)
+                            })
+                            .collect();
+                        let caps: Vec<&str> = cap_strings.iter().map(String::as_str).collect();
+                        if let Some(post_line) = post_spec.badge_with_caps(&caps) {
                             notes.retain(|n| !n.starts_with("post: capped"));
+                            notes.push(post_line);
                         }
+                    } else if let Some(post_line) = post_spec.badge() {
                         notes.push(post_line);
                     }
                 }
@@ -688,6 +728,24 @@ pub fn warnings(shell: &Shell, pane: usize) -> Vec<String> {
         PaneContent::Flight | PaneContent::Cadence => {}
     }
     notes
+}
+
+/// What pane `pane`'s viewport has to warn of, in words: for a plot of the signal, a signal
+/// that is stale or did not settle; for the scene, what the renderer thinned to keep it
+/// drawable, what it left out of the last picture, and what the voxel view drew in place of the
+/// leaves.
+#[must_use]
+pub fn warnings(shell: &Shell, pane: usize) -> Vec<String> {
+    warnings_inner(shell, pane, None)
+}
+
+fn warnings_cached(shell: &mut Shell, pane: usize) -> Vec<String> {
+    if shell.engine.content(pane) == PaneContent::Scene {
+        let dec = shell.cached_decimation().to_vec();
+        warnings_inner(shell, pane, Some(&dec))
+    } else {
+        warnings_inner(shell, pane, None)
+    }
 }
 
 /// Draws pane `head.pane`'s header in `head.rect` and takes its input. What its controls ask of
@@ -735,7 +793,7 @@ pub(crate) fn draw(shell: &mut Shell, ui: &egui::Ui, asked: &mut Asked, head: He
     let side = theme::ICON;
     let slot =
         |k: f32| Rect::from_min_size(pos2(rect.right() - k * side, rect.top()), vec2(side, rect.height()));
-    let notes = warnings(shell, pane);
+    let notes = warnings_cached(shell, pane);
     let right = rect.right() - 3.0 * side - if notes.is_empty() { 0.0 } else { DOT };
     let whole = rect;
 
@@ -761,8 +819,7 @@ pub(crate) fn draw(shell: &mut Shell, ui: &egui::Ui, asked: &mut Asked, head: He
     let close_rect = close.as_ref().map_or(Rect::NOTHING, |r| r.rect);
     shell.layout.buttons.push((format!("viewport close {n}"), close_rect));
     stops.push(Stop { id: "close", kind: Kind::Button, rect: close_rect, enabled: !only });
-    if close.is_some_and(|r| r.clicked()) || (active && shell.take_click(&format!("{SCOPE}/close")) && !only)
-    {
+    if close.is_some_and(|r| r.clicked()) || (active && shell.take_click("viewport/header/close") && !only) {
         asked.lines.push(format!("viewport close {n}"));
     }
 
@@ -790,7 +847,7 @@ pub(crate) fn draw(shell: &mut Shell, ui: &egui::Ui, asked: &mut Asked, head: He
     let pop_rect = pop.as_ref().map_or(Rect::NOTHING, |r| r.rect);
     shell.layout.buttons.push((pop_name, pop_rect));
     stops.push(Stop { id: "pop-out", kind: Kind::Button, rect: pop_rect, enabled: true });
-    if pop.is_some_and(|r| r.clicked()) || (active && shell.take_click(&format!("{SCOPE}/pop-out"))) {
+    if pop.is_some_and(|r| r.clicked()) || (active && shell.take_click("viewport/header/pop-out")) {
         asked.lines.push(pop_line);
     }
 
@@ -817,7 +874,7 @@ pub(crate) fn draw(shell: &mut Shell, ui: &egui::Ui, asked: &mut Asked, head: He
     shell.layout.buttons.push((format!("viewport maximise {n}"), max_rect));
     stops.push(Stop { id: "maximise", kind: Kind::Button, rect: max_rect, enabled: !floating });
     if max.is_some_and(|r| r.clicked())
-        || (active && shell.take_click(&format!("{SCOPE}/maximise")) && !floating)
+        || (active && shell.take_click("viewport/header/maximise") && !floating)
     {
         activate(asked, head);
         asked.lines.push("maximise".to_owned());
@@ -863,7 +920,6 @@ pub(crate) fn draw(shell: &mut Shell, ui: &egui::Ui, asked: &mut Asked, head: He
     };
 
     // The view type: the header's first control.
-    let rows = type_rows(shell, pane);
     let at = next(type_w);
     let look = Look { label: (level < 2).then_some(type_name.as_str()), chevron: true, ..Look::default() };
     let tip = tooltip_of("View type", "", "what this viewport shows: the scene, or a plot of it");
@@ -875,16 +931,29 @@ pub(crate) fn draw(shell: &mut Shell, ui: &egui::Ui, asked: &mut Asked, head: He
     let current = PaneContent::ALL.iter().position(|c| *c == content).unwrap_or(0);
     stops.push(Stop {
         id: "type",
-        kind: Kind::Choice { count: rows.len(), current },
+        kind: Kind::Choice { count: PaneContent::ALL.len(), current },
         rect: shown,
         enabled: true,
     });
-    menu(shell, ui, asked, head, "type", opener.as_ref(), at.left_bottom(), &rows, false, &|_, _, _| {});
+    menu_lazy(
+        shell,
+        ui,
+        asked,
+        head,
+        "type",
+        opener.as_ref(),
+        at.left_bottom(),
+        false,
+        type_rows,
+        &|_, _, _| {},
+    );
 
     if scene {
-        let view = shell.engine.view(pane).clone();
+        let (view_target, view_yaw, view_pitch, view_distance, view_style, fluid_slice, view_section) = {
+            let v = shell.engine.view(pane);
+            (v.target, v.yaw, v.pitch, v.distance, v.style, v.overlay.fluid.slice, v.section)
+        };
         // The camera menu.
-        let rows = camera_rows(shell, pane);
         let at = next(second_w);
         let look = Look { label: (level < 1).then_some(projection), chevron: true, ..Look::default() };
         let key = |id: &str| table().action(id).map(Action::shortcut_text).unwrap_or_default();
@@ -904,38 +973,50 @@ pub(crate) fn draw(shell: &mut Shell, ui: &egui::Ui, asked: &mut Asked, head: He
         shell.layout.buttons.push((format!("header camera {n}"), shown));
         stops.push(Stop {
             id: "camera",
-            kind: Kind::Choice { count: rows.len(), current: 0 },
+            kind: Kind::Choice { count: camera_row_count(), current: 0 },
             rect: shown,
             enabled: true,
         });
         let foot = |_: &mut Shell, ui: &mut egui::Ui, _: &mut Asked| {
             // Where the camera is: read only (it is moved in the view), at the menu's foot.
             ui.separator();
-            let [x, y, z] = view.target;
+            let [x, y, z] = view_target;
             for line in [
                 format!("target   {x:.2}, {y:.2}, {z:.2} m"),
-                format!("yaw      {:.1}°   pitch {:.1}°", view.yaw, view.pitch),
-                format!("distance {:.2} m", view.distance),
+                format!("yaw      {view_yaw:.1}°   pitch {view_pitch:.1}°"),
+                format!("distance {view_distance:.2} m"),
             ] {
                 ui.label(
                     RichText::new(line).font(egui::FontId::monospace(theme::SMALL_PT)).color(theme::WEAK),
                 );
             }
         };
-        menu(shell, ui, asked, head, "camera", opener.as_ref(), at.left_bottom(), &rows, false, &foot);
+        menu_lazy(
+            shell,
+            ui,
+            asked,
+            head,
+            "camera",
+            opener.as_ref(),
+            at.left_bottom(),
+            false,
+            camera_rows,
+            &foot,
+        );
 
         // The shading: four buttons, one lit; in a narrow viewport, one drop-down of the four.
-        let rows = shading_rows(shell, pane);
         let at = next(shading_w);
-        let current = SHADING.iter().position(|s| *s == view.style);
+        let current = SHADING.iter().position(|s| *s == view_style);
         let mut shown = Rect::NOTHING;
         if level < 3 {
-            for (k, (style, row)) in SHADING.into_iter().zip(&rows).enumerate() {
+            for (k, (style, action_opt)) in SHADING.into_iter().zip(shading_actions()).enumerate() {
+                let Some(action) = action_opt else { continue };
                 let cell =
                     Rect::from_min_size(pos2(at.left() + k as f32 * side, at.top()), vec2(side, at.height()));
                 let id = format!("style {}", style.name());
-                let action = format!("style-{}", style.name());
-                let tip = tooltip_of(&format!("Shading: {}", row.label), &row.key, &row.about);
+                let action_id = format!("style-{}", style.name());
+                let tip =
+                    tooltip_of(&format!("Shading: {}", action.label), &action.shortcut_text(), &action.about);
                 let look = Look { selected: current == Some(k), ..Look::default() };
                 let button = control(
                     shell,
@@ -945,17 +1026,21 @@ pub(crate) fn draw(shell: &mut Shell, ui: &egui::Ui, asked: &mut Asked, head: He
                     cell,
                     clip,
                     &tip,
-                    Some(&action),
+                    Some(&action_id),
                     look,
                     |painter, rect, colour| {
                         icons::shading(painter, rect, style, colour);
                     },
                 );
                 if let Some(button) = button {
+                    let line = on_pane(&action.line, pane);
                     shown = shown.union(button.rect);
-                    shell.layout.buttons.push((row.line.clone(), button.rect));
+                    shell.layout.buttons.push((line.clone(), button.rect));
                     if button.clicked() {
-                        run_row(asked, head, row);
+                        activate(asked, head);
+                        if current != Some(k) {
+                            asked.lines.push(line);
+                        }
                     }
                 }
             }
@@ -967,18 +1052,28 @@ pub(crate) fn draw(shell: &mut Shell, ui: &egui::Ui, asked: &mut Asked, head: He
                     egui::StrokeKind::Inside,
                 );
             }
-            menu(shell, ui, asked, head, "shading", None, at.left_bottom(), &rows, false, &|_, _, _| {});
+            menu_lazy(
+                shell,
+                ui,
+                asked,
+                head,
+                "shading",
+                None,
+                at.left_bottom(),
+                false,
+                shading_rows,
+                &|_, _, _| {},
+            );
         } else {
-            let style = view.style;
             let tip = tooltip_of("Shading", "", "how surfaces are drawn: shaded, flat, x-ray or wireframe");
             let look = Look { chevron: true, ..Look::default() };
             let opener =
                 control(shell, ui, pane, "shading", at, clip, &tip, None, look, |painter, rect, colour| {
-                    icons::shading(painter, rect, style, colour);
+                    icons::shading(painter, rect, view_style, colour);
                 });
             shown = opener.as_ref().map_or(Rect::NOTHING, |r| r.rect);
             shell.layout.buttons.push((format!("header shading {n}"), shown));
-            menu(
+            menu_lazy(
                 shell,
                 ui,
                 asked,
@@ -986,20 +1081,19 @@ pub(crate) fn draw(shell: &mut Shell, ui: &egui::Ui, asked: &mut Asked, head: He
                 "shading",
                 opener.as_ref(),
                 at.left_bottom(),
-                &rows,
                 false,
+                shading_rows,
                 &|_, _, _| {},
             );
         }
         stops.push(Stop {
             id: "shading",
-            kind: Kind::Choice { count: rows.len(), current: current.unwrap_or(0) },
+            kind: Kind::Choice { count: SHADING.len(), current: current.unwrap_or(0) },
             rect: shown,
             enabled: true,
         });
 
         // The overlays popover.
-        let rows = overlay_rows(shell, pane);
         let at = next(overlays_w);
         let look = Look { label: (level < 1).then_some("Overlays"), chevron: true, ..Look::default() };
         let tip = tooltip_of(
@@ -1012,24 +1106,24 @@ pub(crate) fn draw(shell: &mut Shell, ui: &egui::Ui, asked: &mut Asked, head: He
         shell.layout.buttons.push((format!("header overlays {n}"), shown));
         stops.push(Stop {
             id: "overlays",
-            kind: Kind::Choice { count: rows.len(), current: 0 },
+            kind: Kind::Choice { count: overlay_row_count(), current: 0 },
             rect: shown,
             enabled: true,
         });
         let foot = |shell: &mut Shell, ui: &mut egui::Ui, asked: &mut Asked| {
             // The fluid slice's fractional position, when enabled.
-            if view.overlay.fluid.slice.enabled {
-                let mut frac = view.overlay.fluid.slice.fraction;
+            if fluid_slice.enabled {
+                let mut frac = fluid_slice.fraction;
                 let slider = egui::Slider::new(&mut frac, 0.0..=1.0).max_decimals(3).text("fluid slice");
                 let response = ui.add(slider);
                 shell.layout.buttons.push((format!("fluid slice frac {n}"), response.rect));
                 if response.changed() {
-                    let word = ["x", "y", "z"][view.overlay.fluid.slice.axis as usize];
+                    let word = ["x", "y", "z"][fluid_slice.axis as usize];
                     asked.lines.push(format!("fluid slice {word} {frac} @{n}"));
                 }
             }
             // The section plane's place, while there is one: a slider over the voxel bodies' span.
-            let Some(section) = view.section else { return };
+            let Some(section) = view_section else { return };
             let time = shell.engine.time().seconds();
             let Some((lo, hi)) = cav_sim::voxel_view::section_span(shell.engine.spec(), section.axis, time)
             else {
@@ -1044,7 +1138,18 @@ pub(crate) fn draw(shell: &mut Shell, ui: &egui::Ui, asked: &mut Asked, head: He
                 asked.lines.push(format!("section {word} {offset} @{n}"));
             }
         };
-        menu(shell, ui, asked, head, "overlays", opener.as_ref(), at.left_bottom(), &rows, true, &foot);
+        menu_lazy(
+            shell,
+            ui,
+            asked,
+            head,
+            "overlays",
+            opener.as_ref(),
+            at.left_bottom(),
+            true,
+            overlay_rows,
+            &foot,
+        );
     } else {
         // A plot: the whole of its horizontal axis, when it has been zoomed.
         let at = next(second_w);
@@ -1061,7 +1166,7 @@ pub(crate) fn draw(shell: &mut Shell, ui: &egui::Ui, asked: &mut Asked, head: He
         shell.layout.buttons.push((format!("span all @{n}"), shown));
         stops.push(Stop { id: "span", kind: Kind::Button, rect: shown, enabled: zoomed });
         if button.is_some_and(|r| r.clicked())
-            || (active && shell.take_click(&format!("{SCOPE}/span")) && zoomed)
+            || (active && shell.take_click("viewport/header/span") && zoomed)
         {
             activate(asked, head);
             asked.lines.push(format!("span all @{n}"));

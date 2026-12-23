@@ -258,4 +258,90 @@ mod bench_wave8c {
             }
         }
     }
+
+    #[test]
+    #[ignore = "paired Wave 8H release CPU microbenchmark"]
+    fn opt_wave8h_bench_ui() {
+        use std::hint::black_box;
+
+        let size = [1440, 900];
+        let frames = 200usize;
+        for scene in ["sway-garden", "aegean-village", "alpine-valley"] {
+            for (sel_label, prof_open) in [("idle", false), ("profiler_open", true)] {
+                let mut shell = Shell::new();
+                shell.engine.hold_workers(true);
+                shell.engine.set_background_streaming(true);
+                shell.run(&format!("load {scene}")).unwrap();
+                shell.profiler.set_open(prof_open);
+
+                let ctx = context();
+                let mut clock = 0.0;
+                run_frames(&ctx, &mut shell, &mut NoSurface, size, &mut clock, vec![Vec::new(); 10]);
+
+                let started = web_time::Instant::now();
+                run_frames(&ctx, &mut shell, &mut NoSurface, size, &mut clock, vec![Vec::new(); frames]);
+                let total_ms = started.elapsed().as_secs_f64() * 1e3;
+                let per_frame_ms = total_ms / frames as f64;
+                let (engine_step_ms, ui_mean_ms) =
+                    if prof_open { shell.profiler.live_phase_means() } else { (0.0, per_frame_ms) };
+                eprintln!(
+                    "OPT_WAVE8H_UI scene={scene} mode={sel_label} frames={frames} \
+                     total_ms={total_ms:.2} mean_ms={per_frame_ms:.4} engine_step_ms={engine_step_ms:.4} ui_ms={ui_mean_ms:.4}"
+                );
+            }
+        }
+
+        for scene in ["alpine-valley", "aegean-village"] {
+            let mut shell = Shell::new();
+            shell.engine.hold_workers(true);
+            shell.engine.set_background_streaming(true);
+            shell.run(&format!("load {scene}")).unwrap();
+            let spec = shell.engine.spec_arc();
+            let iters = 200usize;
+            let t0 = web_time::Instant::now();
+            for _ in 0..iters {
+                let notes = cav_render::decimation(black_box(&spec));
+                black_box(notes.len());
+            }
+            let dec_us = t0.elapsed().as_secs_f64() * 1e6 / iters as f64;
+            let t1 = web_time::Instant::now();
+            for _ in 0..iters {
+                let w = crate::header::warnings(black_box(&shell), 0);
+                black_box(w.len());
+            }
+            let warn_us = t1.elapsed().as_secs_f64() * 1e6 / iters as f64;
+            let t2 = web_time::Instant::now();
+            for _ in 0..iters {
+                let dec = shell.cached_decimation();
+                black_box(dec.len());
+            }
+            let cached_dec_us = t2.elapsed().as_secs_f64() * 1e6 / iters as f64;
+            eprintln!(
+                "OPT_WAVE8H_HEADER scene={scene} decimation_us={dec_us:.2} \
+                 warnings_us={warn_us:.2} cached_dec_us={cached_dec_us:.4}"
+            );
+        }
+
+        // FocusTree reset + swap vs new + take benchmark
+        let big = crate::actions::table().big_scopes();
+        let iters = 5000usize;
+        let mut tree = crate::keyboard::FocusTree::new(&big);
+        let mut building = crate::keyboard::FocusTree::new(&big);
+        let t0 = web_time::Instant::now();
+        for _ in 0..iters {
+            building.reset(&big);
+            for i in 0..150 {
+                let id = format!("tree/row/body {i}");
+                building.add("tree", &id, "body", crate::keyboard::Kind::Button);
+                building.place(
+                    &id,
+                    egui::Rect::from_min_size(egui::pos2(0.0, i as f32 * 20.0), egui::vec2(100.0, 20.0)),
+                );
+            }
+            std::mem::swap(&mut tree, &mut building);
+            black_box(tree.len());
+        }
+        let ft_us = t0.elapsed().as_secs_f64() * 1e6 / iters as f64;
+        eprintln!("OPT_WAVE8H_FOCUSTREE mode=after_reset_swap iters={iters} mean_us={ft_us:.2}");
+    }
 }

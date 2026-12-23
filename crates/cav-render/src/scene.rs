@@ -230,8 +230,8 @@ pub fn decimation(scene: &SceneSpec) -> Vec<String> {
         notes.push(format!("tower ticks every {step} m"));
     }
     // A body's path that met its cap of pieces is drawn coarser than its bound (`crate::path`).
-    let pieces = crate::path::allowance(scene);
-    match crate::path::capped(scene).as_slice() {
+    let (pieces, capped) = crate::path::allowance_and_capped(scene);
+    match capped.as_slice() {
         [] => {}
         [one] => notes.push(format!("the path of `{one}` is drawn coarsely: {pieces} pieces, its cap")),
         many => notes.push(format!(

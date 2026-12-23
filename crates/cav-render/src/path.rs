@@ -367,6 +367,12 @@ fn path_of_body(scene: &SceneSpec, poses: &Poses, n: usize, span: (f64, f64), al
 /// [`MAX_DEPTH`] times, still fit its allowance cannot meet it, and is not cut to find out.
 #[must_use]
 pub fn capped(scene: &SceneSpec) -> Vec<String> {
+    allowance_and_capped(scene).1
+}
+
+/// Computes `(allowance, capped_labels)` in a single [`Poses::new`] pass over `scene`.
+#[must_use]
+pub fn allowance_and_capped(scene: &SceneSpec) -> (usize, Vec<String>) {
     let poses = Poses::new(scene);
     let allowance = allowance_with(scene, &poses);
     let mut labels = Vec::new();
@@ -382,7 +388,7 @@ pub fn capped(scene: &SceneSpec) -> Vec<String> {
             labels.push(body.label.clone());
         }
     }
-    labels
+    (allowance, labels)
 }
 
 #[cfg(test)]
