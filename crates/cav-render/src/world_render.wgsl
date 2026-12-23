@@ -442,14 +442,16 @@ fn vs_chunk(@location(0) cell: vec4<u32>, @location(1) attributes: vec4<u32>) ->
     return out;
 }
 
-// Unified quad puller (`TASK-S25-11`, `TASK-S25-48`): negative-axis faces (`(face & 1u) == 0u`)
-// swap `(u, v)` corners so all 6 faces wind counter-clockwise from outside (`FrontFace::Ccw`),
-// unlocking `cull_mode: Some(Face::Back)`.
+// Unified indexed 4-vertex quad puller (`TASK-S25-11`, `TASK-S25-48`, Opt Wave 8G2):
+// each 64-quad cluster pulls 4 vertices/quad via the static 768 B `Uint16` cluster index buffer
+// (`[0,1,2, 0,2,3, ...]`). AO flip rotates standard corners `(0,0),(1,0),(1,1),(0,1)` by `+1 mod 4`
+// to flip the diagonal to `(1,0)-(0,1)` while preserving outward CCW winding; negative-axis faces
+// (`(face & 1u) == 0u`) then swap `(u, v)` so all 6 faces wind CCW from outside (`Face::Back`).
 @vertex
-fn vs_quad(@builtin(vertex_index) vertex: u32) -> MeshOut {
-    let cluster_idx = vertex / 384u;
-    let local_v = vertex % 384u;
-    let local_q = local_v / 6u;
+fn vs_quad(@builtin(vertex_index) vertex: u32, @builtin(instance_index) instance: u32) -> MeshOut {
+    let cluster_idx = (vertex / 256u) + instance;
+    let local_v = vertex % 256u;
+    let local_q = local_v / 4u;
     let c_entry = visible_clusters[cluster_idx];
     let c_count = c_entry.x >> 24u;
     var out: MeshOut;
@@ -471,17 +473,15 @@ fn vs_quad(@builtin(vertex_index) vertex: u32) -> MeshOut {
     let width = ((word.x >> 16u) & 31u) + 1u;
     let height = ((word.x >> 21u) & 31u) + 1u;
     let face = (word.x >> 26u) & 7u;
-    var corners = array<vec2<u32>, 6>(
-        vec2<u32>(0u, 0u), vec2<u32>(1u, 0u), vec2<u32>(1u, 1u),
-        vec2<u32>(0u, 0u), vec2<u32>(1u, 1u), vec2<u32>(0u, 1u));
+    let corners = array<vec2<u32>, 4>(
+        vec2<u32>(0u, 0u), vec2<u32>(1u, 0u), vec2<u32>(1u, 1u), vec2<u32>(0u, 1u));
     let ao_on = w.look.x > 0.0;
     let ao_bits = ao_byte(word.y);
+    var ao_rot = 0u;
     if ao_on && w.look.y < 0.5 && ao_flips(ao_bits) {
-        corners = array<vec2<u32>, 6>(
-            vec2<u32>(0u, 0u), vec2<u32>(1u, 0u), vec2<u32>(0u, 1u),
-            vec2<u32>(1u, 0u), vec2<u32>(1u, 1u), vec2<u32>(0u, 1u));
+        ao_rot = 1u;
     }
-    let raw_c = corners[vertex % 6u];
+    let raw_c = corners[((local_v & 3u) + ao_rot) & 3u];
     let flip = ((face & 1u) == 0u) && (w.tests.y == 0u);
     let c = select(raw_c, vec2<u32>(raw_c.y, raw_c.x), flip);
     let axis = face / 2u;
@@ -520,11 +520,16 @@ fn vs_quad(@builtin(vertex_index) vertex: u32) -> MeshOut {
         let ppm_lo = px_scale / max_w;
         let fast_non_thin = !sway_active && (min_ndv >= 0.25) && (min_span * ppm_lo >= 6.0);
         if !fast_non_thin {
-            var clips = array<vec4<f32>, 4>(
-                quad_corner_clip(slot, axis, plane, a, b, width, height, vec2<u32>(0u, 0u), material, word.y),
-                quad_corner_clip(slot, axis, plane, a, b, width, height, vec2<u32>(1u, 0u), material, word.y),
-                quad_corner_clip(slot, axis, plane, a, b, width, height, vec2<u32>(0u, 1u), material, word.y),
-                quad_corner_clip(slot, axis, plane, a, b, width, height, vec2<u32>(1u, 1u), material, word.y));
+            let my_k = c.x + 2u * c.y;
+            var clips: array<vec4<f32>, 4>;
+            for (var k = 0u; k < 4u; k = k + 1u) {
+                if k == my_k {
+                    clips[k] = out.clip;
+                } else {
+                    let kc = vec2<u32>(k & 1u, (k >> 1u) & 1u);
+                    clips[k] = quad_corner_clip(slot, axis, plane, a, b, width, height, kc, material, word.y);
+                }
+            }
             let ahead = clips[0].w > 1.0e-6 && clips[1].w > 1.0e-6 && clips[2].w > 1.0e-6 && clips[3].w > 1.0e-6;
             if ahead {
                 var px: array<vec2<f32>, 4>;

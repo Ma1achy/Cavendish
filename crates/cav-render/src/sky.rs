@@ -1710,12 +1710,14 @@ struct LutCacheKey {
     moon_bits: [u32; 3],
     moon_irr_bits: [u32; 3],
     atmo_fault: u32,
+    trans_max_d_bits: u32,
 }
 
 impl LutCacheKey {
     fn of(
         atm: &Atmosphere,
         observer_height_m: f32,
+        max_distance_m: f32,
         sun_direction: [f32; 3],
         moon_direction: [f32; 3],
         moon_irradiance_over_sun: [f32; 3],
@@ -1742,6 +1744,7 @@ impl LutCacheKey {
             moon_bits: moon.map(f32::to_bits),
             moon_irr_bits: moon_irradiance_over_sun.map(f32::to_bits),
             atmo_fault,
+            trans_max_d_bits: max_distance_m.max(crate::aerial::AERIAL_TRANS_MAX_D_FLOOR).to_bits(),
         }
     }
 }
@@ -2076,6 +2079,7 @@ impl SkyGpu {
                     aerial_layout,
                     &aerial_uniform,
                     atmo_gpu.aerial_perspective_view(),
+                    atmo_gpu.aerial_transmittance_view(),
                 );
                 self.atmosphere_state = Some(SkyAtmosphereState {
                     gpu: atmo_gpu,
@@ -2095,6 +2099,7 @@ impl SkyGpu {
             let key = LutCacheKey::of(
                 &effective_atm,
                 frame.camera.observer_height_m,
+                aerial_cam.max_distance_m,
                 frame.sun_direction,
                 moon_dir,
                 moon_irr,
@@ -2114,7 +2119,7 @@ impl SkyGpu {
                 );
                 atmo.last_key = Some(key);
                 atmo.last_aerial_cam = Some(cam_key);
-                compute_passes = 4;
+                compute_passes = 5;
                 bytes_uploaded += size_of::<crate::atmosphere::AtmosphereUniform>() as u64;
             } else if frame.want_aerial && atmo.last_aerial_cam != Some(cam_key) {
                 atmo.gpu.rebuild_aerial_only_timed_with_lights(

@@ -4,13 +4,15 @@
 // Entry points:
 //   1. `vs_bloom`: fullscreen clip-space triangle (`ndc_z = 0.0`).
 //   2. `fs_bloom_down`: 13-tap energy-conserving Jimenez downsample (`36` `textureLoad`s forming the
-//      13 overlapping `2x2` bilinear taps at exact `2.0`-texel stride, with zero outside the pane so
-//      border emitters never gain energy and core WebGPU needs no border-colour sampler feature).
+//      13 overlapping `2x2` taps at exact `2.0`-texel stride). On the >99% strictly interior region
+//      (with zero threshold and non-clamp addressing), executes a branchless `textureLoad` fast
+//      path; on the 2-texel border and `ClampToEdge` / `HardThreshold1` controls, guards borders
+//      with zero outside so border emitters never gain energy and exact `f32` parity is preserved.
 //   3. `fs_bloom_up`: 9-tap `3x3` tent (`[1, 2, 1; 2, 4, 2; 1, 2, 1] / 16`) upsample (`16`
-//      `textureLoad`s forming the 9 overlapping `2x2` bilinear taps at exact `0.5`-texel stride,
-//      zero outside), combined with `a_k * M_k` in `f32` inside the fragment shader and pre-rounded
-//      to IEEE-754 binary16 round-to-nearest-even (`bloom_f16_rne3`) before writing to `Rgba16Float`
-//      with `blend: None` (eliminating hardware ROP round-toward-zero truncation bias on D3D12/Vulkan).
+//      `textureLoad`s in `f32`, branchless on the interior, border-guarded at edges / `ClampToEdge`),
+//      combined with `a_k * M_k` in `f32` inside the fragment shader and pre-rounded to IEEE-754
+//      binary16 round-to-nearest-even (`bloom_f16_rne3`) before writing to `Rgba16Float` with
+//      `blend: None` (eliminating hardware ROP round-toward-zero truncation bias on D3D12/Vulkan).
 
 struct BloomPassUniform {
     // x: `src_scale` (`1.0` in `fs_bloom_down`; `a_{L-1}` on coarsest `fs_bloom_up`, `1.0` after),
@@ -79,6 +81,10 @@ fn bloom_load(x: i32, y: i32, dims: vec2<i32>, clamp_edge: bool, thr: f32) -> ve
     return c;
 }
 
+fn bloom_load_interior(x: i32, y: i32) -> vec3<f32> {
+    return max(textureLoad(bloom_src, vec2<i32>(x, y), 0).rgb, vec3<f32>(0.0));
+}
+
 fn box2x2(c00: vec3<f32>, c10: vec3<f32>, c01: vec3<f32>, c11: vec3<f32>) -> vec3<f32> {
     return c00 * 0.25 + c10 * 0.25 + c01 * 0.25 + c11 * 0.25;
 }
@@ -100,62 +106,103 @@ fn fs_bloom_down(@builtin(position) clip: vec4<f32>) -> @location(0) vec4<f32> {
     // read from the `6 x 6` source block `[2 * coord - 2 ..= 2 * coord + 3]`.
     let bx = coord.x * 2 - 2;
     let by = coord.y * 2 - 2;
+    let interior =
+        (bx >= 0) && (by >= 0) && ((bx + 5) < dims.x) && ((by + 5) < dims.y) && !clamp_edge && (thr == 0.0);
 
-    let p00 = bloom_load(bx + 0, by + 0, dims, clamp_edge, thr);
-    let p10 = bloom_load(bx + 1, by + 0, dims, clamp_edge, thr);
-    let p20 = bloom_load(bx + 2, by + 0, dims, clamp_edge, thr);
-    let p30 = bloom_load(bx + 3, by + 0, dims, clamp_edge, thr);
-    let p40 = bloom_load(bx + 4, by + 0, dims, clamp_edge, thr);
-    let p50 = bloom_load(bx + 5, by + 0, dims, clamp_edge, thr);
+    var p00: vec3<f32>; var p10: vec3<f32>; var p20: vec3<f32>;
+    var p30: vec3<f32>; var p40: vec3<f32>; var p50: vec3<f32>;
+    var p01: vec3<f32>; var p11: vec3<f32>; var p21: vec3<f32>;
+    var p31: vec3<f32>; var p41: vec3<f32>; var p51: vec3<f32>;
+    var p02: vec3<f32>; var p12: vec3<f32>; var p22: vec3<f32>;
+    var p32: vec3<f32>; var p42: vec3<f32>; var p52: vec3<f32>;
+    var p03: vec3<f32>; var p13: vec3<f32>; var p23: vec3<f32>;
+    var p33: vec3<f32>; var p43: vec3<f32>; var p53: vec3<f32>;
+    var p04: vec3<f32>; var p14: vec3<f32>; var p24: vec3<f32>;
+    var p34: vec3<f32>; var p44: vec3<f32>; var p54: vec3<f32>;
+    var p05: vec3<f32>; var p15: vec3<f32>; var p25: vec3<f32>;
+    var p35: vec3<f32>; var p45: vec3<f32>; var p55: vec3<f32>;
 
-    let p01 = bloom_load(bx + 0, by + 1, dims, clamp_edge, thr);
-    let p11 = bloom_load(bx + 1, by + 1, dims, clamp_edge, thr);
-    let p21 = bloom_load(bx + 2, by + 1, dims, clamp_edge, thr);
-    let p31 = bloom_load(bx + 3, by + 1, dims, clamp_edge, thr);
-    let p41 = bloom_load(bx + 4, by + 1, dims, clamp_edge, thr);
-    let p51 = bloom_load(bx + 5, by + 1, dims, clamp_edge, thr);
+    if interior {
+        p00 = bloom_load_interior(bx + 0, by + 0); p10 = bloom_load_interior(bx + 1, by + 0);
+        p20 = bloom_load_interior(bx + 2, by + 0); p30 = bloom_load_interior(bx + 3, by + 0);
+        p40 = bloom_load_interior(bx + 4, by + 0); p50 = bloom_load_interior(bx + 5, by + 0);
 
-    let p02 = bloom_load(bx + 0, by + 2, dims, clamp_edge, thr);
-    let p12 = bloom_load(bx + 1, by + 2, dims, clamp_edge, thr);
-    let p22 = bloom_load(bx + 2, by + 2, dims, clamp_edge, thr);
-    let p32 = bloom_load(bx + 3, by + 2, dims, clamp_edge, thr);
-    let p42 = bloom_load(bx + 4, by + 2, dims, clamp_edge, thr);
-    let p52 = bloom_load(bx + 5, by + 2, dims, clamp_edge, thr);
+        p01 = bloom_load_interior(bx + 0, by + 1); p11 = bloom_load_interior(bx + 1, by + 1);
+        p21 = bloom_load_interior(bx + 2, by + 1); p31 = bloom_load_interior(bx + 3, by + 1);
+        p41 = bloom_load_interior(bx + 4, by + 1); p51 = bloom_load_interior(bx + 5, by + 1);
 
-    let p03 = bloom_load(bx + 0, by + 3, dims, clamp_edge, thr);
-    let p13 = bloom_load(bx + 1, by + 3, dims, clamp_edge, thr);
-    let p23 = bloom_load(bx + 2, by + 3, dims, clamp_edge, thr);
-    let p33 = bloom_load(bx + 3, by + 3, dims, clamp_edge, thr);
-    let p43 = bloom_load(bx + 4, by + 3, dims, clamp_edge, thr);
-    let p53 = bloom_load(bx + 5, by + 3, dims, clamp_edge, thr);
+        p02 = bloom_load_interior(bx + 0, by + 2); p12 = bloom_load_interior(bx + 1, by + 2);
+        p22 = bloom_load_interior(bx + 2, by + 2); p32 = bloom_load_interior(bx + 3, by + 2);
+        p42 = bloom_load_interior(bx + 4, by + 2); p52 = bloom_load_interior(bx + 5, by + 2);
 
-    let p04 = bloom_load(bx + 0, by + 4, dims, clamp_edge, thr);
-    let p14 = bloom_load(bx + 1, by + 4, dims, clamp_edge, thr);
-    let p24 = bloom_load(bx + 2, by + 4, dims, clamp_edge, thr);
-    let p34 = bloom_load(bx + 3, by + 4, dims, clamp_edge, thr);
-    let p44 = bloom_load(bx + 4, by + 4, dims, clamp_edge, thr);
-    let p54 = bloom_load(bx + 5, by + 4, dims, clamp_edge, thr);
+        p03 = bloom_load_interior(bx + 0, by + 3); p13 = bloom_load_interior(bx + 1, by + 3);
+        p23 = bloom_load_interior(bx + 2, by + 3); p33 = bloom_load_interior(bx + 3, by + 3);
+        p43 = bloom_load_interior(bx + 4, by + 3); p53 = bloom_load_interior(bx + 5, by + 3);
 
-    let p05 = bloom_load(bx + 0, by + 5, dims, clamp_edge, thr);
-    let p15 = bloom_load(bx + 1, by + 5, dims, clamp_edge, thr);
-    let p25 = bloom_load(bx + 2, by + 5, dims, clamp_edge, thr);
-    let p35 = bloom_load(bx + 3, by + 5, dims, clamp_edge, thr);
-    let p45 = bloom_load(bx + 4, by + 5, dims, clamp_edge, thr);
-    let p55 = bloom_load(bx + 5, by + 5, dims, clamp_edge, thr);
+        p04 = bloom_load_interior(bx + 0, by + 4); p14 = bloom_load_interior(bx + 1, by + 4);
+        p24 = bloom_load_interior(bx + 2, by + 4); p34 = bloom_load_interior(bx + 3, by + 4);
+        p44 = bloom_load_interior(bx + 4, by + 4); p54 = bloom_load_interior(bx + 5, by + 4);
 
-    let a = box2x2(p00, p10, p01, p11);
-    let b = box2x2(p20, p30, p21, p31);
-    let c = box2x2(p40, p50, p41, p51);
-    let d = box2x2(p02, p12, p03, p13);
-    let e = box2x2(p22, p32, p23, p33);
-    let f = box2x2(p42, p52, p43, p53);
-    let g = box2x2(p04, p14, p05, p15);
+        p05 = bloom_load_interior(bx + 0, by + 5); p15 = bloom_load_interior(bx + 1, by + 5);
+        p25 = bloom_load_interior(bx + 2, by + 5); p35 = bloom_load_interior(bx + 3, by + 5);
+        p45 = bloom_load_interior(bx + 4, by + 5); p55 = bloom_load_interior(bx + 5, by + 5);
+    } else {
+        p00 = bloom_load(bx + 0, by + 0, dims, clamp_edge, thr);
+        p10 = bloom_load(bx + 1, by + 0, dims, clamp_edge, thr);
+        p20 = bloom_load(bx + 2, by + 0, dims, clamp_edge, thr);
+        p30 = bloom_load(bx + 3, by + 0, dims, clamp_edge, thr);
+        p40 = bloom_load(bx + 4, by + 0, dims, clamp_edge, thr);
+        p50 = bloom_load(bx + 5, by + 0, dims, clamp_edge, thr);
+
+        p01 = bloom_load(bx + 0, by + 1, dims, clamp_edge, thr);
+        p11 = bloom_load(bx + 1, by + 1, dims, clamp_edge, thr);
+        p21 = bloom_load(bx + 2, by + 1, dims, clamp_edge, thr);
+        p31 = bloom_load(bx + 3, by + 1, dims, clamp_edge, thr);
+        p41 = bloom_load(bx + 4, by + 1, dims, clamp_edge, thr);
+        p51 = bloom_load(bx + 5, by + 1, dims, clamp_edge, thr);
+
+        p02 = bloom_load(bx + 0, by + 2, dims, clamp_edge, thr);
+        p12 = bloom_load(bx + 1, by + 2, dims, clamp_edge, thr);
+        p22 = bloom_load(bx + 2, by + 2, dims, clamp_edge, thr);
+        p32 = bloom_load(bx + 3, by + 2, dims, clamp_edge, thr);
+        p42 = bloom_load(bx + 4, by + 2, dims, clamp_edge, thr);
+        p52 = bloom_load(bx + 5, by + 2, dims, clamp_edge, thr);
+
+        p03 = bloom_load(bx + 0, by + 3, dims, clamp_edge, thr);
+        p13 = bloom_load(bx + 1, by + 3, dims, clamp_edge, thr);
+        p23 = bloom_load(bx + 2, by + 3, dims, clamp_edge, thr);
+        p33 = bloom_load(bx + 3, by + 3, dims, clamp_edge, thr);
+        p43 = bloom_load(bx + 4, by + 3, dims, clamp_edge, thr);
+        p53 = bloom_load(bx + 5, by + 3, dims, clamp_edge, thr);
+
+        p04 = bloom_load(bx + 0, by + 4, dims, clamp_edge, thr);
+        p14 = bloom_load(bx + 1, by + 4, dims, clamp_edge, thr);
+        p24 = bloom_load(bx + 2, by + 4, dims, clamp_edge, thr);
+        p34 = bloom_load(bx + 3, by + 4, dims, clamp_edge, thr);
+        p44 = bloom_load(bx + 4, by + 4, dims, clamp_edge, thr);
+        p54 = bloom_load(bx + 5, by + 4, dims, clamp_edge, thr);
+
+        p05 = bloom_load(bx + 0, by + 5, dims, clamp_edge, thr);
+        p15 = bloom_load(bx + 1, by + 5, dims, clamp_edge, thr);
+        p25 = bloom_load(bx + 2, by + 5, dims, clamp_edge, thr);
+        p35 = bloom_load(bx + 3, by + 5, dims, clamp_edge, thr);
+        p45 = bloom_load(bx + 4, by + 5, dims, clamp_edge, thr);
+        p55 = bloom_load(bx + 5, by + 5, dims, clamp_edge, thr);
+    }
+
+    let a  = box2x2(p00, p10, p01, p11);
+    let b  = box2x2(p20, p30, p21, p31);
+    let c  = box2x2(p40, p50, p41, p51);
+    let d  = box2x2(p02, p12, p03, p13);
+    let e  = box2x2(p22, p32, p23, p33);
+    let f  = box2x2(p42, p52, p43, p53);
+    let g  = box2x2(p04, p14, p05, p15);
     let hh = box2x2(p24, p34, p25, p35);
-    let i = box2x2(p44, p54, p45, p55);
-    let j = box2x2(p11, p21, p12, p22);
-    let k = box2x2(p31, p41, p32, p42);
-    let l = box2x2(p13, p23, p14, p24);
-    let m = box2x2(p33, p43, p34, p44);
+    let i  = box2x2(p44, p54, p45, p55);
+    let j  = box2x2(p11, p21, p12, p22);
+    let k  = box2x2(p31, p41, p32, p42);
+    let l  = box2x2(p13, p23, p14, p24);
+    let m  = box2x2(p33, p43, p34, p44);
 
     if use_karis {
         // Paired failing control (`BloomControl::KarisFirstLevel`): `1 / (1 + luma)` suppresses
@@ -215,25 +262,45 @@ fn fs_bloom_up(@builtin(position) clip: vec4<f32>) -> @location(0) vec4<f32> {
     let w01 = (1.0 - fx) * fy;
     let w11 = fx * fy;
 
-    let p00 = bloom_load(bx + 0, by + 0, dims, clamp_edge, 0.0);
-    let p10 = bloom_load(bx + 1, by + 0, dims, clamp_edge, 0.0);
-    let p20 = bloom_load(bx + 2, by + 0, dims, clamp_edge, 0.0);
-    let p30 = bloom_load(bx + 3, by + 0, dims, clamp_edge, 0.0);
+    let interior = (bx >= 0) && (by >= 0) && ((bx + 3) < dims.x) && ((by + 3) < dims.y) && !clamp_edge;
+    var p00: vec3<f32>; var p10: vec3<f32>; var p20: vec3<f32>; var p30: vec3<f32>;
+    var p01: vec3<f32>; var p11: vec3<f32>; var p21: vec3<f32>; var p31: vec3<f32>;
+    var p02: vec3<f32>; var p12: vec3<f32>; var p22: vec3<f32>; var p32: vec3<f32>;
+    var p03: vec3<f32>; var p13: vec3<f32>; var p23: vec3<f32>; var p33: vec3<f32>;
 
-    let p01 = bloom_load(bx + 0, by + 1, dims, clamp_edge, 0.0);
-    let p11 = bloom_load(bx + 1, by + 1, dims, clamp_edge, 0.0);
-    let p21 = bloom_load(bx + 2, by + 1, dims, clamp_edge, 0.0);
-    let p31 = bloom_load(bx + 3, by + 1, dims, clamp_edge, 0.0);
+    if interior {
+        p00 = bloom_load_interior(bx + 0, by + 0); p10 = bloom_load_interior(bx + 1, by + 0);
+        p20 = bloom_load_interior(bx + 2, by + 0); p30 = bloom_load_interior(bx + 3, by + 0);
 
-    let p02 = bloom_load(bx + 0, by + 2, dims, clamp_edge, 0.0);
-    let p12 = bloom_load(bx + 1, by + 2, dims, clamp_edge, 0.0);
-    let p22 = bloom_load(bx + 2, by + 2, dims, clamp_edge, 0.0);
-    let p32 = bloom_load(bx + 3, by + 2, dims, clamp_edge, 0.0);
+        p01 = bloom_load_interior(bx + 0, by + 1); p11 = bloom_load_interior(bx + 1, by + 1);
+        p21 = bloom_load_interior(bx + 2, by + 1); p31 = bloom_load_interior(bx + 3, by + 1);
 
-    let p03 = bloom_load(bx + 0, by + 3, dims, clamp_edge, 0.0);
-    let p13 = bloom_load(bx + 1, by + 3, dims, clamp_edge, 0.0);
-    let p23 = bloom_load(bx + 2, by + 3, dims, clamp_edge, 0.0);
-    let p33 = bloom_load(bx + 3, by + 3, dims, clamp_edge, 0.0);
+        p02 = bloom_load_interior(bx + 0, by + 2); p12 = bloom_load_interior(bx + 1, by + 2);
+        p22 = bloom_load_interior(bx + 2, by + 2); p32 = bloom_load_interior(bx + 3, by + 2);
+
+        p03 = bloom_load_interior(bx + 0, by + 3); p13 = bloom_load_interior(bx + 1, by + 3);
+        p23 = bloom_load_interior(bx + 2, by + 3); p33 = bloom_load_interior(bx + 3, by + 3);
+    } else {
+        p00 = bloom_load(bx + 0, by + 0, dims, clamp_edge, 0.0);
+        p10 = bloom_load(bx + 1, by + 0, dims, clamp_edge, 0.0);
+        p20 = bloom_load(bx + 2, by + 0, dims, clamp_edge, 0.0);
+        p30 = bloom_load(bx + 3, by + 0, dims, clamp_edge, 0.0);
+
+        p01 = bloom_load(bx + 0, by + 1, dims, clamp_edge, 0.0);
+        p11 = bloom_load(bx + 1, by + 1, dims, clamp_edge, 0.0);
+        p21 = bloom_load(bx + 2, by + 1, dims, clamp_edge, 0.0);
+        p31 = bloom_load(bx + 3, by + 1, dims, clamp_edge, 0.0);
+
+        p02 = bloom_load(bx + 0, by + 2, dims, clamp_edge, 0.0);
+        p12 = bloom_load(bx + 1, by + 2, dims, clamp_edge, 0.0);
+        p22 = bloom_load(bx + 2, by + 2, dims, clamp_edge, 0.0);
+        p32 = bloom_load(bx + 3, by + 2, dims, clamp_edge, 0.0);
+
+        p03 = bloom_load(bx + 0, by + 3, dims, clamp_edge, 0.0);
+        p13 = bloom_load(bx + 1, by + 3, dims, clamp_edge, 0.0);
+        p23 = bloom_load(bx + 2, by + 3, dims, clamp_edge, 0.0);
+        p33 = bloom_load(bx + 3, by + 3, dims, clamp_edge, 0.0);
+    }
 
     let s00 = bilerp2x2(p11, p21, p12, p22, w00, w10, w01, w11);
     let sn0 = bilerp2x2(p01, p11, p02, p12, w00, w10, w01, w11);

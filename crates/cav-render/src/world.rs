@@ -3553,6 +3553,7 @@ pub struct WorldPipelines {
     sun_shadow_dummy: Arc<crate::sun_shadow::SunShadowDummy>,
     chunk: wgpu::RenderPipeline,
     quads: wgpu::RenderPipeline,
+    quad_cluster_indices: Arc<crate::tracked::TrackedBuffer>,
     surface: wgpu::RenderPipeline,
     surface_chunk: wgpu::RenderPipeline,
     pub(crate) piece_group0_layout: wgpu::BindGroupLayout,
@@ -3562,8 +3563,8 @@ pub struct WorldPipelines {
     hiz_cull_layout: wgpu::BindGroupLayout,
     _hiz_dummy_tex: Arc<crate::tracked::TrackedTexture>,
     hiz_dummy_group: wgpu::BindGroup,
-    hiz_downsample_layout: wgpu::BindGroupLayout,
-    hiz_downsample: Arc<wgpu::ComputePipeline>,
+    hiz_downsample_layouts: [wgpu::BindGroupLayout; 4],
+    hiz_downsample_pipelines: [Arc<wgpu::ComputePipeline>; 4],
     hiz_resolve_msaa_layout: wgpu::BindGroupLayout,
     hiz_resolve_single_layout: wgpu::BindGroupLayout,
     hiz_resolve_msaa: Arc<wgpu::ComputePipeline>,
@@ -3593,6 +3594,25 @@ pub const BANDS: [[f32; 3]; 8] = [
     [0.83, 0.79, 0.04],
     [0.62, 0.25, 0.09],
 ];
+
+/// Static `768 B` `Uint16` index buffer for one 64-quad cluster (`4` vertices/quad, `6` indices/quad):
+/// `[0,1,2, 0,2,3, 4,5,6, 4,6,7, ...]`. Shared by `world` (`vs_quad`) and `rig` (`vs_rig`).
+#[must_use]
+pub const fn quad_cluster_index_array() -> [u16; 384] {
+    let mut out = [0u16; 384];
+    let mut q = 0usize;
+    while q < 64 {
+        let b = (q * 4) as u16;
+        out[q * 6] = b;
+        out[q * 6 + 1] = b + 1;
+        out[q * 6 + 2] = b + 2;
+        out[q * 6 + 3] = b;
+        out[q * 6 + 4] = b + 2;
+        out[q * 6 + 5] = b + 3;
+        q += 1;
+    }
+    out
+}
 
 /// The tint of world level `level` ([`BANDS`]), linear light.
 #[must_use]
@@ -3709,12 +3729,12 @@ impl WorldPipelines {
         &self.hiz_dummy_group
     }
 
-    pub(crate) const fn hiz_downsample_layout(&self) -> &wgpu::BindGroupLayout {
-        &self.hiz_downsample_layout
+    pub(crate) fn hiz_downsample_layout(&self, mips: usize) -> &wgpu::BindGroupLayout {
+        &self.hiz_downsample_layouts[mips - 1]
     }
 
-    pub(crate) fn hiz_downsample(&self) -> &wgpu::ComputePipeline {
-        &self.hiz_downsample
+    pub(crate) fn hiz_downsample(&self, mips: usize) -> &wgpu::ComputePipeline {
+        &self.hiz_downsample_pipelines[mips - 1]
     }
 
     pub(crate) const fn hiz_resolve_msaa_layout(&self) -> &wgpu::BindGroupLayout {
@@ -3908,6 +3928,20 @@ impl WorldPipelines {
             || Arc::new(crate::sun_shadow::SunShadowDummy::new(gpu, &sun_shadow_layout)),
             |s| Arc::clone(&s.sun_shadow_dummy),
         );
+        let quad_cluster_indices = shared.map_or_else(
+            || {
+                cav_prof::count!(work, "gpu.buffers_created", 1);
+                let indices = quad_cluster_index_array();
+                Arc::new(crate::tracked::buffer_init(
+                    gpu,
+                    crate::tracked::GpuMemoryKind::Indirect,
+                    "world quad cluster indices",
+                    bytemuck::cast_slice(&indices),
+                    wgpu::BufferUsages::INDEX,
+                ))
+            },
+            |s| Arc::clone(&s.quad_cluster_indices),
+        );
         let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("world"),
             bind_group_layouts: &[
@@ -4049,8 +4083,8 @@ impl WorldPipelines {
             hiz_cull_layout,
             _hiz_dummy_tex,
             hiz_dummy_group,
-            hiz_downsample_layout,
-            hiz_downsample,
+            hiz_downsample_layouts,
+            hiz_downsample_pipelines,
             hiz_resolve_msaa_layout,
             hiz_resolve_single_layout,
             hiz_resolve_msaa,
@@ -4068,8 +4102,8 @@ impl WorldPipelines {
                 s.hiz_cull_layout.clone(),
                 Arc::clone(&s._hiz_dummy_tex),
                 s.hiz_dummy_group.clone(),
-                s.hiz_downsample_layout.clone(),
-                Arc::clone(&s.hiz_downsample),
+                s.hiz_downsample_layouts.clone(),
+                s.hiz_downsample_pipelines.clone(),
                 s.hiz_resolve_msaa_layout.clone(),
                 s.hiz_resolve_single_layout.clone(),
                 Arc::clone(&s.hiz_resolve_msaa),
@@ -4161,49 +4195,60 @@ impl WorldPipelines {
                     resource: wgpu::BindingResource::TextureView(&hiz_dummy_view),
                 }],
             });
-            let hiz_downsample_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-                label: Some("world hiz downsample"),
-                entries: &[
-                    wgpu::BindGroupLayoutEntry {
-                        binding: 0,
-                        visibility: wgpu::ShaderStages::COMPUTE,
-                        ty: wgpu::BindingType::Texture {
-                            sample_type: wgpu::TextureSampleType::Float { filterable: false },
-                            view_dimension: wgpu::TextureViewDimension::D2,
-                            multisampled: false,
-                        },
-                        count: None,
-                    },
-                    wgpu::BindGroupLayoutEntry {
-                        binding: 1,
-                        visibility: wgpu::ShaderStages::COMPUTE,
-                        ty: wgpu::BindingType::StorageTexture {
-                            access: wgpu::StorageTextureAccess::WriteOnly,
-                            format: wgpu::TextureFormat::R32Float,
-                            view_dimension: wgpu::TextureViewDimension::D2,
-                        },
-                        count: None,
-                    },
-                ],
-            });
             let hiz_module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
                 label: Some("world hiz"),
                 source: wgpu::ShaderSource::Wgsl(include_str!("world_hiz.wgsl").into()),
             });
-            let hiz_downsample_pipeline_layout =
-                device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-                    label: Some("world hiz downsample"),
-                    bind_group_layouts: &[Some(&hiz_downsample_layout)],
+            let dst_storage_entry = |binding| wgpu::BindGroupLayoutEntry {
+                binding,
+                visibility: wgpu::ShaderStages::COMPUTE,
+                ty: wgpu::BindingType::StorageTexture {
+                    access: wgpu::StorageTextureAccess::WriteOnly,
+                    format: wgpu::TextureFormat::R32Float,
+                    view_dimension: wgpu::TextureViewDimension::D2,
+                },
+                count: None,
+            };
+            let src_mip_entry = wgpu::BindGroupLayoutEntry {
+                binding: 0,
+                visibility: wgpu::ShaderStages::COMPUTE,
+                ty: wgpu::BindingType::Texture {
+                    sample_type: wgpu::TextureSampleType::Float { filterable: false },
+                    view_dimension: wgpu::TextureViewDimension::D2,
+                    multisampled: false,
+                },
+                count: None,
+            };
+            let make_downsample_stage = |mips: usize, entry_point: &str| {
+                let mut entries = vec![src_mip_entry, dst_storage_entry(1)];
+                for extra in 1..mips {
+                    entries.push(dst_storage_entry((3 + extra) as u32));
+                }
+                let bg_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                    label: Some(&format!("world hiz downsample {mips}")),
+                    entries: &entries,
+                });
+                let pipe_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                    label: Some(&format!("world hiz downsample {mips}")),
+                    bind_group_layouts: &[Some(&bg_layout)],
                     immediate_size: 0,
                 });
-            let hiz_downsample = Arc::new(device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-                label: Some("world hiz downsample"),
-                layout: Some(&hiz_downsample_pipeline_layout),
-                module: &hiz_module,
-                entry_point: Some("cs_hiz_downsample"),
-                compilation_options: wgpu::PipelineCompilationOptions::default(),
-                cache: None,
-            }));
+                let pipeline = Arc::new(device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                    label: Some(&format!("world hiz downsample {mips}")),
+                    layout: Some(&pipe_layout),
+                    module: &hiz_module,
+                    entry_point: Some(entry_point),
+                    compilation_options: wgpu::PipelineCompilationOptions::default(),
+                    cache: None,
+                }));
+                (bg_layout, pipeline)
+            };
+            let (l1, p1) = make_downsample_stage(1, "cs_hiz_downsample");
+            let (l2, p2) = make_downsample_stage(2, "cs_hiz_downsample_2");
+            let (l3, p3) = make_downsample_stage(3, "cs_hiz_downsample_3");
+            let (l4, p4) = make_downsample_stage(4, "cs_hiz_downsample_4");
+            let hiz_downsample_layouts = [l1, l2, l3, l4];
+            let hiz_downsample_pipelines = [p1, p2, p3, p4];
             let make_resolve_layout = |label, depth_binding, multisampled| {
                 device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
                     label: Some(label),
@@ -4293,8 +4338,8 @@ impl WorldPipelines {
                 hiz_cull_layout,
                 hiz_dummy_tex,
                 hiz_dummy_group,
-                hiz_downsample_layout,
-                hiz_downsample,
+                hiz_downsample_layouts,
+                hiz_downsample_pipelines,
                 hiz_resolve_msaa_layout,
                 hiz_resolve_single_layout,
                 hiz_resolve_msaa,
@@ -4318,6 +4363,7 @@ impl WorldPipelines {
             sun_shadow_dummy,
             chunk,
             quads,
+            quad_cluster_indices,
             surface,
             surface_chunk,
             piece_group0_layout,
@@ -4327,8 +4373,8 @@ impl WorldPipelines {
             hiz_cull_layout,
             _hiz_dummy_tex,
             hiz_dummy_group,
-            hiz_downsample_layout,
-            hiz_downsample,
+            hiz_downsample_layouts,
+            hiz_downsample_pipelines,
             hiz_resolve_msaa_layout,
             hiz_resolve_single_layout,
             hiz_resolve_msaa,
@@ -11554,7 +11600,11 @@ impl WorldGpu {
                     }
                 } else if !run.quads.is_empty() {
                     debug_assert!(runs.len() <= 1, "compact_indirect covers all quad draws in one run");
-                    pass.draw_indirect(&p.compact_indirect, indirect_offset);
+                    pass.set_index_buffer(
+                        pipelines.quad_cluster_indices.slice(..),
+                        wgpu::IndexFormat::Uint16,
+                    );
+                    pass.draw_indexed_indirect(&p.compact_indirect, indirect_offset);
                 }
             }
         };
@@ -11584,7 +11634,7 @@ impl WorldGpu {
                     }
                 } else if !run.indices.is_empty() {
                     debug_assert!(runs.len() <= 1, "compact_indirect covers all surface draws in one run");
-                    pass.draw_indirect(&p.compact_indirect, 32);
+                    pass.draw_indirect(&p.compact_indirect, 40);
                 }
             }
         };
@@ -11594,7 +11644,7 @@ impl WorldGpu {
         if self.aerial_near_only {
             pass.set_bind_group(2, &pipelines.aerial_dummy.bind_group, &[]);
         }
-        emit_quad_runs(pass, &draw.brick_runs, 16);
+        emit_quad_runs(pass, &draw.brick_runs, 20);
         emit_surface_runs(pass, &draw.surface_runs);
         chunks_end
     }
@@ -15681,10 +15731,11 @@ mod tests {
     fn wl_o1_world_shaders_use_cluster_compaction_with_zero_binary_search() {
         let cull_src = include_str!("world_cull.wgsl");
         assert!(
-            cull_src.contains("const QUAD_CLUSTER_VERTS: u32 = 384u;")
+            cull_src.contains("const QUAD_CLUSTER_INDICES: u32 = 384u;")
+                && cull_src.contains("const QUAD_CLUSTER_VERTS: u32 = 256u;")
                 && cull_src.contains("const SURF_CLUSTER_VERTS: u32 = 192u;")
-                && cull_src.contains("compact_indirect[0] = n_chunk_c * QUAD_CLUSTER_VERTS;"),
-            "WL-O1: world_cull.wgsl must compact 64-quad (384-vert) and 64-tri (192-vert) clusters"
+                && cull_src.contains("compact_indirect[1] = n_chunk_c;"),
+            "WL-O1: world_cull.wgsl must compact 64-quad (256-vert / 384-idx) and 64-tri (192-vert) clusters"
         );
 
         let render_src = include_str!("world_render.wgsl");
@@ -15718,6 +15769,334 @@ mod tests {
                 && control_binary_search.contains("(lo + hi) / 2u")
                 && control_binary_search.contains("draws[mid]")
         );
+    }
+
+    #[test]
+    fn hiz_multimip_wgsl_validates_in_naga_and_matches_cpu_downsample_on_odd_sizes() {
+        let hiz_src = include_str!("world_hiz.wgsl");
+        let hiz_mod = naga::front::wgsl::parse_str(hiz_src)
+            .unwrap_or_else(|e| panic!("world_hiz.wgsl parse failed:\n{}", e.emit_to_string(hiz_src)));
+        let info = naga::valid::Validator::new(
+            naga::valid::ValidationFlags::all(),
+            naga::valid::Capabilities::empty(),
+        )
+        .validate(&hiz_mod)
+        .expect("world_hiz.wgsl core WebGPU Naga validate");
+
+        let cull_src = include_str!("world_cull.wgsl");
+        let cull_mod = naga::front::wgsl::parse_str(cull_src)
+            .unwrap_or_else(|e| panic!("world_cull.wgsl parse failed:\n{}", e.emit_to_string(cull_src)));
+        naga::valid::Validator::new(naga::valid::ValidationFlags::all(), naga::valid::Capabilities::empty())
+            .validate(&cull_mod)
+            .expect("world_cull.wgsl core WebGPU Naga validate");
+
+        let has_sampler = hiz_mod
+            .global_variables
+            .iter()
+            .any(|(_, g)| matches!(hiz_mod.types[g.ty].inner, naga::TypeInner::Sampler { .. }));
+        let has_rw_storage_tex = hiz_mod.global_variables.iter().any(|(_, g)| {
+            matches!(
+                hiz_mod.types[g.ty].inner,
+                naga::TypeInner::Image {
+                    class: naga::ImageClass::Storage { access, .. },
+                    ..
+                } if access.contains(naga::StorageAccess::LOAD)
+            )
+        });
+        assert!(
+            !has_sampler && !has_rw_storage_tex && !hiz_src.contains("textureSample"),
+            "world_hiz.wgsl must stay unfilterable write-only core WebGPU"
+        );
+        // Verify <= 4 storage textures per dispatch & workgroup memory <= 4 KiB (1280 B).
+        let storage_tex_count = hiz_mod
+            .global_variables
+            .iter()
+            .filter(|(_, g)| {
+                matches!(
+                    hiz_mod.types[g.ty].inner,
+                    naga::TypeInner::Image { class: naga::ImageClass::Storage { .. }, .. }
+                )
+            })
+            .count();
+        assert_eq!(
+            storage_tex_count, 4,
+            "world_hiz.wgsl declares exactly 4 storage textures (<= core limit 4)"
+        );
+        let wg_bytes: u32 = hiz_mod
+            .global_variables
+            .iter()
+            .filter(|(_, g)| g.space == naga::AddressSpace::WorkGroup)
+            .map(|(_, g)| match hiz_mod.types[g.ty].inner {
+                naga::TypeInner::Array { size: naga::ArraySize::Constant(n), stride, .. } => n.get() * stride,
+                _ => panic!("unexpected workgroup var type in world_hiz.wgsl"),
+            })
+            .sum();
+        assert!(
+            wg_bytes <= 4096 && wg_bytes == 1280,
+            "expected 1280 B workgroup tile (<= 4 KiB), got {wg_bytes}"
+        );
+        for entry in [
+            "cs_hiz_resolve_msaa",
+            "cs_hiz_resolve_single",
+            "cs_hiz_downsample",
+            "cs_hiz_downsample_2",
+            "cs_hiz_downsample_3",
+            "cs_hiz_downsample_4",
+        ] {
+            let idx = hiz_mod
+                .entry_points
+                .iter()
+                .position(|e| e.name == entry)
+                .unwrap_or_else(|| panic!("missing entry point {entry}"));
+            let _ = info.get_entry_point(idx);
+        }
+
+        // Verify indirect dispatch pass count <= 3 for up to 13 mips (12 downsample mips).
+        for base in [[5u32, 3], [47, 33], [1280, 720], [1920, 1080], [3840, 2160]] {
+            let mips = hiz_mip_count(base);
+            let passes = mips.saturating_sub(1).div_ceil(4);
+            assert!(passes <= 3, "expected <= 3 fused Hi-Z dispatches for {base:?}, got {passes}");
+        }
+
+        // Pure-CPU mirror of `cs_hiz_downsample_2..4` workgroup reduction verified bit-for-bit
+        // against sequential `hiz_downsample_cpu` across even and odd sizes.
+        let cpu_reduce_wg = |tile: &[f32],
+                             stride: usize,
+                             lx: u32,
+                             ly: u32,
+                             gx: u32,
+                             gy: u32,
+                             src_lw: u32,
+                             src_lh: u32,
+                             src_full: [u32; 2],
+                             dst_full: [u32; 2]|
+         -> f32 {
+            let sx0 = lx * 2;
+            let sy0 = ly * 2;
+            let max_lx = src_lw - 1;
+            let max_ly = src_lh - 1;
+            let sx1 = (sx0 + 1).min(max_lx);
+            let sy1 = (sy0 + 1).min(max_ly);
+            let at = |x: u32, y: u32| tile[(y as usize) * stride + (x as usize)];
+            let mut d = at(sx0, sy0).min(at(sx1, sy0)).min(at(sx0, sy1).min(at(sx1, sy1)));
+            let odd_x = (src_full[0] & 1) != 0 && (gx + 1 == dst_full[0]) && (sx0 + 2 <= max_lx);
+            let odd_y = (src_full[1] & 1) != 0 && (gy + 1 == dst_full[1]) && (sy0 + 2 <= max_ly);
+            if odd_x {
+                d = d.min(at(sx0 + 2, sy0).min(at(sx0 + 2, sy1)));
+            }
+            if odd_y {
+                d = d.min(at(sx0, sy0 + 2).min(at(sx1, sy0 + 2)));
+            }
+            if odd_x && odd_y {
+                d = d.min(at(sx0 + 2, sy0 + 2));
+            }
+            d
+        };
+
+        for [w, h] in [[1u32, 1], [3, 1], [5, 3], [15, 11], [31, 29], [47, 33], [127, 75], [320, 180]] {
+            let mut rng = (u64::from(w) << 32) | u64::from(h) | 0xA5A5_1234;
+            let mip0: Vec<f32> = (0..(w * h))
+                .map(|_| {
+                    rng ^= rng << 13;
+                    rng ^= rng >> 7;
+                    rng ^= rng << 17;
+                    ((rng & 0xffff) as f32) / 65535.0
+                })
+                .collect();
+
+            let mips = hiz_mip_count([w, h]);
+            let mut seq_mips = vec![mip0.clone()];
+            let mut seq_sizes = vec![[w, h]];
+            let mut cur_s = [w, h];
+            while seq_mips.len() < mips as usize {
+                let (ns, nm) = hiz_downsample_cpu(seq_mips.last().unwrap(), cur_s);
+                seq_sizes.push(ns);
+                seq_mips.push(nm);
+                cur_s = ns;
+            }
+
+            let mut start = 1u32;
+            while start < mips {
+                let k = (mips - start).min(4);
+                let src = &seq_mips[(start - 1) as usize];
+                let s0 = seq_sizes[(start - 1) as usize];
+                let d1 = seq_sizes[start as usize];
+                let (_, ref1) = hiz_downsample_cpu(src, s0);
+                if k == 1 {
+                    assert_eq!(ref1.len(), seq_mips[start as usize].len());
+                    start += 1;
+                    continue;
+                }
+                let dk = seq_sizes[(start + k - 1) as usize];
+                let mut fused: Vec<Vec<f32>> = (0..k)
+                    .map(|off| {
+                        vec![
+                            0.0f32;
+                            (seq_sizes[(start + off) as usize][0] * seq_sizes[(start + off) as usize][1])
+                                as usize
+                        ]
+                    })
+                    .collect();
+                let scale1 = 1u32 << (k - 1);
+                for wgy in 0..dk[1] {
+                    for wgx in 0..dk[0] {
+                        let base1 = [wgx * scale1, wgy * scale1];
+                        let end1 = [
+                            if wgx + 1 == dk[0] { d1[0] } else { (wgx + 1) * scale1 },
+                            if wgy + 1 == dk[1] { d1[1] } else { (wgy + 1) * scale1 },
+                        ];
+                        let (lw1, lh1) = (end1[0] - base1[0], end1[1] - base1[1]);
+                        let mut wg_a = [0.0f32; 256];
+                        for ly in 0..lh1 {
+                            for lx in 0..lw1 {
+                                let gx = base1[0] + lx;
+                                let gy = base1[1] + ly;
+                                let v = ref1[(gy * d1[0] + gx) as usize];
+                                wg_a[(ly * 16 + lx) as usize] = v;
+                                fused[0][(gy * d1[0] + gx) as usize] = v;
+                            }
+                        }
+                        if k == 2 {
+                            let d2 = seq_sizes[(start + 1) as usize];
+                            fused[1][(wgy * dk[0] + wgx) as usize] =
+                                cpu_reduce_wg(&wg_a, 16, 0, 0, wgx, wgy, lw1, lh1, d1, d2);
+                            continue;
+                        }
+                        let d2 = seq_sizes[(start + 1) as usize];
+                        let scale2 = scale1 >> 1;
+                        let base2 = [wgx * scale2, wgy * scale2];
+                        let end2 = [
+                            if wgx + 1 == dk[0] { d2[0] } else { (wgx + 1) * scale2 },
+                            if wgy + 1 == dk[1] { d2[1] } else { (wgy + 1) * scale2 },
+                        ];
+                        let (lw2, lh2) = (end2[0] - base2[0], end2[1] - base2[1]);
+                        let mut wg_b = [0.0f32; 64];
+                        for ly in 0..lh2 {
+                            for lx in 0..lw2 {
+                                let gx2 = base2[0] + lx;
+                                let gy2 = base2[1] + ly;
+                                let v2 = cpu_reduce_wg(&wg_a, 16, lx, ly, gx2, gy2, lw1, lh1, d1, d2);
+                                wg_b[(ly * 8 + lx) as usize] = v2;
+                                fused[1][(gy2 * d2[0] + gx2) as usize] = v2;
+                            }
+                        }
+                        if k == 3 {
+                            let d3 = seq_sizes[(start + 2) as usize];
+                            fused[2][(wgy * dk[0] + wgx) as usize] =
+                                cpu_reduce_wg(&wg_b, 8, 0, 0, wgx, wgy, lw2, lh2, d2, d3);
+                            continue;
+                        }
+                        let d3 = seq_sizes[(start + 2) as usize];
+                        let base3 = [wgx * 2, wgy * 2];
+                        let end3 = [
+                            if wgx + 1 == dk[0] { d3[0] } else { (wgx + 1) * 2 },
+                            if wgy + 1 == dk[1] { d3[1] } else { (wgy + 1) * 2 },
+                        ];
+                        let (lw3, lh3) = (end3[0] - base3[0], end3[1] - base3[1]);
+                        let mut wg_c = [0.0f32; 256];
+                        for ly in 0..lh3 {
+                            for lx in 0..lw3 {
+                                let gx3 = base3[0] + lx;
+                                let gy3 = base3[1] + ly;
+                                let v3 = cpu_reduce_wg(&wg_b, 8, lx, ly, gx3, gy3, lw2, lh2, d2, d3);
+                                wg_c[(ly * 16 + lx) as usize] = v3;
+                                fused[2][(gy3 * d3[0] + gx3) as usize] = v3;
+                            }
+                        }
+                        let d4 = seq_sizes[(start + 3) as usize];
+                        fused[3][(wgy * dk[0] + wgx) as usize] =
+                            cpu_reduce_wg(&wg_c, 16, 0, 0, wgx, wgy, lw3, lh3, d3, d4);
+                    }
+                }
+                for off in 0..k {
+                    let got: Vec<u32> = fused[off as usize].iter().copied().map(f32::to_bits).collect();
+                    let want: Vec<u32> =
+                        seq_mips[(start + off) as usize].iter().copied().map(f32::to_bits).collect();
+                    assert_eq!(got, want, "fused mip {} mismatch on {w}x{h} (k={k})", start + off);
+                }
+                start += k;
+            }
+        }
+    }
+
+    #[test]
+    fn indexed_quad_ao_rotation_and_negative_swap_match_winding_on_all_six_faces() {
+        let idx = quad_cluster_index_array();
+        assert_eq!(idx.len(), 384);
+        for q in 0..64u16 {
+            let b = q * 4;
+            assert_eq!(&idx[(q as usize) * 6..(q as usize + 1) * 6], &[b, b + 1, b + 2, b, b + 2, b + 3]);
+        }
+
+        let face_normal = |f: u32| -> [f32; 3] {
+            match f {
+                0 => [-1.0, 0.0, 0.0],
+                1 => [1.0, 0.0, 0.0],
+                2 => [0.0, -1.0, 0.0],
+                3 => [0.0, 1.0, 0.0],
+                4 => [0.0, 0.0, -1.0],
+                _ => [0.0, 0.0, 1.0],
+            }
+        };
+        let corner_pos = |face: u32, cu: u32, cv: u32| -> [f32; 3] {
+            let axis = face / 2;
+            let sign = if (face & 1) == 0 { 0.0_f32 } else { 1.0 };
+            let mut p = [0.0_f32; 3];
+            p[axis as usize] = sign;
+            p[((axis + 1) % 3) as usize] = cu as f32;
+            p[((axis + 2) % 3) as usize] = cv as f32;
+            p
+        };
+        let sub = |a: [f32; 3], b: [f32; 3]| [a[0] - b[0], a[1] - b[1], a[2] - b[2]];
+        let cross = |a: [f32; 3], b: [f32; 3]| {
+            [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]]
+        };
+        let dot = |a: [f32; 3], b: [f32; 3]| a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+        let base_corners = [[0u32, 0u32], [1, 0], [1, 1], [0, 1]];
+
+        for face in 0..6u32 {
+            let n = face_normal(face);
+            let neg_axis = (face & 1) == 0;
+            for ao_bits in 0..=255u8 {
+                let flip = crate::ao::flips_diagonal(ao_bits);
+                let map_corner = |c: usize| -> [u32; 2] {
+                    let rot_c = if flip { (c + 1) & 3 } else { c };
+                    let raw = base_corners[rot_c];
+                    if neg_axis { [raw[1], raw[0]] } else { raw }
+                };
+                let verts: Vec<[u32; 2]> = [0usize, 1, 2, 0, 2, 3].into_iter().map(map_corner).collect();
+                for tri in [&verts[0..3], &verts[3..6]] {
+                    let p0 = corner_pos(face, tri[0][0], tri[0][1]);
+                    let p1 = corner_pos(face, tri[1][0], tri[1][1]);
+                    let p2 = corner_pos(face, tri[2][0], tri[2][1]);
+                    let d = dot(cross(sub(p1, p0), sub(p2, p0)), n);
+                    assert!(
+                        (d - 1.0).abs() < 1e-6,
+                        "face {face} ao={ao_bits} tri {tri:?}: expected outward CCW dot +1.0, got {d}"
+                    );
+                }
+                // Shared diagonal vertices `(tri0[0], tri0[2])` must equal canonical `(0,0)-(1,1)` vs `(1,0)-(0,1)`.
+                let mut diag = [verts[0], verts[2]];
+                if neg_axis {
+                    diag = [[diag[0][1], diag[0][0]], [diag[1][1], diag[1][0]]];
+                }
+                let expected = if flip { [[1, 0], [0, 1]] } else { [[0, 0], [1, 1]] };
+                assert_eq!(diag, expected, "face {face} ao={ao_bits}: wrong diagonal");
+            }
+        }
+
+        // Core WebGPU storage buffer limit check (<= 8 per shader stage).
+        for (label, src) in
+            [("world_render.wgsl", render_source()), ("rig.wgsl", crate::rig::render_source())]
+        {
+            let m = naga::front::wgsl::parse_str(&src).expect("parse shader");
+            let max_storage = m
+                .global_variables
+                .iter()
+                .filter(|(_, g)| matches!(g.space, naga::AddressSpace::Storage { .. }))
+                .count();
+            assert!(max_storage <= 8, "{label} exceeds core WebGPU 8 storage buffers: {max_storage}");
+        }
     }
 
     #[test]

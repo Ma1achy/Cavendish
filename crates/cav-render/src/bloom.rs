@@ -3520,4 +3520,159 @@ mod tests {
         assert_eq!(b_std, pyramid_byte_size([1920, 1080], 6));
         assert_eq!(b_high - pyramid_byte_size([1920, 1080], 7), 2 * 8 * 1920 * 1080);
     }
+
+    #[test]
+    fn bloom_interior_bilinear_matches_exact_cod13_and_tent9_and_validates_in_naga() {
+        for (label, src) in [("bloom.wgsl", BLOOM_WGSL), ("hdr.wgsl", crate::hdr::shader_source())] {
+            assert!(
+                !src.contains("textureSampleLevel")
+                    && !src.contains("var hdr_bloom_samp")
+                    && !src.contains("var bloom_samp"),
+                "{label} must use exact textureLoad (zero HW bilinear sampler quantisation drift)"
+            );
+            let module = naga::front::wgsl::parse_str(src)
+                .unwrap_or_else(|e| panic!("{label} parse failed:\n{}", e.emit_to_string(src)));
+            naga::valid::Validator::new(
+                naga::valid::ValidationFlags::all(),
+                naga::valid::Capabilities::empty(),
+            )
+            .validate(&module)
+            .unwrap_or_else(|e| panic!("{label} core WebGPU Naga validate failed: {e:?}"));
+        }
+
+        let load_interior = |img: &[[f32; 3]], [w, _h]: [u32; 2], x: i32, y: i32| -> [f32; 3] {
+            img[(y as usize) * (w as usize) + (x as usize)].map(|v| v.max(0.0))
+        };
+
+        for [sw, sh] in [[32u32, 24], [33, 25]] {
+            let src: Vec<[f32; 3]> = (0..(sw * sh))
+                .map(|idx| {
+                    let x = (idx % sw) as f32;
+                    let y = (idx / sw) as f32;
+                    [
+                        0.1 + x * 0.03 + y * 0.02 + if idx == 400 { 40.0 } else { 0.0 },
+                        0.2 + ((x * 0.37).sin().abs()) * 2.5,
+                        0.05 + y * 0.04,
+                    ]
+                })
+                .collect();
+            let dst_size = [sw.div_ceil(2), sh.div_ceil(2)];
+            for karis in [false, true] {
+                let ref_down = down_cod13_f32(&src, [sw, sh], dst_size, false, karis, 0.0);
+                let mut interior_count = 0usize;
+                let mut border_count = 0usize;
+                for yd in 0..(dst_size[1] as i32) {
+                    for xd in 0..(dst_size[0] as i32) {
+                        let bx = xd * 2 - 2;
+                        let by = yd * 2 - 2;
+                        let interior = bx >= 0 && by >= 0 && (bx + 5) < sw as i32 && (by + 5) < sh as i32;
+                        if !interior {
+                            border_count += 1;
+                            continue;
+                        }
+                        interior_count += 1;
+                        let p: [[[f32; 3]; 6]; 6] = std::array::from_fn(|iy| {
+                            std::array::from_fn(|ix| {
+                                load_interior(&src, [sw, sh], bx + (ix as i32), by + (iy as i32))
+                            })
+                        });
+                        let q = |ix: usize, iy: usize| {
+                            box2x2_f32(p[iy][ix], p[iy][ix + 1], p[iy + 1][ix], p[iy + 1][ix + 1])
+                        };
+                        let (a, b, c) = (q(0, 0), q(2, 0), q(4, 0));
+                        let (d, e, f) = (q(0, 2), q(2, 2), q(4, 2));
+                        let (g, hh, i) = (q(0, 4), q(2, 4), q(4, 4));
+                        let (j, k, l, m) = (q(1, 1), q(3, 1), q(1, 3), q(3, 3));
+                        let got = if karis {
+                            let groups = [
+                                scale3(add3(add3(j, k), add3(l, m)), 0.25),
+                                scale3(add3(add3(a, b), add3(d, e)), 0.25),
+                                scale3(add3(add3(b, c), add3(e, f)), 0.25),
+                                scale3(add3(add3(d, e), add3(g, hh)), 0.25),
+                                scale3(add3(add3(e, f), add3(hh, i)), 0.25),
+                            ];
+                            let base = [0.5_f32, 0.125, 0.125, 0.125, 0.125];
+                            let mut sum = [0.0_f32; 3];
+                            let mut w_sum = 0.0_f32;
+                            for (grp, bw) in groups.into_iter().zip(base) {
+                                let w = bw / (1.0 + luminance(grp));
+                                sum = add3(sum, scale3(grp, w));
+                                w_sum += w;
+                            }
+                            scale3(sum, 1.0 / w_sum.max(1.0e-20))
+                        } else {
+                            let corners = add3(add3(a, c), add3(g, i));
+                            let edges = add3(add3(b, d), add3(f, hh));
+                            let inner = add3(add3(j, k), add3(l, m));
+                            add3(
+                                add3(scale3(e, 0.125), scale3(corners, 0.031_25)),
+                                add3(scale3(edges, 0.0625), scale3(inner, 0.125)),
+                            )
+                        };
+                        let want = ref_down[(yd as usize) * (dst_size[0] as usize) + (xd as usize)];
+                        assert_eq!(got.map(f32::to_bits), want.map(f32::to_bits));
+                    }
+                }
+                assert!(interior_count > 0 && border_count > 0);
+            }
+
+            // Upsample tent 9-tap interior bit-exact equivalence (`fs_bloom_up` & `hdr_bloom_tent_up`).
+            let half_size = dst_size;
+            let half_src = down_cod13_f32(&src, [sw, sh], half_size, false, false, 0.0);
+            let mut up_interior = 0usize;
+            let mut up_border = 0usize;
+            for yd in 0..(sh as i32) {
+                for xd in 0..(sw as i32) {
+                    let half_x = xd / 2;
+                    let half_y = yd / 2;
+                    let odd_x = (xd - half_x * 2) != 0;
+                    let odd_y = (yd - half_y * 2) != 0;
+                    let bx = half_x - if odd_x { 1 } else { 2 };
+                    let by = half_y - if odd_y { 1 } else { 2 };
+                    let interior = bx >= 0
+                        && by >= 0
+                        && (bx + 3) < half_size[0] as i32
+                        && (by + 3) < half_size[1] as i32;
+                    if !interior {
+                        up_border += 1;
+                        continue;
+                    }
+                    up_interior += 1;
+                    let fx = if odd_x { 0.25_f32 } else { 0.75_f32 };
+                    let fy = if odd_y { 0.25_f32 } else { 0.75_f32 };
+                    let w00 = (1.0 - fx) * (1.0 - fy);
+                    let w10 = fx * (1.0 - fy);
+                    let w01 = (1.0 - fx) * fy;
+                    let w11 = fx * fy;
+                    let p: [[[f32; 3]; 4]; 4] = std::array::from_fn(|iy| {
+                        std::array::from_fn(|ix| {
+                            load_interior(&half_src, half_size, bx + (ix as i32), by + (iy as i32))
+                        })
+                    });
+                    let b = |ix: usize, iy: usize| -> [f32; 3] {
+                        let (c00, c10, c01, c11) =
+                            (p[iy][ix], p[iy][ix + 1], p[iy + 1][ix], p[iy + 1][ix + 1]);
+                        [
+                            c00[0] * w00 + c10[0] * w10 + c01[0] * w01 + c11[0] * w11,
+                            c00[1] * w00 + c10[1] * w10 + c01[1] * w01 + c11[1] * w11,
+                            c00[2] * w00 + c10[2] * w10 + c01[2] * w01 + c11[2] * w11,
+                        ]
+                    };
+                    let s00 = b(1, 1);
+                    let (sn0, sp0, s0n, s0p) = (b(0, 1), b(2, 1), b(1, 0), b(1, 2));
+                    let (snn, spn, snp, spp) = (b(0, 0), b(2, 0), b(0, 2), b(2, 2));
+                    let got = scale3(
+                        add3(
+                            add3(scale3(s00, 4.0), scale3(add3(add3(sn0, sp0), add3(s0n, s0p)), 2.0)),
+                            add3(add3(snn, spn), add3(snp, spp)),
+                        ),
+                        1.0 / 16.0,
+                    );
+                    let want = tent_upsample_pixel_f32(&half_src, half_size, [xd, yd], false);
+                    assert_eq!(got.map(f32::to_bits), want.map(f32::to_bits));
+                }
+            }
+            assert!(up_interior > 0 && up_border > 0);
+        }
+    }
 }
