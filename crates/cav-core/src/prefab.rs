@@ -728,6 +728,25 @@ fn transform_aabb(lb: &Aabb, pos: Vec3, sin_yaw: f64, cos_yaw: f64, scale: f64) 
     Aabb::new(wc - wh, wc + wh)
 }
 
+#[derive(Clone, Copy)]
+struct LocalBoxGeom {
+    lc: Vec3,
+    hs: [f64; 3],
+    u0: [f64; 3],
+    u1: [f64; 3],
+    local_box: Aabb,
+    corners: [Vec3; 8],
+    pad: f64,
+    might_be_inside: bool,
+}
+
+#[derive(Clone, Copy)]
+struct CoverGeomSlot {
+    id: u64,
+    box_bits: [u64; 6],
+    geom: LocalBoxGeom,
+}
+
 /// Placed prefab instance compiled into world space, implementing [`Solid`].
 #[derive(Clone, Debug)]
 pub struct PrefabInstanceSolid {
@@ -1028,10 +1047,36 @@ impl PrefabInstanceSolid {
         res
     }
 
+    /// Evaluates only the winning world material at world point `p`, skipping `sway_weight`
+    /// computation (used by static chunk/brick voxelisation and `Solid::contains`).
+    #[must_use]
+    pub fn eval_world_material(&self, p: Vec3) -> Option<u8> {
+        if !aabb_contains(&self.world_bounds, p) {
+            return None;
+        }
+        type EvalMatCacheSlot = Cell<(u64, [u64; 3], Option<u8>)>;
+        thread_local! {
+            static EVAL_MAT_CACHE: [EvalMatCacheSlot; 8] =
+                const { [const { Cell::new((0, [0; 3], None)) }; 8] };
+        }
+        let bits = [p.x.to_bits(), p.y.to_bits(), p.z.to_bits()];
+        let slot = (self.id as usize) & 7;
+        if let Some(hit) = EVAL_MAT_CACHE.with(|c| {
+            let (id, kbits, val) = c[slot].get();
+            (id == self.id && kbits == bits).then_some(val)
+        }) {
+            return hit;
+        }
+        let lp = self.world_to_local(p);
+        let res = self.prefab.eval_local(lp).map(|(mat, _)| mat);
+        EVAL_MAT_CACHE.with(|c| c[slot].set((self.id, bits, res)));
+        res
+    }
+
     /// Resolved world material index at world point `p`, if occupied.
     #[must_use]
     pub fn material_at(&self, p: Vec3) -> Option<u8> {
-        self.eval_world(p).map(|(m, _)| m)
+        self.eval_world_material(p)
     }
 
     /// Sway weight in `[0.0, 1.0]` at world point `p`, if `p` falls inside a swaying part.
@@ -1058,18 +1103,24 @@ impl PrefabInstanceSolid {
         &self.material_bounds
     }
 
-    /// Conservative spatial cover of world box `b` for `material` inside this instance alone.
-    ///
-    /// Returns [`Cover::Inside`] only when every point in `b` provably evaluates to `material`
-    /// without later cutouts or different-material parts intersecting `b`.
-    #[must_use]
-    pub fn cover_material(&self, b: &Aabb, material: u8) -> Cover {
-        if !self.material_bounds(material).is_some_and(|mb| mb.overlaps(b)) {
-            return Cover::Outside;
+    fn local_box_geom(&self, b: &Aabb) -> LocalBoxGeom {
+        let box_bits = [
+            b.lo.x.to_bits(),
+            b.lo.y.to_bits(),
+            b.lo.z.to_bits(),
+            b.hi.x.to_bits(),
+            b.hi.y.to_bits(),
+            b.hi.z.to_bits(),
+        ];
+        let slot = (self.id as usize).wrapping_add((box_bits[0] ^ box_bits[1] ^ box_bits[5]) as usize) & 15;
+        thread_local! {
+            static COVER_GEOM_CACHE: std::cell::RefCell<[Option<CoverGeomSlot>; 16]> =
+                const { std::cell::RefCell::new([const { None }; 16]) };
         }
-        let part_indices = self.prefab.parts_for_material(material);
-        if part_indices.is_empty() {
-            return Cover::Outside;
+        if let Some(hit) = COVER_GEOM_CACHE
+            .with(|c| c.borrow()[slot].filter(|e| e.id == self.id && e.box_bits == box_bits).map(|e| e.geom))
+        {
+            return hit;
         }
         let c = b.centre() - self.position;
         let h = b.size() * 0.5;
@@ -1111,6 +1162,28 @@ impl PrefabInstanceSolid {
         let b_size = b.size();
         let min_b_local = b_size.x.min(b_size.y).min(b_size.z) * self.inv_scale;
         let might_be_inside = world_contains_b && min_b_local <= self.prefab.max_solid_box_min_dim;
+        let geom = LocalBoxGeom { lc, hs, u0, u1, local_box, corners, pad, might_be_inside };
+        COVER_GEOM_CACHE.with(|c| {
+            c.borrow_mut()[slot] = Some(CoverGeomSlot { id: self.id, box_bits, geom });
+        });
+        geom
+    }
+
+    /// Conservative spatial cover of world box `b` for `material` inside this instance alone.
+    ///
+    /// Returns [`Cover::Inside`] only when every point in `b` provably evaluates to `material`
+    /// without later cutouts or different-material parts intersecting `b`.
+    #[must_use]
+    pub fn cover_material(&self, b: &Aabb, material: u8) -> Cover {
+        if !self.material_bounds(material).is_some_and(|mb| mb.overlaps(b)) {
+            return Cover::Outside;
+        }
+        let part_indices = self.prefab.parts_for_material(material);
+        if part_indices.is_empty() {
+            return Cover::Outside;
+        }
+        let LocalBoxGeom { lc, hs, u0, u1, local_box, corners, pad, might_be_inside } =
+            self.local_box_geom(b);
         let parts = &self.prefab.parts;
         let mut any_mixed = false;
         for &idx in part_indices {
@@ -1176,7 +1249,7 @@ impl Solid for PrefabInstanceSolid {
     }
 
     fn contains(&self, p: Vec3) -> bool {
-        self.eval_world(p).is_some()
+        self.eval_world_material(p).is_some()
     }
 
     fn cover(&self, b: &Aabb) -> Cover {
@@ -1332,6 +1405,20 @@ impl PrefabSpatialIndex {
         for &idx in list {
             if let Some(hit) = self.instances[idx].eval_world(p) {
                 return Some(hit);
+            }
+        }
+        None
+    }
+
+    /// Evaluates only the winning world material at world point `p`, skipping `sway_weight`.
+    #[must_use]
+    pub fn material_at(&self, p: Vec3) -> Option<u8> {
+        let tx = tile_coord(p.x, self.tile_size);
+        let ty = tile_coord(p.y, self.tile_size);
+        let list = self.tiles.get(tx, ty);
+        for &idx in list {
+            if let Some(mat) = self.instances[idx].eval_world_material(p) {
+                return Some(mat);
             }
         }
         None
@@ -1573,7 +1660,7 @@ impl Solid for PrefabLocalMaterialSolid {
             return false;
         }
         for inst in self.instances.iter() {
-            if let Some((m, _)) = inst.eval_world(p) {
+            if let Some(m) = inst.eval_world_material(p) {
                 return m == self.material;
             }
         }
@@ -1633,7 +1720,7 @@ impl Solid for PrefabMaterialSolid {
     }
 
     fn contains(&self, p: Vec3) -> bool {
-        aabb_contains(&self.bounds, p) && self.index.eval_at(p).is_some_and(|(m, _)| m == self.material)
+        aabb_contains(&self.bounds, p) && self.index.material_at(p) == Some(self.material)
     }
 
     fn cover(&self, b: &Aabb) -> Cover {

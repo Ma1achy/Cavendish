@@ -470,6 +470,18 @@ pub struct BenchProgress {
     pub fraction: f32,
 }
 
+#[derive(Clone, Debug, Default)]
+struct LiveStatsCache {
+    seq: u64,
+    frame_count: usize,
+    dt_stats: StatSummary,
+    hit60_pct: f64,
+    engine_step: PhaseStatSummary,
+    ui: PhaseStatSummary,
+    render_prep: PhaseStatSummary,
+    render_submit: PhaseStatSummary,
+}
+
 /// Live profiler telemetry collector, load tracker, and scripted benchmark runner stored on `Shell`.
 #[derive(Debug)]
 pub struct ProfilerBench {
@@ -506,6 +518,10 @@ pub struct ProfilerBench {
     live_frame_seq: u64,
     /// Cached pretty-printed JSON for live snapshot preview (`(report_seq, live_frame_seq, json)`).
     preview_cache: Option<(u64, u64, String)>,
+    /// Cached sorted percentile summaries for `live_frames` keyed by `live_frame_seq`.
+    live_stats_cache: Option<LiveStatsCache>,
+    /// Reusable scratch buffer for sorting live frame metrics without per-frame allocations.
+    stats_scratch: Vec<f64>,
 }
 
 impl Default for ProfilerBench {
@@ -545,6 +561,8 @@ impl ProfilerBench {
             report_seq: 0,
             live_frame_seq: 0,
             preview_cache: None,
+            live_stats_cache: None,
+            stats_scratch: Vec::new(),
         }
     }
 
@@ -559,6 +577,19 @@ impl ProfilerBench {
     #[must_use]
     pub const fn is_benchmarking(&self) -> bool {
         self.job.is_some()
+    }
+
+    /// Mean `(engine_step_ms, ui_ms)` across `live_frames` (`(0.0, 0.0)` when empty).
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) fn live_phase_means(&self) -> (f64, f64) {
+        if self.live_frames.is_empty() {
+            return (0.0, 0.0);
+        }
+        let n = self.live_frames.len() as f64;
+        let engine = self.live_frames.iter().map(|s| s.cpu_phases.engine_step_ms).sum::<f64>() / n;
+        let ui = self.live_frames.iter().map(|s| s.cpu_phases.ui_ms).sum::<f64>() / n;
+        (engine, ui)
     }
 
     /// Alias for [`Self::is_benchmarking`].
@@ -680,6 +711,48 @@ impl ProfilerBench {
             self.preview_cache = Some((self.report_seq, self.live_frame_seq, json));
         }
         self.preview_cache.as_ref().map(|(_, _, s)| s.as_str())
+    }
+
+    fn ensure_live_stats(&mut self) -> &LiveStatsCache {
+        let stale = self
+            .live_stats_cache
+            .as_ref()
+            .is_none_or(|c| c.seq != self.live_frame_seq || c.frame_count != self.live_frames.len());
+        if stale {
+            let frames = &self.live_frames;
+            let n = frames.len();
+            self.stats_scratch.clear();
+            self.stats_scratch.extend(frames.iter().map(|f| f.frame_dt_ms));
+            let dt_stats = summarize_ms_in(&mut self.stats_scratch);
+            let hit60_pct = if n == 0 {
+                0.0
+            } else {
+                frames.iter().filter(|f| f.frame_dt_ms <= TARGET_60FPS_MS).count() as f64 * 100.0 / n as f64
+            };
+            self.stats_scratch.clear();
+            self.stats_scratch.extend(frames.iter().map(|f| f.cpu_phases.engine_step_ms));
+            let engine_step = summarize_phase_ms_in(&mut self.stats_scratch);
+            self.stats_scratch.clear();
+            self.stats_scratch.extend(frames.iter().map(|f| f.cpu_phases.ui_ms));
+            let ui = summarize_phase_ms_in(&mut self.stats_scratch);
+            self.stats_scratch.clear();
+            self.stats_scratch.extend(frames.iter().map(|f| f.cpu_phases.render_prep_ms));
+            let render_prep = summarize_phase_ms_in(&mut self.stats_scratch);
+            self.stats_scratch.clear();
+            self.stats_scratch.extend(frames.iter().map(|f| f.cpu_phases.render_submit_ms));
+            let render_submit = summarize_phase_ms_in(&mut self.stats_scratch);
+            self.live_stats_cache = Some(LiveStatsCache {
+                seq: self.live_frame_seq,
+                frame_count: n,
+                dt_stats,
+                hit60_pct,
+                engine_step,
+                ui,
+                render_prep,
+                render_submit,
+            });
+        }
+        self.live_stats_cache.as_ref().expect("set above")
     }
 
     /// Starts a scripted benchmark run for `mode`, restoring any interrupted run's saved camera first.
@@ -818,19 +891,24 @@ pub fn is_library_scene(name: &str) -> bool {
 /// ignored; an empty input returns all zeros.
 #[must_use]
 pub fn summarize_ms(values: &[f64]) -> StatSummary {
-    let mut sorted: Vec<f64> = values.iter().copied().filter(|v| v.is_finite() && *v >= 0.0).collect();
-    if sorted.is_empty() {
+    let mut buf = values.to_vec();
+    summarize_ms_in(&mut buf)
+}
+
+fn summarize_ms_in(values: &mut Vec<f64>) -> StatSummary {
+    values.retain(|v| v.is_finite() && *v >= 0.0);
+    if values.is_empty() {
         return StatSummary::default();
     }
-    sorted.sort_by(f64::total_cmp);
-    let n = sorted.len();
-    let mean = sorted.iter().sum::<f64>() / n as f64;
+    values.sort_by(f64::total_cmp);
+    let n = values.len();
+    let mean = values.iter().sum::<f64>() / n as f64;
     StatSummary {
         mean,
-        p50: sorted_percentile(&sorted, 0.50),
-        p95: sorted_percentile(&sorted, 0.95),
-        p99: sorted_percentile(&sorted, 0.99),
-        max: sorted[n - 1],
+        p50: sorted_percentile(values, 0.50),
+        p95: sorted_percentile(values, 0.95),
+        p99: sorted_percentile(values, 0.99),
+        max: values[n - 1],
     }
 }
 
@@ -838,6 +916,11 @@ pub fn summarize_ms(values: &[f64]) -> StatSummary {
 #[must_use]
 pub fn summarize_phase_ms(values: &[f64]) -> PhaseStatSummary {
     let s = summarize_ms(values);
+    PhaseStatSummary { mean: s.mean, p95: s.p95, max: s.max }
+}
+
+fn summarize_phase_ms_in(values: &mut Vec<f64>) -> PhaseStatSummary {
+    let s = summarize_ms_in(values);
     PhaseStatSummary { mean: s.mean, p95: s.p95, max: s.max }
 }
 
@@ -1411,15 +1494,12 @@ pub(crate) fn draw_window(shell: &mut Shell, ctx: &egui::Context) {
     shell.profiler.set_open(open);
 }
 
-fn draw_live_header(shell: &Shell, ui: &mut egui::Ui) {
-    let dts: Vec<f64> = shell.profiler.live_frames.iter().map(|f| f.frame_dt_ms).collect();
-    let stats = summarize_ms(&dts);
+fn draw_live_header(shell: &mut Shell, ui: &mut egui::Ui) {
+    let cache = shell.profiler.ensure_live_stats();
+    let stats = &cache.dt_stats;
     let fps = if stats.mean > 0.0 { 1000.0 / stats.mean } else { 0.0 };
-    let hit60 = if dts.is_empty() {
-        0.0
-    } else {
-        dts.iter().filter(|&&ms| ms <= TARGET_60FPS_MS).count() as f64 * 100.0 / dts.len() as f64
-    };
+    let hit60 = cache.hit60_pct;
+    let frame_count = cache.frame_count;
     let fps_colour = if fps >= 59.5 {
         Color32::from_rgb(0x66, 0xc8, 0x7a)
     } else if fps >= 30.0 {
@@ -1441,7 +1521,7 @@ fn draw_live_header(shell: &Shell, ui: &mut egui::Ui) {
         );
         ui.separator();
         ui.label(
-            RichText::new(format!("60fps {hit60:.0}% ({}f)", dts.len()))
+            RichText::new(format!("60fps {hit60:.0}% ({frame_count}f)"))
                 .monospace()
                 .size(theme::SMALL_PT)
                 .color(theme::WEAK),
@@ -1481,9 +1561,10 @@ fn draw_sparkline(shell: &Shell, ui: &mut egui::Ui) {
         return;
     }
     let count = frames.len().min(LIVE_RING_CAP);
+    let skip = frames.len().saturating_sub(count);
     let bar_w = (rect.width() / count as f32).max(1.0);
     let start_x = rect.right() - count as f32 * bar_w;
-    for (idx, sample) in frames.iter().rev().take(count).collect::<Vec<_>>().into_iter().rev().enumerate() {
+    for (idx, sample) in frames.iter().skip(skip).enumerate() {
         if !sample.frame_dt_ms.is_finite() || sample.frame_dt_ms < 0.0 {
             continue;
         }
@@ -1506,19 +1587,12 @@ fn draw_sparkline(shell: &Shell, ui: &mut egui::Ui) {
 }
 
 fn draw_subsystems(shell: &mut Shell, ui: &mut egui::Ui) {
+    let cache = shell.profiler.ensure_live_stats().clone();
     let last = shell.profiler.live_frames.back();
-    let engine_mean = summarize_phase_ms(
-        &shell.profiler.live_frames.iter().map(|s| s.cpu_phases.engine_step_ms).collect::<Vec<_>>(),
-    );
-    let ui_mean = summarize_phase_ms(
-        &shell.profiler.live_frames.iter().map(|s| s.cpu_phases.ui_ms).collect::<Vec<_>>(),
-    );
-    let prep_mean = summarize_phase_ms(
-        &shell.profiler.live_frames.iter().map(|s| s.cpu_phases.render_prep_ms).collect::<Vec<_>>(),
-    );
-    let sub_mean = summarize_phase_ms(
-        &shell.profiler.live_frames.iter().map(|s| s.cpu_phases.render_submit_ms).collect::<Vec<_>>(),
-    );
+    let engine_mean = &cache.engine_step;
+    let ui_mean = &cache.ui;
+    let prep_mean = &cache.render_prep;
+    let sub_mean = &cache.render_submit;
 
     let cpu_heading = ui.label(RichText::new("CPU Subsystems").strong().size(theme::BODY_PT));
     shell.layout.buttons.push(("profiler/cpu_subsystems".to_owned(), cpu_heading.rect));
@@ -2197,5 +2271,40 @@ mod tests {
                 "{label} ({rect:?}) must sit above CPU Subsystems ({subsystems:?})"
             );
         }
+    }
+
+    #[test]
+    fn live_stats_cache_matches_untracked_summaries_and_invalidates_on_seq() {
+        let mut prof = ProfilerBench::new();
+        for i in 1..=10 {
+            prof.live_frames.push_back(FrameSample {
+                frame_dt_ms: f64::from(i) * 2.0,
+                cpu_phases: CpuPhasesSample {
+                    engine_step_ms: f64::from(i) * 0.2,
+                    ui_ms: f64::from(i) * 0.3,
+                    render_prep_ms: f64::from(i) * 0.4,
+                    render_submit_ms: f64::from(i) * 0.1,
+                },
+                ..Default::default()
+            });
+        }
+        prof.live_frame_seq = 1;
+        let cached = prof.ensure_live_stats().clone();
+        let dts: Vec<f64> = prof.live_frames.iter().map(|f| f.frame_dt_ms).collect();
+        let uis: Vec<f64> = prof.live_frames.iter().map(|f| f.cpu_phases.ui_ms).collect();
+        assert_eq!(cached.dt_stats, summarize_ms(&dts));
+        assert_eq!(cached.ui, summarize_phase_ms(&uis));
+
+        prof.live_frames.push_back(FrameSample {
+            frame_dt_ms: 40.0,
+            cpu_phases: CpuPhasesSample { ui_ms: 9.0, ..Default::default() },
+            ..Default::default()
+        });
+        prof.live_frame_seq = 2;
+        let updated = prof.ensure_live_stats().clone();
+        let dts2: Vec<f64> = prof.live_frames.iter().map(|f| f.frame_dt_ms).collect();
+        let uis2: Vec<f64> = prof.live_frames.iter().map(|f| f.cpu_phases.ui_ms).collect();
+        assert_eq!(updated.dt_stats, summarize_ms(&dts2));
+        assert_eq!(updated.ui, summarize_phase_ms(&uis2));
     }
 }

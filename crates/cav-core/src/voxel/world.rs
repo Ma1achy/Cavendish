@@ -571,6 +571,16 @@ pub const fn cell_index(cell: [u32; 3]) -> usize {
 /// How one finest cell's samples fall: the count inside any piece and the material it takes
 /// (the one with most samples; on a tie, the lower world index), or `None` when empty.
 fn classify(pieces: &[Piece<'_>], grid: &Grid, cell: [u32; 3], work: &mut u64) -> Option<(u8, u8)> {
+    if grid.supersample == 1 {
+        let point = grid.sample(cell, [0, 0, 0]);
+        for piece in pieces {
+            *work += 1;
+            if piece.solid.contains(point) {
+                return Some((1, piece.material));
+            }
+        }
+        return None;
+    }
     let k = u32::from(grid.supersample);
     let mut per = [0u16; MAX_MATERIALS + 1];
     let mut inside = 0u8;

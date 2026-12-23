@@ -19,29 +19,33 @@
 use std::collections::VecDeque;
 
 use super::octree::{
-    BalanceRule, CoarseSide, FaceAxis, FaceKind, OctreeControl, OctreeFaces, OctreeGrid, OctreeLeaf,
+    BalanceRule, CoarseSide, FaceAxis, FaceKind, OctreeControl, OctreeFace, OctreeFaces, OctreeGrid,
+    OctreeLeaf,
 };
 use super::{
-    DomainThermalBoundaries, FluidDims, FluidError, MacGrid, PressureStats, SolidMask, ThermalBoundary,
-    nan_max,
+    AdvectionScheme, DomainThermalBoundaries, DomainWallSlip, FluidDims, FluidError, MacGrid, PressureStats,
+    SolidMask, ThermalBoundary, TimeIntegrator, WallFace, boundary_thermal_flux, nan_max, tvd_face_value,
 };
 use crate::Vec3;
 use crate::voxel::morton::{block, child};
 
-/// Paired failing control-arm selector for octree buoyancy and projection (`TASK-S9-02`).
+/// Paired failing control-arm selector for octree buoyancy and projection (`TASK-S9-02`, `TASK-S9-04`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum OctreeProjectionControl {
     /// Production well-balanced face-consistent buoyancy and SPD flux-conserving MGPCG projection.
     #[default]
     None,
-    /// `OB2`/`OB5` failing control: applies z-face-only buoyancy without `(z_R - z_L)/Delta_f` on
-    /// horizontal T-junctions and without hydrostatic subtraction, triggering spurious currents.
+    /// `OB2`/`OB5`/`PR3` failing control: applies z-face-only buoyancy without `(z_R - z_L)/Delta_f`
+    /// on horizontal T-junctions and without hydrostatic subtraction, triggering spurious currents.
     NonWellBalancedBuoyancyControl,
     /// `OB1` failing control: uses unmatched coarse T-junction flux (`F_coarse = F_fine[0]`) and
     /// asymmetric coarse gradient weights, breaking operator symmetry and flux conservation.
     UnbalancedTJunctionFluxControl,
-    /// `OB5` failing control: skips pressure projection during dynamic stepping.
+    /// `OB5`/`PR1`/`PR2` failing control: skips pressure projection during dynamic stepping.
     SkipProjectionControl,
+    /// `PR1`/`PR4` failing control: omits momentum advection and viscosity (`nu`) during dynamic
+    /// stepping, breaking multi-step uniform MAC parity.
+    OmitMomentumTermsControl,
 }
 
 /// Pressure boundary condition on an outer octree domain wall.
@@ -1324,12 +1328,18 @@ pub struct OctreeFluidParams {
     pub helmholtz_lambda: f64,
     /// Optional vertical hydrostatic temperature reference $\theta_{\text{ref}}(z)$.
     pub hydrostatic_ref: HydrostaticReference,
+    /// Conservative flux-form advection scheme (default: `TvdVanLeer`).
+    pub advect_scheme: AdvectionScheme,
     /// Pressure linear solver configuration.
     pub solver: OctreeSolverKind,
     /// Thermal boundary conditions on outer domain walls.
     pub thermal_bc: DomainThermalBoundaries,
     /// Enforce tangential no-slip (`true`) or free-slip (`false`) on closed walls.
     pub no_slip: bool,
+    /// Per-face tangential velocity boundary condition overrides (default: inherit `no_slip`).
+    pub wall_slip: DomainWallSlip,
+    /// Time integration scheme (default: `ForwardEuler`).
+    pub time_integrator: TimeIntegrator,
     /// Projection / buoyancy control arm (`None` in production).
     pub control: OctreeProjectionControl,
 }
@@ -1344,9 +1354,12 @@ impl Default for OctreeFluidParams {
             rho0: 1.204,
             helmholtz_lambda: 0.0,
             hydrostatic_ref: HydrostaticReference::None,
+            advect_scheme: AdvectionScheme::TvdVanLeer,
             solver: OctreeSolverKind::default(),
             thermal_bc: DomainThermalBoundaries::adiabatic(),
             no_slip: true,
+            wall_slip: DomainWallSlip::default(),
+            time_integrator: TimeIntegrator::ForwardEuler,
             control: OctreeProjectionControl::None,
         }
     }
@@ -1382,6 +1395,11 @@ impl OctreeFluidParams {
         self.hydrostatic_ref.validate()?;
         self.solver.validate()?;
         self.thermal_bc.validate()?;
+        if self.helmholtz_lambda != 0.0 && self.time_integrator != TimeIntegrator::ForwardEuler {
+            return Err(FluidError::InvalidParams(
+                "non-zero helmholtz_lambda is only supported with TimeIntegrator::ForwardEuler".into(),
+            ));
+        }
         Ok(())
     }
 }
@@ -1464,9 +1482,12 @@ impl OctreeFluidState {
             rho0: mac.params.rho0,
             helmholtz_lambda: mac.params.helmholtz_lambda,
             hydrostatic_ref: HydrostaticReference::None,
+            advect_scheme: mac.params.advect_scheme,
             solver,
             thermal_bc: mac.params.thermal_bc,
             no_slip: mac.params.no_slip,
+            wall_slip: mac.params.wall_slip,
+            time_integrator: mac.params.time_integrator,
             control,
         };
         let mut state = Self::new(grid, Some(mask), params)?;
@@ -1580,42 +1601,47 @@ impl OctreeFluidState {
         if g_beta == 0.0 || dt == 0.0 {
             return;
         }
-        let non_wb = self.params.control == OctreeProjectionControl::NonWellBalancedBuoyancyControl;
+        for f_idx in 0..self.op.faces.faces.len() {
+            let b_f = self.face_buoyancy(f_idx);
+            if b_f != 0.0 {
+                self.face_vel[f_idx] += dt * b_f;
+            }
+        }
+    }
+
+    #[inline]
+    fn face_buoyancy(&self, f_idx: usize) -> f64 {
+        let g_beta = self.params.gravity * self.params.beta;
+        if g_beta == 0.0 || self.op.mask.open_frac[f_idx] <= 0.0 {
+            return 0.0;
+        }
+        let face = &self.op.faces.faces[f_idx];
+        let (Some(l), Some(r)) = (face.left_leaf, face.right_leaf) else {
+            return 0.0;
+        };
+        if self.op.fluid[l] == 0 || self.op.fluid[r] == 0 {
+            return 0.0;
+        }
+        if self.params.control == OctreeProjectionControl::NonWellBalancedBuoyancyControl {
+            // Failing control: applies z-face-only raw buoyancy without T-junction (z_R - z_L)/Delta_f
+            // consistency and without hydrostatic background subtraction.
+            if face.axis == FaceAxis::Z {
+                return g_beta * 0.5 * (self.theta[l] + self.theta[r]);
+            }
+            return 0.0;
+        }
         let leaves = self.op.grid.leaves();
         let dims = &self.op.grid.dims;
-
-        for (f_idx, face) in self.op.faces.faces.iter().enumerate() {
-            if self.op.mask.open_frac[f_idx] <= 0.0 {
-                continue;
-            }
-            let (Some(l), Some(r)) = (face.left_leaf, face.right_leaf) else {
-                continue;
-            };
-            if self.op.fluid[l] == 0 || self.op.fluid[r] == 0 {
-                continue;
-            }
-            if non_wb {
-                // Failing control: applies z-face-only raw buoyancy without T-junction (z_R - z_L)/Delta_f
-                // consistency and without hydrostatic background subtraction.
-                if face.axis == FaceAxis::Z {
-                    let th_face = 0.5 * (self.theta[l] + self.theta[r]);
-                    self.face_vel[f_idx] += dt * g_beta * th_face;
-                }
-                continue;
-            }
-
-            let z_l = leaves[l].centre(dims).z;
-            let z_r = leaves[r].centre(dims).z;
-            let dz = z_r - z_l;
-            if dz == 0.0 {
-                continue;
-            }
-            let th_l = self.theta[l] - self.params.hydrostatic_ref.eval(z_l);
-            let th_r = self.theta[r] - self.params.hydrostatic_ref.eval(z_r);
-            let th_face = 0.5 * (th_l + th_r);
-            let b_f = g_beta * th_face * (dz / self.op.face_delta[f_idx]);
-            self.face_vel[f_idx] += dt * b_f;
+        let z_l = leaves[l].centre(dims).z;
+        let z_r = leaves[r].centre(dims).z;
+        let dz = z_r - z_l;
+        if dz == 0.0 {
+            return 0.0;
         }
+        let th_l = self.theta[l] - self.params.hydrostatic_ref.eval(z_l);
+        let th_r = self.theta[r] - self.params.hydrostatic_ref.eval(z_r);
+        let th_face = 0.5 * (th_l + th_r);
+        g_beta * th_face * (dz / self.op.face_delta[f_idx])
     }
 
     /// Projects `self.face_vel` to be discretely divergence-free using the octree pressure solver.
@@ -1644,49 +1670,148 @@ impl OctreeFluidState {
     }
 
     /// Advances the octree fluid state by one step of duration `dt` seconds:
-    /// conservative scalar advection/diffusion, incremental momentum advection/viscosity,
-    /// well-balanced face buoyancy, and MGPCG projection.
+    /// conservative scalar advection/diffusion, staggered/conservative momentum advection/viscosity,
+    /// well-balanced face buoyancy, and MGPCG projection under `params.time_integrator`.
     ///
     /// # Errors
     /// Returns [`FluidError`] if `dt` violates CFL/diffusion limits or pressure projection fails.
     pub fn step(&mut self, dt: f64) -> Result<OctreeStepReport, FluidError> {
         let courant = self.check_stability(dt)?;
-        self.advect_diffuse_scalar(dt);
-        self.advect_diffuse_momentum(dt);
-        self.apply_buoyancy(dt);
-        let max_div_before = self.max_divergence();
-        let pressure = self.project(dt)?;
-        let max_div_after = self.max_divergence();
-        Ok(OctreeStepReport { courant, max_div_before, max_div_after, pressure })
+        match self.params.time_integrator {
+            TimeIntegrator::ForwardEuler => {
+                let mut theta_next = vec![0.0_f64; self.op.len()];
+                self.advect_diffuse_scalar_into(dt, &mut theta_next);
+                self.theta = theta_next;
+
+                let mut vel_next = vec![0.0_f64; self.op.faces.faces.len()];
+                self.advect_diffuse_momentum_and_buoyancy_into(dt, &mut vel_next);
+                self.face_vel = vel_next;
+
+                let max_div_before = self.max_divergence();
+                let pressure = self.project(dt)?;
+                let max_div_after = self.max_divergence();
+                Ok(OctreeStepReport { courant, max_div_before, max_div_after, pressure })
+            }
+            TimeIntegrator::SspRk2 => {
+                let theta0 = self.theta.clone();
+                let vel0 = self.face_vel.clone();
+
+                // Stage 1: q^(1) = P(q^n + dt * L(q^n)).
+                self.unprojected_simultaneous_substep(dt);
+                let _ = self.project(dt)?;
+
+                // Stage 2: q^(n+1) = P(0.5 * q^n + 0.5 * (q^(1) + dt * L(q^(1)))).
+                self.unprojected_simultaneous_substep(dt);
+                blend_state(&mut self.theta, &theta0, 0.5, 0.5);
+                blend_state(&mut self.face_vel, &vel0, 0.5, 0.5);
+                let max_div_before = self.max_divergence();
+                let pressure = self.project(dt)?;
+                let max_div_after = self.max_divergence();
+                Ok(OctreeStepReport { courant, max_div_before, max_div_after, pressure })
+            }
+            TimeIntegrator::SspRk3 => {
+                let theta0 = self.theta.clone();
+                let vel0 = self.face_vel.clone();
+
+                // Stage 1: q^(1) = P(q^n + dt * L(q^n)).
+                self.unprojected_simultaneous_substep(dt);
+                let _ = self.project(dt)?;
+
+                // Stage 2: q^(2) = P(3/4 * q^n + 1/4 * (q^(1) + dt * L(q^(1)))).
+                self.unprojected_simultaneous_substep(dt);
+                blend_state(&mut self.theta, &theta0, 0.75, 0.25);
+                blend_state(&mut self.face_vel, &vel0, 0.75, 0.25);
+                let _ = self.project(dt)?;
+
+                // Stage 3: q^(n+1) = P(1/3 * q^n + 2/3 * (q^(2) + dt * L(q^(2)))).
+                self.unprojected_simultaneous_substep(dt);
+                blend_state(&mut self.theta, &theta0, 1.0 / 3.0, 2.0 / 3.0);
+                blend_state(&mut self.face_vel, &vel0, 1.0 / 3.0, 2.0 / 3.0);
+                let max_div_before = self.max_divergence();
+                let pressure = self.project(dt)?;
+                let max_div_after = self.max_divergence();
+                Ok(OctreeStepReport { courant, max_div_before, max_div_after, pressure })
+            }
+        }
+    }
+
+    fn unprojected_simultaneous_substep(&mut self, dt: f64) {
+        let mut theta_next = vec![0.0_f64; self.op.len()];
+        let mut vel_next = vec![0.0_f64; self.op.faces.faces.len()];
+        self.advect_diffuse_scalar_into(dt, &mut theta_next);
+        self.advect_diffuse_momentum_and_buoyancy_into(dt, &mut vel_next);
+        self.theta = theta_next;
+        self.face_vel = vel_next;
     }
 
     fn check_stability(&self, dt: f64) -> Result<f64, FluidError> {
         if !dt.is_finite() || dt <= 0.0 {
             return Err(FluidError::InvalidParams(format!("dt must be positive and finite, got {dt}")));
         }
-        let mut max_c = 0.0_f64;
+        let n = self.op.len();
+        let mut max_axis_flux = vec![[0.0_f64; 3]; n];
         for (f_idx, face) in self.op.faces.faces.iter().enumerate() {
-            if self.op.mask.open_frac[f_idx] <= 0.0 {
+            if self.op.mask.open_frac[f_idx] <= 0.0 || matches!(face.kind, FaceKind::FineSubFace { .. }) {
                 continue;
             }
-            let u_abs = self.face_vel[f_idx].abs();
+            let ax = face.axis.index();
+            let flux = self.face_vel[f_idx].abs() * face.area;
             if let Some(l) = face.left_leaf
                 && self.op.fluid[l] != 0
             {
-                let c = dt * u_abs * face.area / self.op.vol[l];
-                max_c = nan_max(max_c, c);
+                max_axis_flux[l][ax] = nan_max(max_axis_flux[l][ax], flux);
             }
             if let Some(r) = face.right_leaf
                 && self.op.fluid[r] != 0
             {
-                let c = dt * u_abs * face.area / self.op.vol[r];
-                max_c = nan_max(max_c, c);
+                max_axis_flux[r][ax] = nan_max(max_axis_flux[r][ax], flux);
             }
+        }
+        for (f_idx, face) in self.op.faces.faces.iter().enumerate() {
+            if self.op.mask.open_frac[f_idx] <= 0.0 {
+                continue;
+            }
+            if let FaceKind::FineSubFace { coarse_side, .. } = face.kind {
+                let ax = face.axis.index();
+                let flux = self.face_vel[f_idx].abs() * face.area;
+                let fine_leaf = match coarse_side {
+                    CoarseSide::Left => face.right_leaf,
+                    CoarseSide::Right => face.left_leaf,
+                };
+                if let Some(fl_leaf) = fine_leaf
+                    && self.op.fluid[fl_leaf] != 0
+                {
+                    max_axis_flux[fl_leaf][ax] = nan_max(max_axis_flux[fl_leaf][ax], flux);
+                }
+            }
+        }
+        for tj in &self.op.faces.t_junctions {
+            if self.op.fluid[tj.coarse_leaf] == 0 {
+                continue;
+            }
+            let ax = tj.axis.index();
+            let mut sum_flux = 0.0_f64;
+            for &fi in &tj.fine_faces {
+                if self.op.mask.open_frac[fi] > 0.0 {
+                    sum_flux += self.face_vel[fi].abs() * self.op.faces.faces[fi].area;
+                }
+            }
+            max_axis_flux[tj.coarse_leaf][ax] = nan_max(max_axis_flux[tj.coarse_leaf][ax], sum_flux);
+        }
+
+        let mut max_c = 0.0_f64;
+        for i in 0..n {
+            if self.op.fluid[i] == 0 {
+                continue;
+            }
+            let sum_flux = max_axis_flux[i][0] + max_axis_flux[i][1] + max_axis_flux[i][2];
+            let c = dt * sum_flux / self.op.vol[i];
+            max_c = nan_max(max_c, c);
         }
         if !max_c.is_finite() || max_c >= super::MAX_DIRECTIONAL_COURANT {
             return Err(FluidError::CflExceeded { courant: max_c, limit: super::MAX_DIRECTIONAL_COURANT });
         }
-        let diff_max = self.params.nu.max(self.params.kappa);
+        let diff_max = nan_max(self.params.nu, self.params.kappa);
         if diff_max > 0.0 {
             let h_min = self.op.grid.dims.finest_pitch();
             let diff_num = dt * diff_max / (h_min * h_min);
@@ -1698,17 +1823,52 @@ impl OctreeFluidState {
         Ok(max_c)
     }
 
-    fn advect_diffuse_scalar(&mut self, dt: f64) {
+    fn build_leaf_equal_faces(&self) -> Vec<[[Option<usize>; 2]; 3]> {
+        let mut leaf_faces = vec![[[None; 2]; 3]; self.op.len()];
+        for (f_idx, face) in self.op.faces.faces.iter().enumerate() {
+            let ax = face.axis.index();
+            match face.kind {
+                FaceKind::BoundaryMin => {
+                    if let Some(r) = face.right_leaf {
+                        leaf_faces[r][ax][0] = Some(f_idx);
+                    }
+                }
+                FaceKind::BoundaryMax => {
+                    if let Some(l) = face.left_leaf {
+                        leaf_faces[l][ax][1] = Some(f_idx);
+                    }
+                }
+                FaceKind::Equal => {
+                    if let Some(l) = face.left_leaf {
+                        leaf_faces[l][ax][1] = Some(f_idx);
+                    }
+                    if let Some(r) = face.right_leaf {
+                        leaf_faces[r][ax][0] = Some(f_idx);
+                    }
+                }
+                FaceKind::FineSubFace { .. } => {}
+            }
+        }
+        leaf_faces
+    }
+
+    fn advect_diffuse_scalar_into(&self, dt: f64, out_theta: &mut [f64]) {
         let n = self.op.len();
         let kappa = self.params.kappa;
         let has_vel = self.face_vel.iter().any(|&u| u != 0.0);
         if !has_vel && kappa == 0.0 {
+            out_theta.copy_from_slice(&self.theta);
             return;
         }
         let mut net_flux = vec![0.0_f64; n];
         let dims = &self.op.grid.dims;
         let leaves = self.op.grid.leaves();
-        let grad = if has_vel { self.reconstruct_limited_scalar_gradients() } else { vec![Vec3::ZERO; n] };
+        let leaf_faces = if has_vel { self.build_leaf_equal_faces() } else { Vec::new() };
+        let grad = if has_vel && !self.op.faces.t_junctions.is_empty() {
+            self.reconstruct_limited_scalar_gradients()
+        } else {
+            Vec::new()
+        };
 
         for (f_idx, face) in self.op.faces.faces.iter().enumerate() {
             let a_f = self.op.mask.open_frac[f_idx];
@@ -1717,10 +1877,10 @@ impl OctreeFluidState {
                     if kappa > 0.0
                         && let Some(r) = face.right_leaf
                         && self.op.fluid[r] != 0
-                        && let ThermalBoundary::Dirichlet(tw) =
-                            wall_thermal_bc(&self.params.thermal_bc, face.axis, false)
                     {
-                        let flux = -kappa * face.area * (self.theta[r] - tw) / (0.5 * leaves[r].pitch(dims));
+                        let bc = wall_thermal_bc(&self.params.thermal_bc, face.axis, false);
+                        let flux = face.area
+                            * boundary_thermal_flux(bc, self.theta[r], kappa, leaves[r].pitch(dims), true);
                         net_flux[r] -= flux;
                     }
                 }
@@ -1728,10 +1888,10 @@ impl OctreeFluidState {
                     if kappa > 0.0
                         && let Some(l) = face.left_leaf
                         && self.op.fluid[l] != 0
-                        && let ThermalBoundary::Dirichlet(tw) =
-                            wall_thermal_bc(&self.params.thermal_bc, face.axis, true)
                     {
-                        let flux = -kappa * face.area * (tw - self.theta[l]) / (0.5 * leaves[l].pitch(dims));
+                        let bc = wall_thermal_bc(&self.params.thermal_bc, face.axis, true);
+                        let flux = face.area
+                            * boundary_thermal_flux(bc, self.theta[l], kappa, leaves[l].pitch(dims), false);
                         net_flux[l] += flux;
                     }
                 }
@@ -1747,16 +1907,52 @@ impl OctreeFluidState {
                     }
                     let u_f = self.face_vel[f_idx];
                     let adv_flux = if u_f != 0.0 {
-                        let lo = self.theta[l].min(self.theta[r]);
-                        let hi = self.theta[l].max(self.theta[r]);
-                        let th_face = if u_f >= 0.0 {
-                            let d = face.centre - leaves[l].centre(dims);
-                            (self.theta[l] + grad[l].dot(d)).clamp(lo, hi)
+                        let vel_eff = a_f * u_f;
+                        let ax = face.axis.index();
+                        if face.kind == FaceKind::Equal
+                            && let (Some(f_ll), Some(f_rr)) = (leaf_faces[l][ax][0], leaf_faces[r][ax][1])
+                        {
+                            let open_ll = self.op.faces.faces[f_ll].kind == FaceKind::Equal
+                                && self.op.mask.open_frac[f_ll] > 0.0;
+                            let open_rr = self.op.faces.faces[f_rr].kind == FaceKind::Equal
+                                && self.op.mask.open_frac[f_rr] > 0.0;
+                            let q_l = self.theta[l];
+                            let q_r = self.theta[r];
+                            let q_ll = if open_ll {
+                                let ll = self.op.faces.faces[f_ll].left_leaf.expect("Equal left_leaf");
+                                self.theta[ll]
+                            } else {
+                                q_l
+                            };
+                            let q_rr = if open_rr {
+                                let rr = self.op.faces.faces[f_rr].right_leaf.expect("Equal right_leaf");
+                                self.theta[rr]
+                            } else {
+                                q_r
+                            };
+                            let q_face = tvd_face_value(
+                                q_ll,
+                                q_l,
+                                q_r,
+                                q_rr,
+                                open_ll,
+                                open_rr,
+                                vel_eff,
+                                self.params.advect_scheme,
+                            );
+                            vel_eff * face.area * q_face
                         } else {
-                            let d = face.centre - leaves[r].centre(dims);
-                            (self.theta[r] + grad[r].dot(d)).clamp(lo, hi)
-                        };
-                        a_f * face.area * u_f * th_face
+                            let lo = self.theta[l].min(self.theta[r]);
+                            let hi = self.theta[l].max(self.theta[r]);
+                            let th_face = if u_f >= 0.0 {
+                                let d = face.centre - leaves[l].centre(dims);
+                                (self.theta[l] + grad[l].dot(d)).clamp(lo, hi)
+                            } else {
+                                let d = face.centre - leaves[r].centre(dims);
+                                (self.theta[r] + grad[r].dot(d)).clamp(lo, hi)
+                            };
+                            vel_eff * face.area * th_face
+                        }
                     } else {
                         0.0
                     };
@@ -1769,9 +1965,8 @@ impl OctreeFluidState {
         }
 
         for i in 0..n {
-            if self.op.fluid[i] != 0 {
-                self.theta[i] -= dt * net_flux[i] / self.op.vol[i];
-            }
+            out_theta[i] =
+                if self.op.fluid[i] != 0 { self.theta[i] - dt * net_flux[i] / self.op.vol[i] } else { 0.0 };
         }
     }
 
@@ -1844,16 +2039,215 @@ impl OctreeFluidState {
         grad
     }
 
-    fn advect_diffuse_momentum(&mut self, dt: f64) {
-        if self.face_vel.iter().all(|&u| u == 0.0) {
+    fn advect_diffuse_momentum_and_buoyancy_into(&self, dt: f64, out_vel: &mut [f64]) {
+        let f_count = self.op.faces.faces.len();
+        if self.params.control == OctreeProjectionControl::OmitMomentumTermsControl {
+            for f_idx in 0..f_count {
+                out_vel[f_idx] = if self.op.mask.open_frac[f_idx] <= 0.0 {
+                    0.0
+                } else {
+                    self.face_vel[f_idx] + dt * self.face_buoyancy(f_idx)
+                };
+            }
             return;
         }
+
+        let has_vel = self.face_vel.iter().any(|&u| u != 0.0);
+        if !has_vel {
+            for f_idx in 0..f_count {
+                out_vel[f_idx] =
+                    if self.op.mask.open_frac[f_idx] <= 0.0 { 0.0 } else { dt * self.face_buoyancy(f_idx) };
+            }
+            return;
+        }
+
+        let leaf_faces = self.build_leaf_equal_faces();
+        let du_cell_fallback =
+            if !self.op.faces.t_junctions.is_empty() { Some(self.collocated_du_cell(dt)) } else { None };
+
+        for (f_idx, face) in self.op.faces.faces.iter().enumerate() {
+            if self.op.mask.open_frac[f_idx] <= 0.0 {
+                out_vel[f_idx] = 0.0;
+                continue;
+            }
+            if matches!(face.kind, FaceKind::BoundaryMin | FaceKind::BoundaryMax) {
+                out_vel[f_idx] = self.face_vel[f_idx];
+                continue;
+            }
+            let (Some(l), Some(r)) = (face.left_leaf, face.right_leaf) else {
+                out_vel[f_idx] = 0.0;
+                continue;
+            };
+            if self.op.fluid[l] == 0 || self.op.fluid[r] == 0 {
+                out_vel[f_idx] = 0.0;
+                continue;
+            }
+            let buoy = self.face_buoyancy(f_idx);
+            if let Some(vel_mom) = self.staggered_mac_momentum_step(f_idx, face, &leaf_faces, dt, buoy) {
+                out_vel[f_idx] = vel_mom;
+            } else if let Some(ref du_cell) = du_cell_fallback {
+                let du_avg = (du_cell[l] + du_cell[r]) * 0.5;
+                let comp = match face.axis {
+                    FaceAxis::X => du_avg.x,
+                    FaceAxis::Y => du_avg.y,
+                    FaceAxis::Z => du_avg.z,
+                };
+                out_vel[f_idx] = self.face_vel[f_idx] + comp + dt * buoy;
+            } else {
+                out_vel[f_idx] = self.face_vel[f_idx] + dt * buoy;
+            }
+        }
+    }
+
+    /// Evaluates the exact staggered MAC momentum advection + viscous Laplacian + buoyancy update
+    /// for an equal-level interior face whose 6-stencil neighbours sit at the same octree level.
+    fn staggered_mac_momentum_step(
+        &self,
+        f_idx: usize,
+        face: &OctreeFace,
+        leaf_faces: &[[[Option<usize>; 2]; 3]],
+        dt: f64,
+        buoy: f64,
+    ) -> Option<f64> {
+        if face.kind != FaceKind::Equal {
+            return None;
+        }
+        let l = face.left_leaf?;
+        let r = face.right_leaf?;
+        let ax = face.axis.index();
+        let uc = self.face_vel[f_idx];
+        let faces = &self.op.faces.faces;
+        let open_frac = &self.op.mask.open_frac;
+
+        // Longitudinal (-ax / +ax) stencil.
+        let f_m = leaf_faces[l][ax][0]?;
+        let f_p = leaf_faces[r][ax][1]?;
+        let u_m = self.face_vel[f_m];
+        let u_p = self.face_vel[f_p];
+        let open_m = open_frac[f_m] > 0.0;
+        let open_p = open_frac[f_p] > 0.0;
+
+        let (open_m2, u_m2) = if let Some(l_m) = faces[f_m].left_leaf {
+            let f_m2 = leaf_faces[l_m][ax][0]?;
+            (open_frac[f_m2] > 0.0, self.face_vel[f_m2])
+        } else {
+            (false, 0.0)
+        };
+        let (open_p2, u_p2) = if let Some(r_p) = faces[f_p].right_leaf {
+            let f_p2 = leaf_faces[r_p][ax][1]?;
+            (open_frac[f_p2] > 0.0, self.face_vel[f_p2])
+        } else {
+            (false, 0.0)
+        };
+
+        let scheme = self.params.advect_scheme;
+        let u_cell_l = 0.5 * (u_m + uc);
+        let u_cell_r = 0.5 * (uc + u_p);
+        let fx_l = u_cell_l * tvd_face_value(u_m2, u_m, uc, u_p, open_m2, open_p, u_cell_l, scheme);
+        let fx_r = u_cell_r * tvd_face_value(u_m, uc, u_p, u_p2, open_m, open_p2, u_cell_r, scheme);
+
+        // Transverse directions (`t1`, `t2`).
+        let [t1, t2] = face.axis.transverse_axes();
+        let (ft1_l, ft1_r, sum_t1) = self.transverse_mac_fluxes(l, r, ax, t1, uc, leaf_faces)?;
+        let (ft2_l, ft2_r, sum_t2) = self.transverse_mac_fluxes(l, r, ax, t2, uc, leaf_faces)?;
+
+        let h = self.op.grid.leaves()[l].pitch(&self.op.grid.dims);
+        let inv_h = 1.0 / h;
+        let adv = (fx_r - fx_l + ft1_r - ft1_l + ft2_r - ft2_l) * inv_h;
+        let lap = (u_m + u_p + sum_t1 + sum_t2 - 6.0 * uc) * (inv_h * inv_h);
+        Some(uc + dt * (self.params.nu * lap - adv + buoy))
+    }
+
+    fn transverse_mac_fluxes(
+        &self,
+        l: usize,
+        r: usize,
+        ax: usize,
+        t_ax: usize,
+        uc: f64,
+        leaf_faces: &[[[Option<usize>; 2]; 3]],
+    ) -> Option<(f64, f64, f64)> {
+        let (open_m, u_m, open_m2, u_m2, ve_m) =
+            self.transverse_mac_side(l, r, ax, t_ax, false, uc, leaf_faces)?;
+        let (open_p, u_p, open_p2, u_p2, ve_p) =
+            self.transverse_mac_side(l, r, ax, t_ax, true, uc, leaf_faces)?;
+        let scheme = self.params.advect_scheme;
+        let ft_l = if open_m {
+            ve_m * tvd_face_value(u_m2, u_m, uc, u_p, open_m2, open_p, ve_m, scheme)
+        } else {
+            0.0
+        };
+        let ft_r = if open_p {
+            ve_p * tvd_face_value(u_m, uc, u_p, u_p2, open_m, open_p2, ve_p, scheme)
+        } else {
+            0.0
+        };
+        Some((ft_l, ft_r, u_m + u_p))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn transverse_mac_side(
+        &self,
+        l: usize,
+        r: usize,
+        ax: usize,
+        t_ax: usize,
+        positive: bool,
+        uc: f64,
+        leaf_faces: &[[[Option<usize>; 2]; 3]],
+    ) -> Option<(bool, f64, bool, f64, f64)> {
+        let faces = &self.op.faces.faces;
+        let open_frac = &self.op.mask.open_frac;
+        let dir_slot = usize::from(positive);
+        let fl = leaf_faces[l][t_ax][dir_slot]?;
+        let fr = leaf_faces[r][t_ax][dir_slot]?;
+        let bdry_kind = if positive { FaceKind::BoundaryMax } else { FaceKind::BoundaryMin };
+
+        if faces[fl].kind == bdry_kind && faces[fr].kind == bdry_kind {
+            let wf = wall_face_from_axis(t_ax, positive);
+            let u_wall = if self.params.wall_slip.is_no_slip(wf, self.params.no_slip) { -uc } else { uc };
+            return Some((false, u_wall, false, u_wall, 0.0));
+        }
+        if faces[fl].kind != FaceKind::Equal || faces[fr].kind != FaceKind::Equal {
+            return None;
+        }
+        let nb_l = if positive { faces[fl].right_leaf? } else { faces[fl].left_leaf? };
+        let nb_r = if positive { faces[fr].right_leaf? } else { faces[fr].left_leaf? };
+        let f_nb = leaf_faces[nb_l][ax][1]?;
+        if faces[f_nb].kind != FaceKind::Equal || faces[f_nb].right_leaf != Some(nb_r) {
+            return None;
+        }
+        if open_frac[f_nb] <= 0.0 {
+            let u_wall = if self.params.no_slip { -uc } else { uc };
+            return Some((false, u_wall, false, u_wall, 0.0));
+        }
+
+        let u_nb = self.face_vel[f_nb];
+        let ve = 0.5 * (self.face_vel[fl] + self.face_vel[fr]);
+
+        let fl2 = leaf_faces[nb_l][t_ax][dir_slot]?;
+        let fr2 = leaf_faces[nb_r][t_ax][dir_slot]?;
+        let (open_nb2, u_nb2) = if faces[fl2].kind == FaceKind::Equal && faces[fr2].kind == FaceKind::Equal {
+            let nb2_l = if positive { faces[fl2].right_leaf? } else { faces[fl2].left_leaf? };
+            let nb2_r = if positive { faces[fr2].right_leaf? } else { faces[fr2].left_leaf? };
+            let f_nb2 = leaf_faces[nb2_l][ax][1]?;
+            if faces[f_nb2].kind != FaceKind::Equal || faces[f_nb2].right_leaf != Some(nb2_r) {
+                return None;
+            }
+            if open_frac[f_nb2] > 0.0 { (true, self.face_vel[f_nb2]) } else { (false, u_nb) }
+        } else {
+            (false, u_nb)
+        };
+
+        Some((true, u_nb, open_nb2, u_nb2, ve))
+    }
+
+    fn collocated_du_cell(&self, dt: f64) -> Vec<Vec3> {
         let n = self.op.len();
         let dims = &self.op.grid.dims;
         let leaves = self.op.grid.leaves();
         let nu = self.params.nu;
 
-        // Reconstruct area-weighted cell-centred velocities `u_cell`.
         let mut sum_minus = vec![[0.0_f64; 3]; n];
         let mut sum_plus = vec![[0.0_f64; 3]; n];
         for (f_idx, face) in self.op.faces.faces.iter().enumerate() {
@@ -1884,16 +2278,21 @@ impl OctreeFluidState {
             );
         }
 
-        // Accumulate conservative momentum advection + viscous stress fluxes per cell.
         let mut net_mom = vec![Vec3::ZERO; n];
         for (f_idx, face) in self.op.faces.faces.iter().enumerate() {
             let a_f = self.op.mask.open_frac[f_idx];
             match face.kind {
                 FaceKind::BoundaryMin | FaceKind::BoundaryMax => {
-                    if nu > 0.0 && self.params.no_slip && a_f <= 0.0 {
+                    let wf = wall_face_from_axis(face.axis.index(), face.kind == FaceKind::BoundaryMax);
+                    if nu > 0.0 && a_f <= 0.0 && self.params.wall_slip.is_no_slip(wf, self.params.no_slip) {
                         let adj = face.left_leaf.or(face.right_leaf).expect("boundary adj");
                         if self.op.fluid[adj] != 0 {
-                            let drag = u_cell[adj] * (nu * face.area / (0.5 * leaves[adj].pitch(dims)));
+                            let mut drag = u_cell[adj] * (nu * face.area / (0.5 * leaves[adj].pitch(dims)));
+                            match face.axis {
+                                FaceAxis::X => drag.x = 0.0,
+                                FaceAxis::Y => drag.y = 0.0,
+                                FaceAxis::Z => drag.z = 0.0,
+                            }
                             net_mom[adj] = net_mom[adj] + drag;
                         }
                     }
@@ -1935,25 +2334,27 @@ impl OctreeFluidState {
                 du_cell[i] = net_mom[i] * (-dt / self.op.vol[i]);
             }
         }
+        du_cell
+    }
+}
 
-        // Apply increment only (prevents collocated-to-staggered smoothing dissipation & checkerboarding).
-        for (f_idx, face) in self.op.faces.faces.iter().enumerate() {
-            if self.op.mask.open_frac[f_idx] <= 0.0 {
-                continue;
-            }
-            if let (Some(l), Some(r)) = (face.left_leaf, face.right_leaf)
-                && self.op.fluid[l] != 0
-                && self.op.fluid[r] != 0
-            {
-                let du_avg = (du_cell[l] + du_cell[r]) * 0.5;
-                let comp = match face.axis {
-                    FaceAxis::X => du_avg.x,
-                    FaceAxis::Y => du_avg.y,
-                    FaceAxis::Z => du_avg.z,
-                };
-                self.face_vel[f_idx] += comp;
-            }
-        }
+#[inline]
+fn blend_state(dst: &mut [f64], src: &[f64], w_src: f64, w_dst: f64) {
+    for (d, &s) in dst.iter_mut().zip(src.iter()) {
+        *d = w_src * s + w_dst * (*d);
+    }
+}
+
+#[inline]
+const fn wall_face_from_axis(axis: usize, is_max: bool) -> WallFace {
+    match (axis, is_max) {
+        (0, false) => WallFace::XMin,
+        (0, true) => WallFace::XMax,
+        (1, false) => WallFace::YMin,
+        (1, true) => WallFace::YMax,
+        (2, false) => WallFace::ZMin,
+        (2, true) => WallFace::ZMax,
+        _ => unreachable!(),
     }
 }
 

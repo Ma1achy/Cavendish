@@ -1750,3 +1750,72 @@ fn prefab_cover_inside_eval_cache_and_cutout_parity() {
         "interior box at 1e6 m / scale=0.01 away from cutout and outer edge is Cover::Inside"
     );
 }
+
+#[test]
+fn supersample_one_classify_and_prefab_material_caches_match_oracle() {
+    use crate::prefab::{CompiledPrefab, CompiledPrefabPart, PrefabInstanceSolid};
+    use crate::voxel::shape::Sphere;
+
+    let prefab = Arc::new(CompiledPrefab::new(vec![
+        CompiledPrefabPart::cuboid([-4.0, -4.0, 0.0], [4.0, 4.0, 4.0], 2, false, None),
+        CompiledPrefabPart::cuboid([-2.0, -2.0, 1.0], [2.0, 2.0, 5.0], 5, false, None),
+        CompiledPrefabPart::cuboid([-1.0, -1.0, 2.0], [1.0, 1.0, 3.0], 0, true, None),
+    ]));
+    let inst = PrefabInstanceSolid::new(prefab, [10.0, 20.0, 0.0], 0.35, 1.0);
+
+    // `eval_world_material` matches `eval_world().map(|(m, _)| m)` across interior, cutout, and exterior.
+    for z in [0.5, 1.5, 2.5, 4.5, 6.0] {
+        for y in [18.0, 20.0, 23.0] {
+            for x in [8.0, 10.0, 13.0] {
+                let p = Vec3::new(x, y, z);
+                assert_eq!(inst.eval_world_material(p), inst.eval_world(p).map(|(m, _)| m));
+                assert_eq!(inst.contains(p), inst.eval_world(p).is_some());
+            }
+        }
+    }
+
+    // `cover_material` repeated across materials on the same box hits the TLS geom cache identically.
+    let box_a = Aabb::new(Vec3::new(9.5, 19.5, 1.2), Vec3::new(10.5, 20.5, 1.8));
+    for m in [2u8, 5, 2, 5, 0] {
+        let first = inst.cover_material(&box_a, m);
+        let second = inst.cover_material(&box_a, m);
+        assert_eq!(first, second);
+    }
+
+    // `classify_cell` and `classify_cell_cached` at `supersample == 1` match `supersample == 1` general rule.
+    let s1 = Sphere { centre: Vec3::new(1.5, 1.5, 1.5), radius: 1.2 };
+    let s2 = Sphere { centre: Vec3::new(2.0, 1.5, 1.5), radius: 1.2 };
+    let pieces = [Piece { solid: &s1, material: 7 }, Piece { solid: &s2, material: 3 }];
+    let mut col_caches = vec![ColCache::None, ColCache::None];
+    let sample_at = |cell: [u32; 3], _sub: [u32; 3]| {
+        Vec3::new(f64::from(cell[0]) + 0.5, f64::from(cell[1]) + 0.5, f64::from(cell[2]) + 0.5)
+    };
+    let mut w1 = 0u64;
+    let mut w2 = 0u64;
+    for z in 0..4 {
+        for y in 0..4 {
+            for x in 0..4 {
+                let a = classify_cell(&pieces, 1, [x, y, z], &sample_at, &mut w1);
+                let b = classify_cell_cached(
+                    &pieces,
+                    &mut col_caches,
+                    &[0, 1],
+                    1,
+                    [x, y, z],
+                    &sample_at,
+                    &mut w2,
+                );
+                assert_eq!(a, b);
+                let expected = if s1.contains(sample_at([x, y, z], [0; 3])) {
+                    Some((1, 7))
+                } else if s2.contains(sample_at([x, y, z], [0; 3])) {
+                    Some((1, 3))
+                } else {
+                    None
+                };
+                assert_eq!(a, expected);
+            }
+        }
+    }
+    assert_eq!(w1, w2);
+}

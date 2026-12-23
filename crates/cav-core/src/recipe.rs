@@ -4456,6 +4456,16 @@ fn classify_cell(
     sample_at: &impl Fn([u32; 3], [u32; 3]) -> Vec3,
     work: &mut u64,
 ) -> Option<(u8, u8)> {
+    if supersample == 1 {
+        let point = sample_at(cell, [0, 0, 0]);
+        for piece in pieces {
+            *work += 1;
+            if piece.solid.contains(point) {
+                return Some((1, piece.material));
+            }
+        }
+        return None;
+    }
     let k = u32::from(supersample);
     let mut per = [0u16; MAX_MATERIALS + 1];
     let mut inside = 0u8;
@@ -4644,12 +4654,12 @@ impl HeightBlock8 {
 }
 
 struct HeightChunkGrid {
-    blocks: Vec<Option<HeightBlock8>>,
+    blocks: [Option<Box<HeightBlock8>>; 16],
 }
 
 impl HeightChunkGrid {
     fn new() -> Self {
-        Self { blocks: (0..16).map(|_| None).collect() }
+        Self { blocks: std::array::from_fn(|_| None) }
     }
 }
 
@@ -4668,10 +4678,31 @@ fn classify_cell_cached(
     sample_at: &impl Fn([u32; 3], [u32; 3]) -> Vec3,
     work: &mut u64,
 ) -> Option<(u8, u8)> {
-    let k = usize::from(supersample);
     let b_idx = ((cell[1] >> 3) as usize) * 4 + ((cell[0] >> 3) as usize);
     let lx = (cell[0] & 7) as usize;
     let ly = (cell[1] & 7) as usize;
+    if supersample == 1 {
+        let point = sample_at(cell, [0, 0, 0]);
+        for &idx in active {
+            *work += 1;
+            let piece = &near[idx];
+            let hit = match &col_caches[idx] {
+                ColCache::None | ColCache::Unknown => piece.solid.contains(point),
+                ColCache::Grid(grid) => match &grid.blocks[b_idx] {
+                    Some(block) => {
+                        let (bot, top) = block.cols_data[ly * block.cols + lx];
+                        point.z >= bot && point.z <= top
+                    }
+                    None => piece.solid.contains(point),
+                },
+            };
+            if hit {
+                return Some((1, piece.material));
+            }
+        }
+        return None;
+    }
+    let k = usize::from(supersample);
     if active.len() == 1 {
         let idx = active[0];
         let piece = &near[idx];
@@ -4929,7 +4960,7 @@ impl<F: Fn([u32; 3], [u32; 3]) -> Vec3> GlobalChunkWalk<'_, F> {
                             )
                             .expect("height_at consistent");
                             let c = block.cover(level, corner, boxed.lo.z, boxed.hi.z);
-                            grid.blocks[b_idx] = Some(block);
+                            grid.blocks[b_idx] = Some(Box::new(block));
                             c
                         }
                     }
@@ -4944,7 +4975,7 @@ impl<F: Fn([u32; 3], [u32; 3]) -> Vec3> GlobalChunkWalk<'_, F> {
                         ) {
                             let c = block.cover(level, corner, boxed.lo.z, boxed.hi.z);
                             let mut grid = HeightChunkGrid::new();
-                            grid.blocks[b_idx] = Some(block);
+                            grid.blocks[b_idx] = Some(Box::new(block));
                             self.col_caches[idx] = ColCache::Grid(grid);
                             c
                         } else {

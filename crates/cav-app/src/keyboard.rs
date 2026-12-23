@@ -11,8 +11,49 @@
 //! step is in metres, seconds or degrees is the widget's ([`step_for`] for numbers).
 
 use std::collections::HashMap;
+use std::hash::{BuildHasher, Hasher};
 
 use egui::{Key, Modifiers, Rect};
+
+#[derive(Clone, Default)]
+struct FxBuildHasher;
+
+struct FxHasher(u64);
+
+impl Hasher for FxHasher {
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.0
+    }
+
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            self.0 = (self.0.rotate_left(5) ^ u64::from(b)).wrapping_mul(0x517c_c1b7_2722_0a95);
+        }
+    }
+
+    #[inline]
+    fn write_u8(&mut self, i: u8) {
+        self.0 = (self.0.rotate_left(5) ^ u64::from(i)).wrapping_mul(0x517c_c1b7_2722_0a95);
+    }
+
+    #[inline]
+    fn write_usize(&mut self, i: usize) {
+        self.0 = (self.0.rotate_left(5) ^ i as u64).wrapping_mul(0x517c_c1b7_2722_0a95);
+    }
+}
+
+impl BuildHasher for FxBuildHasher {
+    type Hasher = FxHasher;
+
+    #[inline]
+    fn build_hasher(&self) -> Self::Hasher {
+        FxHasher(0)
+    }
+}
+
+type FxMap<K, V> = HashMap<K, V, FxBuildHasher>;
 
 /// A scope's or an element's identity, stable from frame to frame: `tree`, `tree/bodies`,
 /// `inspector/bodies[0].mass`. The big scopes' ids are the first part of every path under them.
@@ -80,11 +121,11 @@ pub struct Node {
 #[derive(Clone, Debug, Default)]
 pub struct FocusTree {
     nodes: Vec<Node>,
-    index: HashMap<Id, usize>,
+    index: FxMap<Id, usize>,
     big: Vec<usize>,
     windows: Vec<usize>,
     /// The egui layer each window was drawn in, for which of two overlapping windows is on top.
-    layers: HashMap<Id, egui::LayerId>,
+    layers: FxMap<Id, egui::LayerId>,
 }
 
 impl FocusTree {
@@ -92,11 +133,21 @@ impl FocusTree {
     #[must_use]
     pub fn new(big_scopes: &[(&str, &str)]) -> Self {
         let mut tree = Self::default();
-        for (id, name) in big_scopes {
-            let at = tree.push(None, id, name, Kind::Scope);
-            tree.big.push(at);
-        }
+        tree.reset(big_scopes);
         tree
+    }
+
+    /// Clears all nodes and re-registers `big_scopes` while retaining backing buffer capacities.
+    pub fn reset(&mut self, big_scopes: &[(&str, &str)]) {
+        self.nodes.clear();
+        self.index.clear();
+        self.big.clear();
+        self.windows.clear();
+        self.layers.clear();
+        for (id, name) in big_scopes {
+            let at = self.push(None, id, name, Kind::Scope);
+            self.big.push(at);
+        }
     }
 
     fn push(&mut self, parent: Option<usize>, id: &str, name: &str, kind: Kind) -> usize {
@@ -1596,5 +1647,50 @@ mod tests {
             assert_eq!(Chord::parse(text).unwrap().text(), text);
         }
         assert!(Chord::parse("Ctrl+Nothing").is_err());
+    }
+
+    #[test]
+    fn focus_tree_reset_reuses_buffers_and_matches_fresh_new() {
+        let populate = |t: &mut FocusTree| {
+            t.add("toolbar", "tool/select", "Select", Kind::Button);
+            t.add("tree", "tree/bodies", "Bodies", Kind::Scope);
+            t.add("tree/bodies", "row/body 1", "ball", Kind::Button);
+            t.add("viewport", "canvas", "Canvas", Kind::Canvas);
+            t.disable("tool/select");
+            let r = Rect::from_min_size(egui::pos2(10.0, 20.0), egui::vec2(50.0, 20.0));
+            t.place("row/body 1", r);
+            t.window("palette", "Palette");
+            t.add("palette", "palette/query", "Search", Kind::Text);
+            t.place_window(
+                "palette",
+                Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(100.0, 100.0)),
+                egui::LayerId::new(egui::Order::Foreground, egui::Id::NULL.with("pal")),
+            );
+        };
+
+        let mut fresh = FocusTree::new(&BIG);
+        populate(&mut fresh);
+
+        let mut reused = FocusTree::new(&BIG);
+        populate(&mut reused);
+        for i in 0..40 {
+            reused.add("tree/bodies", &format!("extra/{i}"), "extra", Kind::Button);
+        }
+        let cap_before = reused.nodes.capacity();
+        reused.reset(&BIG);
+        assert_eq!(reused.nodes.capacity(), cap_before, "reset retains nodes capacity");
+        populate(&mut reused);
+
+        assert_eq!(reused.len(), fresh.len());
+        assert_eq!(reused.big_scopes(), fresh.big_scopes());
+        assert_eq!(reused.children("tree/bodies"), fresh.children("tree/bodies"));
+        assert_eq!(reused.path_to("row/body 1"), fresh.path_to("row/body 1"));
+        assert_eq!(reused.is_window("palette"), fresh.is_window("palette"));
+        assert_eq!(reused.node("tool/select").unwrap().enabled, fresh.node("tool/select").unwrap().enabled);
+        assert_eq!(reused.node("row/body 1").unwrap().rect, fresh.node("row/body 1").unwrap().rect);
+        assert_eq!(
+            reused.window_node_at(egui::pos2(10.0, 10.0), None),
+            fresh.window_node_at(egui::pos2(10.0, 10.0), None)
+        );
     }
 }

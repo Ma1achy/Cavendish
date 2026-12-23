@@ -158,22 +158,33 @@ thread_local! {
     static AO_SCRATCH: RefCell<AoScratch> = RefCell::new(AoScratch::new());
 }
 
+const AO_LUT: [u8; 256] = {
+    let mut lut = [0u8; 256];
+    let mut idx = 0usize;
+    while idx < 256 {
+        let m0 = (idx & 7) as u8;
+        let m1 = (((idx >> 3) & 1) | (((idx >> 4) & 1) << 2)) as u8;
+        let m2 = ((idx >> 5) & 7) as u8;
+        let u_neg = (m1 & 1) != 0;
+        let u_pos = (m1 & 4) != 0;
+        let v_neg = (m0 & 2) != 0;
+        let v_pos = (m2 & 2) != 0;
+        let c00 = ao::vertex_occlusion(u_neg, v_neg, (m0 & 1) != 0);
+        let c10 = ao::vertex_occlusion(u_pos, v_neg, (m0 & 4) != 0);
+        let c01 = ao::vertex_occlusion(u_neg, v_pos, (m2 & 1) != 0);
+        let c11 = ao::vertex_occlusion(u_pos, v_pos, (m2 & 4) != 0);
+        lut[idx] = c00 | (c10 << 2) | (c01 << 4) | (c11 << 6);
+        idx += 1;
+    }
+    lut
+};
+
 /// Computes the packed AO byte from 3-bit neighbour windows `m0` (`v - 1`), `m1` (`v`), and `m2`
 /// (`v + 1`) aligned so bit `0` is `u - 1`, bit `1` is `u`, and bit `2` is `u + 1`.
 #[inline]
 fn ao_byte_from_windows(m0: u8, m1: u8, m2: u8) -> u8 {
-    if (m0 | m1 | m2) == 0 {
-        return 0;
-    }
-    let u_neg = (m1 & 1) != 0;
-    let u_pos = (m1 & 4) != 0;
-    let v_neg = (m0 & 2) != 0;
-    let v_pos = (m2 & 2) != 0;
-    let c00 = ao::vertex_occlusion(u_neg, v_neg, (m0 & 1) != 0);
-    let c10 = ao::vertex_occlusion(u_pos, v_neg, (m0 & 4) != 0);
-    let c01 = ao::vertex_occlusion(u_neg, v_pos, (m2 & 1) != 0);
-    let c11 = ao::vertex_occlusion(u_pos, v_pos, (m2 & 4) != 0);
-    c00 | (c10 << 2) | (c01 << 4) | (c11 << 6)
+    let idx = usize::from((m0 & 7) | ((m1 & 1) << 3) | ((m1 & 4) << 2) | ((m2 & 7) << 5));
+    AO_LUT[idx]
 }
 
 /// [`super::greedy_mesh_chunk_into`] with ambient occlusion baked in, reusing `out`'s allocations.
@@ -300,9 +311,25 @@ pub(crate) fn greedy_mesh_chunk_ao_with_sway_skirts_into(
         }
         // Populate all touched face-neighbour layers even when `face_skip` hides that face,
         // because orthogonal faces along the chunk rim still sample neighbour solidity for AO.
+        let mut occ_oz_mask: u64 = u64::from(occ_z_mask) << 1;
         for (face, skirt) in skirts.iter().enumerate() {
             if touch_rim[face] {
                 skirt.apply_total(occ, face);
+                match (face, skirt) {
+                    (_, NeighbourSkirt::Empty) => {}
+                    (0..=3, NeighbourSkirt::Solid { .. }) => {
+                        occ_oz_mask |= u64::from(u32::MAX) << 1;
+                    }
+                    (0..=3, NeighbourSkirt::Mask { total, .. }) => {
+                        for (z, &row) in total.iter().enumerate() {
+                            if row != 0 {
+                                occ_oz_mask |= 1u64 << (z + 1);
+                            }
+                        }
+                    }
+                    (4, _) => occ_oz_mask |= 1u64,
+                    _ => occ_oz_mask |= 1u64 << 33,
+                }
             }
         }
 
@@ -382,7 +409,12 @@ pub(crate) fn greedy_mesh_chunk_ao_with_sway_skirts_into(
             if axis == 0 {
                 if !occ_x_ready {
                     occ_x.fill([0u64; PAD]);
-                    for oz_i in 0..PAD {
+                    let oz_lo = occ_oz_mask.trailing_zeros() as usize;
+                    let oz_hi = (63 - occ_oz_mask.leading_zeros()) as usize;
+                    for oz_i in oz_lo..=oz_hi {
+                        if (occ_oz_mask >> oz_i) & 1 == 0 {
+                            continue;
+                        }
                         let row_arr = &occ[oz_i];
                         let mut any_row = 0u64;
                         for &w in row_arr {
@@ -433,30 +465,41 @@ pub(crate) fn greedy_mesh_chunk_ao_with_sway_skirts_into(
                 }
             } else if axis == 1 && !occ_y_ready {
                 occ_y.fill([0u64; PAD]);
+                let oz_lo = occ_oz_mask.trailing_zeros() as usize;
+                let oz_hi = (63 - occ_oz_mask.leading_zeros()) as usize;
+                let inner_oz_mask = ((occ_oz_mask >> 1) & 0xFFFF_FFFF) as u32;
+                let (iz_lo, iz_hi) = if inner_oz_mask == 0 {
+                    (1usize, 0usize)
+                } else {
+                    (inner_oz_mask.trailing_zeros() as usize, (31 - inner_oz_mask.leading_zeros()) as usize)
+                };
                 for oy_i in 0..PAD {
                     let mut any_col = 0u64;
-                    for occ_z in occ.iter() {
+                    for occ_z in &occ[oz_lo..=oz_hi] {
                         any_col |= occ_z[oy_i];
                     }
                     if any_col == 0 {
                         continue;
                     }
-                    let col: [u32; 32] = std::array::from_fn(|z| (occ[z + 1][oy_i] >> 1) as u32);
+                    let mut col = [0u32; 32];
+                    for z in iz_lo..=iz_hi {
+                        col[z] = (occ[z + 1][oy_i] >> 1) as u32;
+                    }
                     let t = transpose32(col);
                     for x in 0..32usize {
                         occ_y[oy_i][x + 1] = u64::from(t[x]) << 1;
                     }
                     if (any_col & 1) != 0 {
                         let mut b = 0u64;
-                        for (oz_i, occ_z) in occ.iter().enumerate() {
-                            b |= (occ_z[oy_i] & 1) << oz_i;
+                        for (off, occ_z) in occ[oz_lo..=oz_hi].iter().enumerate() {
+                            b |= (occ_z[oy_i] & 1) << (oz_lo + off);
                         }
                         occ_y[oy_i][0] = b;
                     }
                     if (any_col & (1u64 << 33)) != 0 {
                         let mut b = 0u64;
-                        for (oz_i, occ_z) in occ.iter().enumerate() {
-                            b |= ((occ_z[oy_i] >> 33) & 1) << oz_i;
+                        for (off, occ_z) in occ[oz_lo..=oz_hi].iter().enumerate() {
+                            b |= ((occ_z[oy_i] >> 33) & 1) << (oz_lo + off);
                         }
                         occ_y[oy_i][33] = b;
                     }
@@ -1191,5 +1234,115 @@ mod tests {
             }
         }
         assert_eq!(covered_sway, want_sway_cells);
+    }
+
+    #[test]
+    fn ao_lut_matches_branching_oracle_for_all_window_combinations() {
+        fn ref_ao(m0: u8, m1: u8, m2: u8) -> u8 {
+            let u_neg = (m1 & 1) != 0;
+            let u_pos = (m1 & 4) != 0;
+            let v_neg = (m0 & 2) != 0;
+            let v_pos = (m2 & 2) != 0;
+            let c00 = ao::vertex_occlusion(u_neg, v_neg, (m0 & 1) != 0);
+            let c10 = ao::vertex_occlusion(u_pos, v_neg, (m0 & 4) != 0);
+            let c01 = ao::vertex_occlusion(u_neg, v_pos, (m2 & 1) != 0);
+            let c11 = ao::vertex_occlusion(u_pos, v_pos, (m2 & 4) != 0);
+            c00 | (c10 << 2) | (c01 << 4) | (c11 << 6)
+        }
+        for m0 in 0..8u8 {
+            for m1 in 0..8u8 {
+                for m2 in 0..8u8 {
+                    assert_eq!(
+                        ao_byte_from_windows(m0, m1, m2),
+                        ref_ao(m0, m1, m2),
+                        "mismatch for m0={m0:#b} m1={m1:#b} m2={m2:#b}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "paired Wave 8H release CPU microbenchmark"]
+    fn opt_wave8h_bench_ao_mesh() {
+        use cav_core::voxel::world::{ChunkCells, ChunkKey, Solid};
+        use std::hint::black_box;
+        use std::time::Instant;
+
+        for scene_name in ["alpine-valley", "aegean-village"] {
+            let spec = cav_sim::load(scene_name).expect(scene_name);
+            let world = cav_sim::world::World::new(spec.world.as_ref().expect("world"));
+            let mut chunks: HashMap<ChunkKey, ChunkCells> = HashMap::new();
+            let (mut min_k, mut max_k) = ([i64::MAX; 3], [i64::MIN; 3]);
+            if let Some(pidx) = world.prefab_index() {
+                for inst in pidx.instances().iter().take(6) {
+                    let b = inst.bounds();
+                    let (lo, hi) = world.grid().bricks_of(0, &b);
+                    for i in 0..3 {
+                        min_k[i] = min_k[i].min(lo.to_array()[i]);
+                        max_k[i] = max_k[i].max(hi.to_array()[i]);
+                    }
+                }
+            }
+            for kz in min_k[2]..=max_k[2].min(min_k[2] + 2) {
+                for ky in min_k[1]..=max_k[1].min(min_k[1] + 5) {
+                    for kx in min_k[0]..=max_k[0].min(min_k[0] + 5) {
+                        let key = ChunkKey::new(kx, ky, kz);
+                        if let Some(c) = world.chunk(key).expect("voxelise") {
+                            chunks.insert(key, ChunkCells { key, leaves: c.tree.leaves, palette: c.palette });
+                        }
+                        if chunks.len() >= 48 {
+                            break;
+                        }
+                    }
+                    if chunks.len() >= 48 {
+                        break;
+                    }
+                }
+                if chunks.len() >= 48 {
+                    break;
+                }
+            }
+            let mut keys: Vec<ChunkKey> = chunks.keys().copied().collect();
+            keys.sort_unstable();
+            let mut nbs_list: Vec<[Option<&ChunkCells>; 6]> = Vec::with_capacity(keys.len());
+            let d = [[-1, 0, 0], [1, 0, 0], [0, -1, 0], [0, 1, 0], [0, 0, -1], [0, 0, 1]];
+            for &key in &keys {
+                nbs_list.push(std::array::from_fn(|f| {
+                    chunks.get(&ChunkKey::new(key.x + d[f][0], key.y + d[f][1], key.z + d[f][2]))
+                }));
+            }
+            let mut out = Mesh::default();
+            let mut fnv: u64 = 0xcbf2_9ce4_8422_2325;
+            for (idx, &key) in keys.iter().enumerate() {
+                greedy_mesh_chunk_ao_into(&chunks[&key], nbs_list[idx], 0, &mut out);
+                for v in &out.vertices {
+                    for &b in &v.attributes {
+                        fnv ^= u64::from(b);
+                        fnv = fnv.wrapping_mul(0x0100_0000_01b3);
+                    }
+                }
+            }
+            let iters = 30usize;
+            let t0 = Instant::now();
+            for _ in 0..iters {
+                for (idx, &key) in keys.iter().enumerate() {
+                    greedy_mesh_chunk_ao_into(
+                        black_box(&chunks[&key]),
+                        black_box(nbs_list[idx]),
+                        0,
+                        &mut out,
+                    );
+                    black_box(out.vertices.len());
+                }
+            }
+            let total_ms = t0.elapsed().as_secs_f64() * 1e3;
+            let per_chunk_us = (total_ms * 1e3) / (iters * keys.len().max(1)) as f64;
+            eprintln!(
+                "OPT_WAVE8H_AO_MESH scene={scene_name} chunks={} iters={iters} total_ms={total_ms:.2} \
+                 per_chunk_us={per_chunk_us:.2} fnv1a=0x{fnv:016x}",
+                keys.len()
+            );
+        }
     }
 }

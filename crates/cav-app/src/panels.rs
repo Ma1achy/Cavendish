@@ -415,7 +415,7 @@ fn status_parts(shell: &mut Shell) -> Vec<(&'static str, String, Color32)> {
         }),
         _ => None,
     };
-    let forward = forward_status(&shell.engine);
+    let forward = forward_status(shell);
     shell.layout.status.clone_from(&forward);
     let (warnings, errors) = shell.problem_counts();
     let plural = |n: usize, word: &str| format!("{n} {word}{}", if n == 1 { "" } else { "s" });
@@ -465,6 +465,71 @@ fn status_painted(name: &str, whole: &str) -> String {
     }
     let kept: String = words.chars().take(STATUS_MOST - 1).collect();
     format!("{}…", kept.trim_end())
+}
+
+#[derive(Clone, Debug)]
+pub(crate) enum FooterBanner {
+    Toast { words: String, back: &'static str },
+    Note { text: String, colour: Color32 },
+}
+
+fn footer_banner(shell: &mut Shell) -> FooterBanner {
+    let key = (shell.engine.log().total(), shell.engine.log().len(), shell.engine.generation());
+    if let Some((cached_key, banner)) = &shell.footer_log_cache
+        && *cached_key == key
+    {
+        return banner.clone();
+    }
+    let mut last_edit_or_warn = None;
+    let mut newest_note = None;
+    for entry in shell.engine.log().iter().rev() {
+        if last_edit_or_warn.is_none() && (entry.subsystem == Subsystem::Edit || entry.level >= Level::Warn) {
+            last_edit_or_warn = Some((entry.subsystem, entry.message.starts_with("undo")));
+        }
+        if newest_note.is_none()
+            && entry.level >= Level::Info
+            && (entry.subsystem != Subsystem::App || entry.level == Level::Warn)
+        {
+            let colour = match entry.level {
+                Level::Error => theme::ERROR,
+                Level::Warn => theme::WARN,
+                _ => theme::TEXT,
+            };
+            newest_note = Some((entry.message.clone(), colour));
+        }
+        if last_edit_or_warn.is_some() && newest_note.is_some() {
+            break;
+        }
+    }
+    let edited = last_edit_or_warn.is_some_and(|(sub, _)| sub == Subsystem::Edit);
+    let undid = last_edit_or_warn.is_some_and(|(_, u)| u);
+    // Opening a scene is not offered as an edit to undo (S18's second review, UX 9):
+    // undo still takes it back, from the history or Ctrl+Z.
+    let opened = edited
+        && !undid
+        && matches!(
+            shell.engine.history_steps().0.last().map(|s| &s.redo),
+            Some(cav_engine::history::Edit::Replace(_))
+        );
+    let toast = if edited && (undid || !opened) {
+        let (done, undone) = shell.history_words();
+        if undid {
+            undone.first().map(|w| (format!("Undid: {w}"), "redo"))
+        } else {
+            done.last().map(|w| (w.clone(), "undo"))
+        }
+    } else {
+        None
+    };
+    let banner = match toast {
+        Some((words, back)) => FooterBanner::Toast { words, back },
+        None => match newest_note {
+            Some((text, colour)) => FooterBanner::Note { text, colour },
+            None => FooterBanner::Note { text: "ready".to_owned(), colour: theme::TEXT },
+        },
+    };
+    shell.footer_log_cache = Some((key, banner.clone()));
+    banner
 }
 
 /// The status bar: at the left the toast (what the last edit did, with the way back) or the
@@ -540,34 +605,8 @@ fn footer(shell: &mut Shell, ui: &mut egui::Ui) {
                 // back. After an undo it says what was undone, and the way forward.
                 // It stands until something worth more notice is logged after the edit (a
                 // warning, an error); routine news (the signal recomputed) does not hide it.
-                let last = shell
-                    .engine
-                    .log()
-                    .iter()
-                    .rev()
-                    .find(|e| e.subsystem == Subsystem::Edit || e.level >= Level::Warn);
-                let edited = last.is_some_and(|e| e.subsystem == Subsystem::Edit);
-                let undid = last.is_some_and(|e| e.message.starts_with("undo"));
-                // Opening a scene is not offered as an edit to undo (S18's second review, UX 9):
-                // undo still takes it back, from the history or Ctrl+Z.
-                let opened = edited
-                    && !undid
-                    && matches!(
-                        shell.engine.history_steps().0.last().map(|s| &s.redo),
-                        Some(cav_engine::history::Edit::Replace(_))
-                    );
-                let toast = if edited && (undid || !opened) {
-                    let (done, undone) = shell.history_words();
-                    if undid {
-                        undone.first().map(|w| (format!("Undid: {w}"), "redo"))
-                    } else {
-                        done.last().map(|w| (w.clone(), "undo"))
-                    }
-                } else {
-                    None
-                };
-                match toast {
-                    Some((words, back)) => {
+                match footer_banner(shell) {
+                    FooterBanner::Toast { words, back } => {
                         let (label, hover) = if back == "undo" {
                             ("Undo", "take this edit back (Ctrl+Z)")
                         } else {
@@ -599,25 +638,7 @@ fn footer(shell: &mut Shell, ui: &mut egui::Ui) {
                             }
                         }
                     }
-                    None => {
-                        // The newest thing worth knowing: the last entry that is not routine.
-                        let (text, colour) = shell
-                            .engine
-                            .log()
-                            .iter()
-                            .rev()
-                            .find(|e| {
-                                e.level >= Level::Info
-                                    && (e.subsystem != Subsystem::App || e.level == Level::Warn)
-                            })
-                            .map_or(("ready", theme::TEXT), |entry| {
-                                let colour = match entry.level {
-                                    Level::Error => theme::ERROR,
-                                    Level::Warn => theme::WARN,
-                                    _ => theme::TEXT,
-                                };
-                                (entry.message.as_str(), colour)
-                            });
+                    FooterBanner::Note { text, colour } => {
                         ui.add(
                             egui::Label::new(RichText::new(text).size(theme::SMALL_PT).color(colour))
                                 .truncate(),
@@ -783,11 +804,11 @@ fn footer_audio_control(shell: &mut Shell, ui: &mut egui::Ui) {
 /// The forward stage's state in a line: how many shots, and refined or computing. The status
 /// bar's (it was the outliner's foot before S19's panels); the quadrature's error is the bar's
 /// `signal` part.
-fn forward_status(engine: &cav_engine::Engine) -> String {
-    match engine.signal() {
+fn forward_status(shell: &mut Shell) -> String {
+    match shell.engine.signal() {
         (cav_engine::SignalState::Refined, Some(signal)) => {
             let shots = signal.most();
-            let (fewest, most) = taken_a_tower(engine).unwrap_or((shots, shots));
+            let (fewest, most) = shell.cached_taken_a_tower().unwrap_or((shots, shots));
             let count = match (fewest == shots, fewest == most) {
                 (true, _) => format!("{shots} shots"),
                 (_, true) => format!("{shots} shots, {most} taken a tower"),
@@ -908,28 +929,13 @@ fn console(shell: &mut Shell, ui: &mut egui::Ui) {
     });
 }
 
-/// The fewest and the most shots any tower of the scene takes: the engine's cadence answer,
-/// which it keeps between frames. `None` when the scene has no shots to count.
-fn taken_a_tower(engine: &cav_engine::Engine) -> Option<(usize, usize)> {
-    match engine.query(&cav_engine::Query::Cadence) {
-        Ok(cav_engine::Reply::Cadence(cadence)) => {
-            cadence.kept.iter().min().copied().zip(cadence.kept.iter().max().copied())
-        }
-        _ => None,
-    }
-}
-
 fn timeline_panel(shell: &mut Shell, ui: &mut egui::Ui) {
-    let (mean_cycle, duration, labels, offsets) = {
-        let spec = shell.engine.spec();
-        let mean_cycle = spec.array.schedule.mean_cycle(spec.array.instrument.cycle);
-        let labels: Vec<String> = spec.array.towers.iter().map(|t| t.label.clone()).collect();
-        let offsets: Vec<f64> = spec.array.towers.iter().map(|t| t.timing.offset).collect();
-        (mean_cycle, spec.duration, labels, offsets)
-    };
+    let spec = shell.engine.spec_arc();
+    let mean_cycle = spec.array.schedule.mean_cycle(spec.array.instrument.cycle);
+    let duration = spec.duration;
     // The shots are the engine's (the ones the signal is read at), and the counts are its
     // cadence answer, kept between frames: nothing here works out a shot's time.
-    let taken = taken_a_tower(&shell.engine);
+    let taken = shell.cached_taken_a_tower();
     let caption = timeline::caption(shell.engine.shots(), mean_cycle, taken);
     shell.layout.timeline_caption.clone_from(&caption);
     let facts = timeline::facts(shell.engine.shots(), taken);
@@ -947,7 +953,16 @@ fn timeline_panel(shell: &mut Shell, ui: &mut egui::Ui) {
     let response = egui::ScrollArea::vertical()
         .id_salt("lanes")
         .auto_shrink([false, false])
-        .show(ui, |ui| timeline::lanes(ui, &labels, shell.engine.shots().ok(), duration, time, selected))
+        .show(ui, |ui| {
+            timeline::lanes_for_towers(
+                ui,
+                &spec.array.towers,
+                shell.engine.shots().ok(),
+                duration,
+                time,
+                selected,
+            )
+        })
         .inner;
     shell.layout.lanes.clone_from(&response.bars);
     shell.layout.shots.clone_from(&response.shots);
@@ -976,7 +991,7 @@ fn timeline_panel(shell: &mut Shell, ui: &mut egui::Ui) {
     {
         let path = format!("array.towers[{tower}].timing.offset");
         let continues = shell.editing.as_deref() == Some(path.as_str());
-        let value = serde_json::json!(offsets[tower] + seconds);
+        let value = serde_json::json!(spec.array.towers[tower].timing.offset + seconds);
         let applied = shell.apply(Command::Set { path: path.clone(), value, continues });
         shell.editing = (applied || continues).then_some(path);
     }
@@ -995,8 +1010,14 @@ fn timeline_panel(shell: &mut Shell, ui: &mut egui::Ui) {
 /// The id of the outliner row of `target`: `tree/row/body 2`, `tree/row/tower 1`, `tree/row/room`.
 #[must_use]
 pub fn row_id(target: Target) -> String {
-    let words = cav_engine::describe(&Command::Select(Some(target)), 0);
-    format!("tree/row/{}", words.trim_start_matches("select "))
+    match target {
+        Target::Tower(n) => format!("tree/row/tower {n}"),
+        Target::Room => "tree/row/room".to_owned(),
+        Target::Floor => "tree/row/floor".to_owned(),
+        Target::World => "tree/row/world".to_owned(),
+        Target::WorldPiece(n) => format!("tree/row/piece {n}"),
+        Target::Body(n) => format!("tree/row/body {n}"),
+    }
 }
 
 /// The right-click menu of a row of the tree: the row is selected by the right-click, and the
@@ -2787,5 +2808,26 @@ mod tests {
              before={before_ns} ns/call, after={after_ns} ns/call, speedup={:.1}x",
             before_ns as f64 / after_ns.max(1) as f64
         );
+    }
+
+    #[test]
+    fn row_id_matches_engine_describe_for_all_targets() {
+        for target in [
+            Target::Tower(1),
+            Target::Tower(42),
+            Target::Body(1),
+            Target::Body(9),
+            Target::Room,
+            Target::Floor,
+            Target::World,
+            Target::WorldPiece(1),
+            Target::WorldPiece(7),
+        ] {
+            let expected = format!(
+                "tree/row/{}",
+                cav_engine::describe(&Command::Select(Some(target)), 0).trim_start_matches("select ")
+            );
+            assert_eq!(row_id(target), expected, "{target:?}");
+        }
     }
 }
