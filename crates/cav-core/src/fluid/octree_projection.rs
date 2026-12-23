@@ -1011,14 +1011,18 @@ impl OctreePoissonOperator {
                 }
                 FaceKind::BoundaryMin => {
                     if let (Some(p_d), Some(r)) = (self.mask.face_dirichlet[f_idx], face.right_leaf) {
-                        face_velocities[f_idx] -= dt * (p[r] - p_d) / delta;
+                        if self.fluid[r] != 0 {
+                            face_velocities[f_idx] -= dt * (p[r] - p_d) / delta;
+                        }
                     } else {
                         face_velocities[f_idx] = 0.0;
                     }
                 }
                 FaceKind::BoundaryMax => {
                     if let (Some(p_d), Some(l)) = (self.mask.face_dirichlet[f_idx], face.left_leaf) {
-                        face_velocities[f_idx] -= dt * (p_d - p[l]) / delta;
+                        if self.fluid[l] != 0 {
+                            face_velocities[f_idx] -= dt * (p_d - p[l]) / delta;
+                        }
                     } else {
                         face_velocities[f_idx] = 0.0;
                     }

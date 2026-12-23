@@ -876,8 +876,7 @@ impl OctreeWaterState {
                 break;
             }
             let mut target_grid = cur_grid.clone();
-            target_grid.control =
-                if skip_balance { OctreeControl::SkipBalanceControl } else { OctreeControl::None };
+            target_grid.control = OctreeControl::None;
             target_grid.refine_where(|leaf, _| split_set.contains(&(leaf.key, leaf.level)))?;
 
             let (mut next_g, next_sol, next_fill, next_temp) = transfer_water_to_target(
@@ -1153,7 +1152,6 @@ impl OctreeWaterState {
             // Without goal config, coarsen non-protected homogeneous bulk regions (e.g. when starting
             // from a fine grid) so bulk stays coarse while the interface band remains at interface_level.
             let max_lvl = cur_grid.dims.max_level;
-            let zero_etas = vec![0.0_f64; cur_grid.leaf_count()];
             loop {
                 let protected = if allow_coarsen_band {
                     vec![false; cur_grid.leaf_count()]
@@ -1167,7 +1165,6 @@ impl OctreeWaterState {
                     )
                 };
                 let etas = vec![0.0_f64; cur_grid.leaf_count()];
-                let _ = &zero_etas;
                 let (ng, nsol, nfill, ntemp, merged) = coarsen_water_homogeneous(
                     cur_grid, cur_solid, cur_fill, cur_temp, &protected, &etas, 1.0, max_lvl,
                 );
@@ -1249,7 +1246,8 @@ impl OctreeWaterState {
         };
         let mass_after = next_state.liquid_mass_kg();
         next_state.ledger.current_kg = mass_after;
-        let mass_rel_err = (mass_after - mass_before).abs() / mass_before.abs().max(1.0);
+        let mass_rel_err =
+            if mass_before > 0.0 { (mass_after - mass_before).abs() / mass_before } else { mass_after.abs() };
         let phi_after = if specs.is_empty() {
             0.0
         } else {
@@ -1581,15 +1579,20 @@ impl OctreeWaterState {
                 if let Some(l) = face.left_leaf
                     && l < n
                 {
-                    if let Some(fm) = leaf_faces[l][ax][0] {
+                    if let Some(fm) = leaf_faces[l][ax][0]
+                        && faces[fm].kind == FaceKind::Equal
+                    {
                         consider(fm);
                     }
                     for t_ax in [t1, t2] {
                         for dir in 0..2 {
-                            if let Some(tf) = leaf_faces[l][t_ax][dir] {
+                            if let Some(tf) = leaf_faces[l][t_ax][dir]
+                                && faces[tf].kind == FaceKind::Equal
+                            {
                                 let nb_l = if dir == 0 { faces[tf].left_leaf } else { faces[tf].right_leaf };
                                 if let Some(nbl) = nb_l
                                     && let Some(nb_f) = leaf_faces[nbl][ax][1]
+                                    && faces[nb_f].kind == FaceKind::Equal
                                 {
                                     consider(nb_f);
                                 }
@@ -1600,15 +1603,20 @@ impl OctreeWaterState {
                 if let Some(r) = face.right_leaf
                     && r < n
                 {
-                    if let Some(fp) = leaf_faces[r][ax][1] {
+                    if let Some(fp) = leaf_faces[r][ax][1]
+                        && faces[fp].kind == FaceKind::Equal
+                    {
                         consider(fp);
                     }
                     for t_ax in [t1, t2] {
                         for dir in 0..2 {
-                            if let Some(tf) = leaf_faces[r][t_ax][dir] {
+                            if let Some(tf) = leaf_faces[r][t_ax][dir]
+                                && faces[tf].kind == FaceKind::Equal
+                            {
                                 let nb_r = if dir == 0 { faces[tf].left_leaf } else { faces[tf].right_leaf };
                                 if let Some(nbr) = nb_r
                                     && let Some(nb_f) = leaf_faces[nbr][ax][0]
+                                    && faces[nb_f].kind == FaceKind::Equal
                                 {
                                     consider(nb_f);
                                 }
@@ -1720,6 +1728,11 @@ impl OctreeWaterState {
 
         let f_m = leaf_faces[l][ax][0]?;
         let f_p = leaf_faces[r][ax][1]?;
+        if !matches!(faces[f_m].kind, FaceKind::Equal | FaceKind::BoundaryMin)
+            || !matches!(faces[f_p].kind, FaceKind::Equal | FaceKind::BoundaryMax)
+        {
+            return None;
+        }
         let u_m = self.face_vel[f_m];
         let u_p = self.face_vel[f_p];
         let open_m = open_frac[f_m] > 0.0;
@@ -1727,12 +1740,18 @@ impl OctreeWaterState {
 
         let (open_m2, u_m2) = if let Some(l_m) = faces[f_m].left_leaf {
             let f_m2 = leaf_faces[l_m][ax][0]?;
+            if !matches!(faces[f_m2].kind, FaceKind::Equal | FaceKind::BoundaryMin) {
+                return None;
+            }
             (open_frac[f_m2] > 0.0, self.face_vel[f_m2])
         } else {
             (false, 0.0)
         };
         let (open_p2, u_p2) = if let Some(r_p) = faces[f_p].right_leaf {
             let f_p2 = leaf_faces[r_p][ax][1]?;
+            if !matches!(faces[f_p2].kind, FaceKind::Equal | FaceKind::BoundaryMax) {
+                return None;
+            }
             (open_frac[f_p2] > 0.0, self.face_vel[f_p2])
         } else {
             (false, 0.0)
@@ -1814,7 +1833,8 @@ impl OctreeWaterState {
             return None;
         }
         if open_frac[f_nb] <= 0.0 {
-            let u_wall = if self.params.no_slip { -uc } else { uc };
+            let wf = wall_face_from_axis(t_ax, positive);
+            let u_wall = if self.params.wall_slip.is_no_slip(wf, self.params.no_slip) { -uc } else { uc };
             return Some((false, u_wall, false, u_wall, 0.0));
         }
         let u_nb = self.face_vel[f_nb];
@@ -1884,7 +1904,14 @@ impl OctreeWaterState {
             let u_f = self.face_vel[f_idx];
             let upwind = if u_f >= 0.0 { u_cell[l] } else { u_cell[r] };
             let adv = upwind * (a_f * face.area * u_f);
-            let diff = (u_cell[r] - u_cell[l]) * (-nu * a_f * face.area / self.op.face_delta[f_idx]);
+            // Only diffuse across interior liquid-liquid faces using un-shrunk geometric spacing
+            // `raw_delta` so sub-cell ghost-fluid `theta` never amplifies explicit viscosity.
+            let diff = if self.op.fluid[l] != 0 && self.op.fluid[r] != 0 {
+                let raw_delta = 0.5 * (leaves[l].pitch(dims) + leaves[r].pitch(dims));
+                (u_cell[r] - u_cell[l]) * (-nu * a_f * face.area / raw_delta)
+            } else {
+                Vec3::ZERO
+            };
             let total = adv + diff;
             net_mom[l] = net_mom[l] + total;
             net_mom[r] = net_mom[r] - total;
@@ -1979,9 +2006,10 @@ impl OctreeWaterState {
                         } else if let Some(plane) = self.planes[l] {
                             let h_l = leaves[l].pitch(dims);
                             let cfl = (u_f * dt / h_l).min(0.5);
-                            let mut lo = [0.0; 3];
-                            let hi = [1.0; 3];
+                            let (mut lo, mut hi) =
+                                subbox_transverse_bounds(face, leaves[l].centre(dims), true);
                             lo[ax_idx] = 1.0 - cfl;
+                            hi[ax_idx] = 1.0;
                             a_f * plic_subbox_volume(plane.normal, plane.alpha, lo, hi) * self.op.vol[l]
                         } else {
                             vol_flux_rate * dt * f_l
@@ -1995,8 +2023,9 @@ impl OctreeWaterState {
                         } else if let Some(plane) = self.planes[r] {
                             let h_r = leaves[r].pitch(dims);
                             let cfl = ((-u_f) * dt / h_r).min(0.5);
-                            let lo = [0.0; 3];
-                            let mut hi = [1.0; 3];
+                            let (mut lo, mut hi) =
+                                subbox_transverse_bounds(face, leaves[r].centre(dims), false);
+                            lo[ax_idx] = 0.0;
                             hi[ax_idx] = cfl;
                             -a_f * plic_subbox_volume(plane.normal, plane.alpha, lo, hi) * self.op.vol[r]
                         } else {
@@ -2187,6 +2216,32 @@ impl OctreeWaterState {
         }
         (ke, pe)
     }
+}
+
+#[inline]
+fn subbox_transverse_bounds(
+    face: &OctreeFace,
+    donor_centre: Vec3,
+    donor_is_left: bool,
+) -> ([f64; 3], [f64; 3]) {
+    let mut lo = [0.0; 3];
+    let mut hi = [1.0; 3];
+    if let FaceKind::FineSubFace { coarse_side, .. } = face.kind {
+        let donor_is_coarse = (donor_is_left && coarse_side == CoarseSide::Left)
+            || (!donor_is_left && coarse_side == CoarseSide::Right);
+        if donor_is_coarse {
+            let fc = [face.centre.x, face.centre.y, face.centre.z];
+            let dc = [donor_centre.x, donor_centre.y, donor_centre.z];
+            for t in face.axis.transverse_axes() {
+                if fc[t] < dc[t] {
+                    hi[t] = 0.5;
+                } else {
+                    lo[t] = 0.5;
+                }
+            }
+        }
+    }
+    (lo, hi)
 }
 
 fn reconstruct_plic_planes_for(grid: &OctreeGrid, solid: &[u8], fill: &[f64]) -> Vec<Option<PlicPlane>> {
@@ -3519,11 +3574,13 @@ mod tests {
             refined.op.grid.leaves()[far_leaf].level
         );
 
-        // Hysteresis dead band: small temperature nudge causes zero chatter on re-regrid.
+        // Hysteresis dead band: small spatially varying temperature nudge causes zero chatter on re-regrid.
         let mut nudged = refined.clone();
+        let nudged_leaves = nudged.op.grid.leaves().to_vec();
         if let Some(ref mut t) = nudged.temp_c {
-            for val in t.iter_mut() {
-                *val += 1e-6;
+            for (i, val) in t.iter_mut().enumerate() {
+                let c = nudged_leaves[i].centre(&dims);
+                *val += 1e-6 * ((c.x - 4.0) / 4.0 + 0.5 * (c.y - 4.0) / 4.0);
             }
         }
         let (_, rep_hyst, _) =
@@ -3556,6 +3613,11 @@ mod tests {
                 0,
             )
             .unwrap();
+        assert!(
+            blind_state.op.len() <= max_leaves,
+            "BlindGradientControl exceeded max_leaves {}",
+            blind_state.op.len()
+        );
         let blind_map = OctreeResponseMap::build(&blind_state.op.grid, spec).unwrap();
         let phi_blind = blind_state.evaluate_water_phase(&blind_map, OctreeWaterControl::None).unwrap();
         let blind_err = (phi_blind - phi_exact).abs() / phi_exact.abs().max(1e-30);
@@ -3595,15 +3657,16 @@ mod tests {
         let params = make_base_params();
         let eos = WaterEos::Constant(1000.0);
 
-        // Build >= 3-level graded octree (levels 0, 1, 2, 3) with fine interface band + graded bulk.
+        // Build >= 3-level graded octree (levels 0, 1, 2, 3) with fine interface band around z = 6.5 m
+        // and submerged liquid-liquid T-junctions in z < 6.0 m (levels 0 -> 1 -> 2 -> 3 inside the liquid).
         let regions = vec![
             RefinementRegion {
-                min: Vec3::new(0.0, 0.0, 0.0),
-                max: Vec3::new(8.0, 8.0, 3.0),
+                min: Vec3::new(0.0, 0.0, 6.0),
+                max: Vec3::new(8.0, 8.0, 7.5),
                 target_level: 0,
             },
             RefinementRegion {
-                min: Vec3::new(0.0, 0.0, 3.0),
+                min: Vec3::new(0.0, 0.0, 2.0),
                 max: Vec3::new(4.0, 4.0, 6.0),
                 target_level: 2,
             },
@@ -3613,7 +3676,8 @@ mod tests {
         let levels_present: BTreeSet<u8> = graded.leaves().iter().map(|l| l.level).collect();
         assert!(levels_present.len() >= 3, "expected >= 3 distinct octree levels, got {levels_present:?}");
 
-        // 1. Aligned surface z_surf = 4.0 * h_min, fractional surface z_surf = 3.37 * h_min, and tilted plane.
+        // 1. Aligned surface z_surf = 13.0 * h_min (6.5 m), fractional z_surf = 13.37 * h_min (6.685 m),
+        //    and tilted hydrostatic plane all sitting in the level-0 band above liquid-liquid T-junctions.
         let mut aligned = OctreeWaterState::new(
             graded.clone(),
             None,
@@ -3623,7 +3687,7 @@ mod tests {
             OctreeWaterControl::None,
         )
         .unwrap();
-        aligned.set_flat_surface(4.0 * h_min).unwrap();
+        aligned.set_flat_surface(13.0 * h_min).unwrap();
 
         let mut frac = OctreeWaterState::new(
             graded.clone(),
@@ -3634,10 +3698,27 @@ mod tests {
             OctreeWaterControl::None,
         )
         .unwrap();
-        frac.set_flat_surface(3.37 * h_min).unwrap();
+        frac.set_flat_surface(13.37 * h_min).unwrap();
 
-        let tilt_pt = Vec3::new(4.0, 4.0, 1.85);
-        let tilt_n = Vec3::new(0.20, 0.0, (1.0_f64 - 0.04).sqrt());
+        // Explicitly assert liquid-liquid T-junctions exist beneath the level-0 interface band.
+        let liquid_tj_count = frac
+            .op
+            .faces
+            .t_junctions
+            .iter()
+            .filter(|tj| {
+                frac.op.fluid[tj.coarse_leaf] != 0
+                    && tj.fine_faces.iter().all(|&f_idx| {
+                        let face = &frac.op.faces.faces[f_idx];
+                        face.left_leaf.is_some_and(|l| frac.op.fluid[l] != 0)
+                            && face.right_leaf.is_some_and(|r| frac.op.fluid[r] != 0)
+                    })
+            })
+            .count();
+        assert!(liquid_tj_count > 0, "OW3 graded submerged bulk must contain liquid-liquid T-junctions");
+
+        let tilt_pt = Vec3::new(4.0, 4.0, 6.65);
+        let tilt_n = Vec3::new(0.10, 0.0, (1.0_f64 - 0.01).sqrt());
         let mut tilted = OctreeWaterState::new(
             graded.clone(),
             None,
@@ -3649,7 +3730,7 @@ mod tests {
         .unwrap();
         tilted.set_hydrostatic_plane(tilt_pt, tilt_n).unwrap();
 
-        // Operator SPD symmetry & zero nullspace check on fractional surface.
+        // Operator SPD symmetry & zero nullspace check on fractional surface + submerged T-junctions.
         assert!(
             frac.op.pure_neumann_components().is_empty(),
             "free-surface operator with Dirichlet boundary must have empty pure-Neumann nullspace"
@@ -3694,7 +3775,7 @@ mod tests {
         assert!(max_div <= 1e-12, "OW3 still-water div {max_div:.3e} > 1e-12");
         assert!(max_rem <= 1e-13, "OW3 ledger remainder {max_rem:.3e} > 1e-13");
 
-        // Dynamic ghost-fluid MGPCG projection check: non-zero initial velocity projects to <= 1e-12 div.
+        // Dynamic ghost-fluid MGPCG projection check across liquid-liquid T-junctions.
         let mut dyn_check = frac.clone();
         set_divergence_free_swirl(&mut dyn_check, 0.25);
         for (f_idx, vel) in dyn_check.face_vel.iter_mut().enumerate() {
@@ -3708,6 +3789,78 @@ mod tests {
             "OW3 dynamic ghost-fluid projection div {:.3e} > 1e-12",
             dyn_rep.max_div_liquid
         );
+
+        // Regression check for viscous T-junction + tiny-theta free-surface stability (no theta amplification):
+        // theta is clamped at theta_min = 1e-3, while nu = 0.05 gives physical CFL_visc = 0.004 << 1/6.
+        let visc_params = FreeSurfaceParams { nu: 0.05, ..params };
+        let mut visc_check = OctreeWaterState::new(
+            graded.clone(),
+            None,
+            visc_params,
+            eos,
+            OctreeSolverKind::default(),
+            OctreeWaterControl::None,
+        )
+        .unwrap();
+        visc_check.set_flat_surface(13.001 * h_min).unwrap();
+        set_divergence_free_swirl(&mut visc_check, 0.2);
+        let visc_rep = visc_check.step(0.02).unwrap();
+        assert!(visc_rep.max_speed.is_finite() && visc_rep.max_speed < 0.5);
+        assert!(
+            visc_rep.max_div_liquid <= 1e-12,
+            "OW3 viscous free-surface T-junction div {:.3e} > 1e-12",
+            visc_rep.max_div_liquid
+        );
+
+        // Regression check for outer BoundaryMin/BoundaryMax Dirichlet BC leaving air faces untouched.
+        let dir_bcs = crate::fluid::octree_projection::DomainPressureBcs {
+            x_min: crate::fluid::octree_projection::OctreePressureBc::Dirichlet(5.0),
+            z_max: crate::fluid::octree_projection::OctreePressureBc::Dirichlet(5.0),
+            ..crate::fluid::octree_projection::DomainPressureBcs::sealed_neumann()
+        };
+        let zeros_solid = vec![0u8; graded.leaf_count()];
+        let dir_mask =
+            OctreeSolidMask::from_solid_cells_with_bcs(&graded, &frac.op.faces, &zeros_solid, dir_bcs)
+                .unwrap();
+        let dir_op = OctreePoissonOperator::build_free_surface(
+            graded.clone(),
+            frac.op.faces.clone(),
+            dir_mask,
+            &frac.phi_ls,
+            &params,
+            OctreeProjectionControl::None,
+        )
+        .unwrap();
+        let mut dir_u = vec![0.0_f64; dir_op.faces.faces.len()];
+        let dir_p = vec![0.0_f64; dir_op.len()];
+        dir_op.apply_pressure_gradient(&dir_p, 0.02, &mut dir_u).unwrap();
+        let mut saw_air_boundary = false;
+        let mut saw_liquid_boundary = false;
+        for (f_idx, face) in dir_op.faces.faces.iter().enumerate() {
+            match face.kind {
+                FaceKind::BoundaryMin if dir_op.mask.face_dirichlet[f_idx].is_some() => {
+                    if let Some(r) = face.right_leaf {
+                        if dir_op.fluid[r] == 0 {
+                            assert_eq!(dir_u[f_idx], 0.0, "BoundaryMin must not accelerate air face");
+                            saw_air_boundary = true;
+                        } else {
+                            assert_ne!(dir_u[f_idx], 0.0, "BoundaryMin must accelerate liquid face");
+                            saw_liquid_boundary = true;
+                        }
+                    }
+                }
+                FaceKind::BoundaryMax if dir_op.mask.face_dirichlet[f_idx].is_some() => {
+                    if let Some(l) = face.left_leaf
+                        && dir_op.fluid[l] == 0
+                    {
+                        assert_eq!(dir_u[f_idx], 0.0, "BoundaryMax must not accelerate air face");
+                        saw_air_boundary = true;
+                    }
+                }
+                _ => {}
+            }
+        }
+        assert!(saw_air_boundary && saw_liquid_boundary);
 
         // Paired failing control 1: FullPressureControl breaks still-water rest.
         let mut full_ctrl = OctreeWaterState::new(
@@ -3783,7 +3936,8 @@ mod tests {
         let eos = WaterEos::Constant(1000.0);
         let cfg = OctreeWaterRefineConfig::default();
 
-        // Part A: Octree 3-sweep Weymouth-Yue advection on a graded octree around a liquid ball.
+        // Part A: Octree 3-sweep Weymouth-Yue advection on a graded octree around a liquid ball,
+        // matched 1:1 (same swirl amp = 0.65 and 6 reversible steps) against ClipVofControl.
         let fine = OctreeGrid::new_uniform(dims, 0, BalanceRule::Face, OctreeControl::None).unwrap();
         let mut init_adv = OctreeWaterState::new(
             fine,
@@ -3798,19 +3952,6 @@ mod tests {
         init_adv.set_fill_from_sdf(|p| (p - ball_c).length() - 1.65).unwrap();
         let (mut adv_state, _, _) =
             init_adv.regrid_interface_and_response(&[], ResponseCombineMode::MaxAbs, cfg, 0.05, 0).unwrap();
-        set_divergence_free_swirl(&mut adv_state, 0.45);
-        for _ in 0..3 {
-            adv_state.advect_vof_with_velocity(0.35).unwrap();
-        }
-        for &f in &adv_state.fill {
-            assert!((0.0..=1.0).contains(&f), "OW4 fill out of bounds: {f}");
-        }
-        let adv_mass_err = adv_state.ledger.relative_mass_error();
-        let adv_rem = adv_state.ledger.relative_remainder();
-        assert!(adv_mass_err <= 1e-13, "OW4 advection mass err {adv_mass_err:.3e} > 1e-13");
-        assert!(adv_rem <= 1e-13, "OW4 advection remainder {adv_rem:.3e} > 1e-13");
-
-        // Failing control: ClipVofControl on swirling shear produces ledger remainder > 1e-3.
         let mut clip_state = OctreeWaterState::new(
             adv_state.op.grid.clone(),
             None,
@@ -3821,17 +3962,102 @@ mod tests {
         )
         .unwrap();
         clip_state.set_fill_from_sdf(|p| (p - ball_c).length() - 1.65).unwrap();
-        set_divergence_free_swirl(&mut clip_state, 0.85);
+
+        set_divergence_free_swirl(&mut adv_state, 0.65);
+        set_divergence_free_swirl(&mut clip_state, 0.65);
         for step in 0..6 {
             if step == 3 {
+                for v in &mut adv_state.face_vel {
+                    *v = -*v;
+                }
                 for v in &mut clip_state.face_vel {
                     *v = -*v;
                 }
             }
+            adv_state.advect_vof_with_velocity(0.35).unwrap();
             clip_state.advect_vof_with_velocity(0.35).unwrap();
         }
+        for &f in &adv_state.fill {
+            assert!((0.0..=1.0).contains(&f), "OW4 fill out of bounds: {f}");
+        }
+        let adv_mass_err = adv_state.ledger.relative_mass_error();
+        let adv_rem = adv_state.ledger.relative_remainder();
+        assert!(adv_mass_err <= 1e-13, "OW4 advection mass err {adv_mass_err:.3e} > 1e-13");
+        assert!(adv_rem <= 1e-13, "OW4 advection remainder {adv_rem:.3e} > 1e-13");
+
         let clip_rem = clip_state.ledger.relative_remainder();
         assert!(clip_rem > 1e-3, "ClipVofControl expected remainder > 1e-3, got {clip_rem:.3e}");
+
+        // Direct FineSubFace coarse-side mixed-cell PLIC flux regression test:
+        // verify 4 sub-face fluxes out of a coarse mixed cell equal the full-face flux (not 4x!).
+        let tj_dims = OctreeDims::new(Vec3::ZERO, 4.0, 2).unwrap();
+        let tj_grid = OctreeGrid::from_regions(
+            tj_dims,
+            &[RefinementRegion {
+                min: Vec3::new(2.0, 0.0, 0.0),
+                max: Vec3::new(4.0, 4.0, 4.0),
+                target_level: 0,
+            }],
+            BalanceRule::Face,
+            OctreeControl::None,
+        )
+        .unwrap();
+        let mut tj_vof = OctreeWaterState::new(
+            tj_grid,
+            None,
+            params,
+            eos,
+            OctreeSolverKind::default(),
+            OctreeWaterControl::None,
+        )
+        .unwrap();
+        tj_vof.set_flat_surface(0.9).unwrap();
+        let dt_tj = 0.2;
+        let u_tj = 0.5;
+        let coarse_left = tj_vof.op.grid.find_leaf_at_point(Vec3::new(1.0, 1.0, 1.0)).unwrap();
+        let coarse_plane = tj_vof.planes[coarse_left].expect("coarse leaf must be mixed");
+        let h_coarse = tj_vof.op.grid.leaves()[coarse_left].pitch(&tj_dims);
+        let cfl_coarse = u_tj * dt_tj / h_coarse;
+        let expected_flux_m3 = plic_subbox_volume(
+            coarse_plane.normal,
+            coarse_plane.alpha,
+            [1.0 - cfl_coarse, 0.0, 0.0],
+            [1.0, 1.0, 1.0],
+        ) * tj_vof.op.vol[coarse_left];
+        for (f_idx, face) in tj_vof.op.faces.faces.iter().enumerate() {
+            if face.axis == FaceAxis::X
+                && matches!(face.kind, FaceKind::FineSubFace { .. })
+                && face.left_leaf == Some(coarse_left)
+            {
+                tj_vof.face_vel[f_idx] = u_tj;
+            }
+        }
+        let fine_rights: Vec<usize> = tj_vof
+            .op
+            .faces
+            .faces
+            .iter()
+            .filter_map(|face| {
+                if face.axis == FaceAxis::X
+                    && matches!(face.kind, FaceKind::FineSubFace { .. })
+                    && face.left_leaf == Some(coarse_left)
+                {
+                    face.right_leaf
+                } else {
+                    None
+                }
+            })
+            .collect();
+        assert_eq!(fine_rights.len(), 4);
+        let before_right_vol: f64 = fine_rights.iter().map(|&r| tj_vof.fill[r] * tj_vof.op.vol[r]).sum();
+        let zeros = vec![0.0_f64; tj_vof.op.len()];
+        tj_vof.sweep_vof_axis_octree(SweepAxis::X, dt_tj, &zeros, false);
+        let after_right_vol: f64 = fine_rights.iter().map(|&r| tj_vof.fill[r] * tj_vof.op.vol[r]).sum();
+        let fine_received_m3 = after_right_vol - before_right_vol;
+        assert!(
+            (fine_received_m3 - expected_flux_m3).abs() <= 1e-13,
+            "FineSubFace coarse mixed flux mismatch: got {fine_received_m3:.6e}, expected {expected_flux_m3:.6e}"
+        );
 
         // Part B: Exact PLIC-subbox refinement preserves mass <= 1e-14 and planar centroid/phase.
         let dims_plic = OctreeDims::new(Vec3::ZERO, 8.0, 4).unwrap();
