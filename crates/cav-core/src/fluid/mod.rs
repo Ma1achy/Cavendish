@@ -23,8 +23,13 @@
 //! - Well-balanced buoyancy and Multigrid-PCG pressure projection on 2:1 balanced octrees
 //!   (`TASK-S9-02`, [`octree_projection`]).
 //! - Goal-oriented adaptive refinement by tower response (`TASK-S9-03`, [`octree_refine`]).
+//! - Coupled Level-Set and Volume-of-Fluid (`CLSVOF`) free-surface liquid solver (`TASK-S10-01`,
+//!   [`free_surface`]).
 
 pub mod cavity;
+pub mod free_surface;
+#[cfg(test)]
+mod free_surface_tests;
 pub mod gravity;
 pub mod octree;
 #[cfg(test)]
@@ -47,6 +52,10 @@ pub use cavity::{
     CavityReference, DE_VAHL_DAVIS_1983, HORTMANN_1990, HeatedCavityConfig, HeatedCavityMetrics,
     build_heated_cavity_grid, de_vahl_davis_ref, hortmann_ref, measure_heated_cavity, richardson_extrapolate,
     run_heated_cavity,
+};
+pub use free_surface::{
+    ClsvofGrid, FreeSurfaceControl, FreeSurfaceParams, FreeSurfaceStepReport, MassLedger, PlicPlane,
+    plic_alpha_from_volume, plic_subbox_volume, plic_volume_unit,
 };
 pub use gravity::{
     ArchimedesSphereOracle, FluidGravityGrid, FluidGravitySample, MovingBallGridSource,
