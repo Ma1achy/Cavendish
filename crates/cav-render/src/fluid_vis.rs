@@ -11,21 +11,27 @@ use std::sync::Arc;
 use bytemuck::{Pod, Zeroable};
 use cav_core::Vec3;
 use cav_core::fluid::vis::{
-    FluidSliceData, FluidSliceSpec, FluidVisControl, FluidVisField, FluidVolumeData, SliceAxis,
-    StreamlineColourBy, StreamlineSet, StreamlineSpec, colormap_linear, normalise_value,
+    DEFAULT_MAX_OCTREE_WIRE_BOXES, FluidFreeSurfaceData, FluidSliceData, FluidSliceSpec, FluidSurfaceMesh,
+    FluidSurfaceMode, FluidVisControl, FluidVisField, FluidVolumeData, SliceAxis, StreamlineColourBy,
+    StreamlineSet, StreamlineSpec, colormap_linear, extract_free_surface_mesh,
+    extract_free_surface_volume_data, extract_octree_wireframe_lines_local, normalise_value,
 };
-use cav_core::fluid::{FluidDims, FluidGridF32, FluidGridF64, FluidResponseMap, StampedField};
+use cav_core::fluid::{
+    FluidDims, FluidGridF32, FluidGridF64, FluidResponseMap, OctreeDims, OctreeGrid, StampedField,
+};
 use cav_gpu::{Gpu, wgpu};
 use cav_sim::fluid_vis::{
-    FluidSliceOverlaySpec, FluidStreamlineColourBy, FluidStreamlinesOverlaySpec, FluidVisSpec,
-    FluidVolumeOverlaySpec,
+    FluidRenderMode, FluidSliceOverlaySpec, FluidStreamlineColourBy, FluidStreamlinesOverlaySpec,
+    FluidVisSpec, FluidVolumeOverlaySpec,
 };
 use cav_sim::{FOV_Y_DEGREES, FRAMING_ASPECT};
 
 use crate::camera::Camera;
 use crate::gpu_time::FrameTiming;
 use crate::hdr::HDR_FORMAT;
-use crate::renderer::{COLOUR_FORMAT, PaneBgKind, PaneBindGroupCache, ResourceStamp, resolve_pane_bg};
+use crate::renderer::{
+    COLOUR_FORMAT, PaneBgKind, PaneBindGroupCache, ResourceStamp, resolve_pane_bg, reversed_z_depth_bias,
+};
 use crate::scene::Line;
 use crate::tracked::{self, GpuMemoryKind as K, TrackedBuffer, TrackedTexture};
 
@@ -35,6 +41,10 @@ const FLAG_VOL_DIVERGING: u32 = 4;
 const FLAG_MISSING_DS: u32 = 8;
 const FLAG_IGNORE_DEPTH: u32 = 16;
 const FLAG_UNIFORM_SLAB: u32 = 32;
+/// Uniform flag bit selecting nearest-cell voxel lookup instead of trilinear interpolation.
+pub const FLAG_VOXEL_MODE: u32 = 64;
+/// Uniform flag bit selecting flat data-look shading on the 3D fluid free-surface mesh.
+pub const FLAG_DATA_LOOK: u32 = 128;
 
 const DEFAULT_STREAMLINE_WIDTH_PX: f32 = 2.2;
 
@@ -44,13 +54,15 @@ pub fn shader_source() -> &'static str {
     include_str!("fluid_vis.wgsl")
 }
 
-/// CPU-resident staggered MAC fluid grid attached to [`crate::Renderer`].
+/// CPU-resident staggered MAC fluid grid or free-surface snapshot attached to [`crate::Renderer`].
 #[derive(Clone, Debug)]
 pub enum FluidVisSource {
     /// Double-precision solver grid.
     Grid64(Arc<FluidGridF64>),
     /// Single-precision solver grid.
     Grid32(Arc<FluidGridF32>),
+    /// Generic uniform-grid free-surface scalar snapshot (`FillFraction` / `LevelSet`).
+    FreeSurface(Arc<FluidFreeSurfaceData>),
 }
 
 impl FluidVisSource {
@@ -60,6 +72,7 @@ impl FluidVisSource {
         match self {
             Self::Grid64(g) => g.dims,
             Self::Grid32(g) => g.dims,
+            Self::FreeSurface(fs) => fs.dims,
         }
     }
 
@@ -82,6 +95,7 @@ impl FluidVisSource {
         match self {
             Self::Grid64(g) => g.extract_volume_data_with_response(field, response, stamped, control),
             Self::Grid32(g) => g.extract_volume_data_with_response(field, response, stamped, control),
+            Self::FreeSurface(fs) => extract_free_surface_volume_data(fs, field, control),
         }
     }
 
@@ -100,9 +114,33 @@ impl FluidVisSource {
         stamped: Option<&StampedField>,
         control: FluidVisControl,
     ) -> FluidSliceData {
-        match self {
-            Self::Grid64(g) => g.sample_slice_with_response(spec, response, stamped, control),
-            Self::Grid32(g) => g.sample_slice_with_response(spec, response, stamped, control),
+        self.sample_slice_with_mode(spec, FluidSurfaceMode::Smooth, response, stamped, control)
+    }
+
+    /// Samples an axis-aligned 2D slice on CPU honouring the selected [`FluidSurfaceMode`]
+    /// (`Smooth` trilinear interpolation or `Voxel` nearest-cell lookup).
+    #[must_use]
+    pub fn sample_slice_with_mode(
+        &self,
+        spec: &FluidSliceSpec,
+        mode: FluidSurfaceMode,
+        response: Option<&FluidResponseMap>,
+        stamped: Option<&StampedField>,
+        control: FluidVisControl,
+    ) -> FluidSliceData {
+        match (self, mode) {
+            (Self::Grid64(g), FluidSurfaceMode::Smooth) => {
+                g.sample_slice_with_response(spec, response, stamped, control)
+            }
+            (Self::Grid32(g), FluidSurfaceMode::Smooth) => {
+                g.sample_slice_with_response(spec, response, stamped, control)
+            }
+            (Self::Grid64(_), FluidSurfaceMode::Voxel)
+            | (Self::Grid32(_), FluidSurfaceMode::Voxel)
+            | (Self::FreeSurface(_), _) => {
+                let vol = self.extract_volume_data_with_response(spec.field, response, stamped, control);
+                sample_slice_from_volume(&vol, spec, mode, control)
+            }
         }
     }
 
@@ -112,8 +150,114 @@ impl FluidVisSource {
         match self {
             Self::Grid64(g) => g.generate_streamlines(spec, control),
             Self::Grid32(g) => g.generate_streamlines(spec, control),
+            Self::FreeSurface(_) => StreamlineSet {
+                traces: Vec::new(),
+                range: [0.0, 1.0],
+                colormap: spec.colour_by.to_core_colormap(),
+            },
         }
     }
+
+    /// Extracts a local-origin [`FluidSurfaceMesh`] (relative to `dims().origin`) for GPU upload.
+    #[must_use]
+    pub fn extract_local_surface_mesh(&self, mode: FluidSurfaceMode) -> FluidSurfaceMesh {
+        let mut local_dims = self.dims();
+        local_dims.origin = Vec3::ZERO;
+        match self {
+            Self::Grid64(g) => {
+                extract_free_surface_mesh(local_dims, &g.mask.vol_frac, None, Some(&g.mask.solid), mode)
+            }
+            Self::Grid32(g) => {
+                extract_free_surface_mesh(local_dims, &g.mask.vol_frac, None, Some(&g.mask.solid), mode)
+            }
+            Self::FreeSurface(fs) => extract_free_surface_mesh(
+                local_dims,
+                &fs.fill,
+                fs.level_set.as_deref(),
+                fs.solid.as_deref(),
+                mode,
+            ),
+        }
+    }
+}
+
+trait StreamlineColourExt {
+    fn to_core_colormap(self) -> cav_core::fluid::vis::FluidColourMap;
+}
+
+impl StreamlineColourExt for StreamlineColourBy {
+    fn to_core_colormap(self) -> cav_core::fluid::vis::FluidColourMap {
+        match self {
+            Self::Speed => cav_core::fluid::vis::FluidColourMap::Viridis,
+            Self::Theta => cav_core::fluid::vis::FluidColourMap::Inferno,
+        }
+    }
+}
+
+fn sample_slice_from_volume(
+    vol: &FluidVolumeData,
+    spec: &FluidSliceSpec,
+    mode: FluidSurfaceMode,
+    control: FluidVisControl,
+) -> FluidSliceData {
+    use cav_core::fluid::vis::{FluidColourMap, linear_to_srgb_u8, sample_volume_f32_with_mode};
+    let range = spec.range_override.unwrap_or(vol.auto_range);
+    let colormap = if control == FluidVisControl::WrongColourMapControl {
+        match spec.field.default_colormap() {
+            FluidColourMap::Inferno => FluidColourMap::RdBu,
+            FluidColourMap::Viridis => FluidColourMap::Inferno,
+            FluidColourMap::RdBu => FluidColourMap::Viridis,
+        }
+    } else {
+        spec.field.default_colormap()
+    };
+    let (def_w, def_h) = match spec.axis {
+        SliceAxis::X => (vol.dims.ny, vol.dims.nz),
+        SliceAxis::Y => (vol.dims.nx, vol.dims.nz),
+        SliceAxis::Z => (vol.dims.nx, vol.dims.ny),
+    };
+    let [width, height] = spec.resolution.unwrap_or([def_w, def_h]);
+    let width = width.max(1);
+    let height = height.max(1);
+    let frac = if spec.fraction.is_finite() { f64::from(spec.fraction.clamp(0.0, 1.0)) } else { 0.5 };
+    let omit_mask = control == FluidVisControl::OmitSolidMaskControl;
+    let total = width * height;
+    let mut values = Vec::with_capacity(total);
+    let mut solid = Vec::with_capacity(total);
+    let mut linear_rgba = Vec::with_capacity(total);
+    let mut srgb_rgba = Vec::with_capacity(total);
+    let nx_f = vol.dims.nx as f64;
+    let ny_f = vol.dims.ny as f64;
+    let nz_f = vol.dims.nz as f64;
+
+    for row in 0..height {
+        let v_frac = (row as f64 + 0.5) / height as f64;
+        for col in 0..width {
+            let u_frac = (col as f64 + 0.5) / width as f64;
+            let (lx, ly, lz) = match spec.axis {
+                SliceAxis::X => (frac * nx_f, u_frac * ny_f, v_frac * nz_f),
+                SliceAxis::Y => (u_frac * nx_f, frac * ny_f, v_frac * nz_f),
+                SliceAxis::Z => (u_frac * nx_f, v_frac * ny_f, frac * nz_f),
+            };
+            let (val, is_solid) =
+                sample_volume_f32_with_mode(vol, lx as f32, ly as f32, lz as f32, omit_mask, mode);
+            values.push(val);
+            solid.push(is_solid);
+            if is_solid {
+                linear_rgba.push([0.0; 4]);
+                srgb_rgba.push([0; 4]);
+            } else {
+                let norm_t = normalise_value(val, range);
+                let t = if control == FluidVisControl::WrongColourMapControl { 1.0 - norm_t } else { norm_t };
+                let lin = colormap_linear(colormap, t);
+                let srgb =
+                    [linear_to_srgb_u8(lin[0]), linear_to_srgb_u8(lin[1]), linear_to_srgb_u8(lin[2]), 255];
+                linear_rgba.push([lin[0], lin[1], lin[2], 1.0]);
+                srgb_rgba.push(srgb);
+            }
+        }
+    }
+    FluidSliceData { width, height, range, colormap, values, solid, linear_rgba, srgb_rgba }
 }
 
 /// 256-byte uniform block matching `FluidVisUniform` in `fluid_vis.wgsl`.
@@ -162,6 +306,8 @@ impl FluidVisUniform {
         slice_range: [f32; 2],
         volume: &FluidVolumeOverlaySpec,
         vol_range: [f32; 2],
+        render_mode: FluidRenderMode,
+        data_look: bool,
         control: FluidVisControl,
     ) -> Self {
         let w = pane_size[0].max(1) as f32;
@@ -217,6 +363,12 @@ impl FluidVisUniform {
         }
         if volume.uniform_slab {
             flags |= FLAG_UNIFORM_SLAB;
+        }
+        if render_mode == FluidRenderMode::Voxel {
+            flags |= FLAG_VOXEL_MODE;
+        }
+        if data_look {
+            flags |= FLAG_DATA_LOOK;
         }
 
         Self {
@@ -446,12 +598,150 @@ fn write_volume_textures(
     );
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Pod, Zeroable)]
+#[repr(C)]
+struct SurfaceVertexGpu {
+    pos: [f32; 3],
+    normal: [f32; 3],
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Pod, Zeroable)]
+#[repr(C)]
+struct OctreeWireVertexGpu {
+    pos: [f32; 3],
+    colour: [f32; 4],
+}
+
+struct FluidSurfaceSlotGpu {
+    uniform: TrackedBuffer,
+    vertex_buf: TrackedBuffer,
+    index_buf: TrackedBuffer,
+    bind_group: wgpu::BindGroup,
+    index_count: u32,
+    source_key: (u64, FluidRenderMode),
+    dims: FluidDims,
+}
+
+impl FluidSurfaceSlotGpu {
+    fn upload(
+        gpu: &Gpu,
+        uniform_layout: &wgpu::BindGroupLayout,
+        mesh: &FluidSurfaceMesh,
+        dims: FluidDims,
+        source_key: (u64, FluidRenderMode),
+    ) -> Option<Self> {
+        if mesh.vertices.is_empty() || mesh.indices.is_empty() {
+            return None;
+        }
+        let verts: Vec<SurfaceVertexGpu> =
+            mesh.vertices.iter().map(|v| SurfaceVertexGpu { pos: v.pos, normal: v.normal }).collect();
+        let uniform = tracked::buffer(
+            gpu,
+            K::Globals,
+            "fluid vis surface uniform",
+            size_of::<FluidVisUniform>() as u64,
+            wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+        );
+        let vertex_buf = tracked::buffer_init(
+            gpu,
+            K::Other,
+            "fluid vis surface vertices",
+            bytemuck::cast_slice(&verts),
+            wgpu::BufferUsages::VERTEX,
+        );
+        let index_buf = tracked::buffer_init(
+            gpu,
+            K::Other,
+            "fluid vis surface indices",
+            bytemuck::cast_slice(&mesh.indices),
+            wgpu::BufferUsages::INDEX,
+        );
+        let bind_group = gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("fluid vis surface"),
+            layout: uniform_layout,
+            entries: &[wgpu::BindGroupEntry { binding: 0, resource: uniform.as_entire_binding() }],
+        });
+        Some(Self {
+            uniform,
+            vertex_buf,
+            index_buf,
+            bind_group,
+            index_count: mesh.indices.len() as u32,
+            source_key,
+            dims,
+        })
+    }
+
+    fn bytes_live(&self) -> u64 {
+        self.uniform.size() + self.vertex_buf.size() + self.index_buf.size()
+    }
+}
+
+struct OctreeWireSlotGpu {
+    uniform: TrackedBuffer,
+    vertex_buf: TrackedBuffer,
+    bind_group: wgpu::BindGroup,
+    vertex_count: u32,
+    octree_rev: u64,
+    dims: OctreeDims,
+}
+
+impl OctreeWireSlotGpu {
+    fn upload(
+        gpu: &Gpu,
+        uniform_layout: &wgpu::BindGroupLayout,
+        grid: &OctreeGrid,
+        octree_rev: u64,
+    ) -> Option<Self> {
+        let raw = extract_octree_wireframe_lines_local(grid, DEFAULT_MAX_OCTREE_WIRE_BOXES);
+        if raw.is_empty() {
+            return None;
+        }
+        let verts: Vec<OctreeWireVertexGpu> =
+            raw.into_iter().map(|v| OctreeWireVertexGpu { pos: v.pos, colour: v.colour }).collect();
+        let uniform = tracked::buffer(
+            gpu,
+            K::Globals,
+            "fluid vis octree uniform",
+            size_of::<FluidVisUniform>() as u64,
+            wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+        );
+        let vertex_buf = tracked::buffer_init(
+            gpu,
+            K::Other,
+            "fluid vis octree wire",
+            bytemuck::cast_slice(&verts),
+            wgpu::BufferUsages::VERTEX,
+        );
+        let bind_group = gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("fluid vis octree"),
+            layout: uniform_layout,
+            entries: &[wgpu::BindGroupEntry { binding: 0, resource: uniform.as_entire_binding() }],
+        });
+        Some(Self {
+            uniform,
+            vertex_buf,
+            bind_group,
+            vertex_count: verts.len() as u32,
+            octree_rev,
+            dims: grid.dims,
+        })
+    }
+
+    fn bytes_live(&self) -> u64 {
+        self.uniform.size() + self.vertex_buf.size()
+    }
+}
+
 /// Lazily allocated GPU pipelines and 3D volume slots for fluid visualisation.
 pub struct FluidVisGpu {
     grid_layout: wgpu::BindGroupLayout,
+    uniform_layout: wgpu::BindGroupLayout,
     depth_layout: wgpu::BindGroupLayout,
     slice_pipeline_layout: wgpu::PipelineLayout,
     volume_pipeline_layout: wgpu::PipelineLayout,
+    surface_pipeline_layout: wgpu::PipelineLayout,
+    octree_wire_pipeline_layout: wgpu::PipelineLayout,
     module: wgpu::ShaderModule,
     samples: u32,
     depth_format: wgpu::TextureFormat,
@@ -459,8 +749,14 @@ pub struct FluidVisGpu {
     slice_hdr_pipeline: Option<(u32, wgpu::RenderPipeline)>,
     volume_display_pipeline: wgpu::RenderPipeline,
     volume_hdr_pipeline: Option<(u32, wgpu::RenderPipeline)>,
+    surface_display_pipeline: Option<wgpu::RenderPipeline>,
+    surface_hdr_pipeline: Option<(u32, wgpu::RenderPipeline)>,
+    octree_wire_display_pipeline: Option<wgpu::RenderPipeline>,
+    octree_wire_hdr_pipeline: Option<(u32, wgpu::RenderPipeline)>,
     slice_slot: Option<FluidSlotGpu>,
     volume_slot: Option<FluidSlotGpu>,
+    surface_slots: [Option<FluidSurfaceSlotGpu>; 2],
+    octree_wire_slot: Option<OctreeWireSlotGpu>,
     depth_stamp: ResourceStamp,
 }
 
@@ -517,6 +813,19 @@ impl FluidVisGpu {
                 },
             ],
         });
+        let uniform_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("fluid vis uniform"),
+            entries: &[wgpu::BindGroupLayoutEntry {
+                binding: 0,
+                visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Uniform,
+                    has_dynamic_offset: false,
+                    min_binding_size: None,
+                },
+                count: None,
+            }],
+        });
         let depth_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("fluid vis depth"),
             entries: &[wgpu::BindGroupLayoutEntry {
@@ -540,6 +849,16 @@ impl FluidVisGpu {
             bind_group_layouts: &[Some(&grid_layout), Some(&depth_layout)],
             immediate_size: 0,
         });
+        let surface_pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("fluid surface"),
+            bind_group_layouts: &[Some(&uniform_layout)],
+            immediate_size: 0,
+        });
+        let octree_wire_pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("fluid octree wire"),
+            bind_group_layouts: &[Some(&uniform_layout)],
+            immediate_size: 0,
+        });
         let slice_display_pipeline = make_slice_pipeline(
             device,
             &slice_pipeline_layout,
@@ -553,9 +872,12 @@ impl FluidVisGpu {
 
         Self {
             grid_layout,
+            uniform_layout,
             depth_layout,
             slice_pipeline_layout,
             volume_pipeline_layout,
+            surface_pipeline_layout,
+            octree_wire_pipeline_layout,
             module,
             samples,
             depth_format,
@@ -563,15 +885,32 @@ impl FluidVisGpu {
             slice_hdr_pipeline: None,
             volume_display_pipeline,
             volume_hdr_pipeline: None,
+            surface_display_pipeline: None,
+            surface_hdr_pipeline: None,
+            octree_wire_display_pipeline: None,
+            octree_wire_hdr_pipeline: None,
             slice_slot: None,
             volume_slot: None,
+            surface_slots: [None, None],
+            octree_wire_slot: None,
             depth_stamp: ResourceStamp::new(),
         }
     }
 
     pub(crate) fn bytes_live(&self) -> u64 {
+        let surface_bytes: u64 =
+            self.surface_slots.iter().flatten().map(FluidSurfaceSlotGpu::bytes_live).sum();
         self.slice_slot.as_ref().map_or(0, FluidSlotGpu::bytes_live)
             + self.volume_slot.as_ref().map_or(0, FluidSlotGpu::bytes_live)
+            + surface_bytes
+            + self.octree_wire_slot.as_ref().map_or(0, OctreeWireSlotGpu::bytes_live)
+    }
+
+    fn has_any_slot(&self) -> bool {
+        self.slice_slot.is_some()
+            || self.volume_slot.is_some()
+            || self.surface_slots.iter().any(Option::is_some)
+            || self.octree_wire_slot.is_some()
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -624,10 +963,203 @@ impl FluidVisGpu {
             slot.auto_range,
             &spec.volume,
             slot.auto_range,
+            spec.render_mode,
+            false,
             control,
         );
         tracked::write_buffer(gpu, &slot.uniform, 0, bytemuck::bytes_of(&u));
         size_of::<FluidVisUniform>() as u64
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn prepare_surface(
+        &mut self,
+        gpu: &Gpu,
+        camera: &Camera,
+        pane_size: [u32; 2],
+        free_surface: Option<(&FluidFreeSurfaceData, u64)>,
+        source: Option<(&FluidVisSource, u64)>,
+        empty_keys: &mut [Option<u64>; 2],
+        spec: &FluidVisSpec,
+        data_look: bool,
+        control: FluidVisControl,
+    ) -> u64 {
+        let mode = spec.render_mode;
+        let idx = render_mode_idx(mode);
+        let (rev_key, dims) = if let Some((fs, fs_rev)) = free_surface {
+            (fs_rev.wrapping_shl(1) | 1, fs.dims)
+        } else if let Some((src, s_rev)) = source {
+            (s_rev.wrapping_shl(1), src.dims())
+        } else {
+            self.surface_slots[idx] = None;
+            empty_keys[idx] = None;
+            return 0;
+        };
+        let source_key = (rev_key, mode);
+
+        let cur_key = self.surface_slots[idx].as_ref().map(|s| s.source_key.0);
+        if should_extract_surface_for_slot(cur_key, empty_keys[idx], rev_key) {
+            let mesh = if let Some((fs, _)) = free_surface {
+                let local_dims = FluidDims { origin: Vec3::ZERO, ..fs.dims };
+                extract_free_surface_mesh(
+                    local_dims,
+                    &fs.fill,
+                    fs.level_set.as_deref(),
+                    fs.solid.as_deref(),
+                    mode.to_surface_mode(),
+                )
+            } else if let Some((src, _)) = source {
+                src.extract_local_surface_mesh(mode.to_surface_mode())
+            } else {
+                FluidSurfaceMesh::default()
+            };
+            let uploaded = FluidSurfaceSlotGpu::upload(gpu, &self.uniform_layout, &mesh, dims, source_key);
+            empty_keys[idx] = if uploaded.is_none() { Some(rev_key) } else { None };
+            self.surface_slots[idx] = uploaded;
+        }
+
+        let Some(slot) = self.surface_slots[idx].as_ref() else {
+            return 0;
+        };
+        let u = FluidVisUniform::of(
+            camera,
+            pane_size,
+            slot.dims,
+            &spec.slice,
+            [0.0, 1.0],
+            &spec.volume,
+            [0.0, 1.0],
+            mode,
+            data_look,
+            control,
+        );
+        tracked::write_buffer(gpu, &slot.uniform, 0, bytemuck::bytes_of(&u));
+        size_of::<FluidVisUniform>() as u64
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn prepare_octree_wire(
+        &mut self,
+        gpu: &Gpu,
+        camera: &Camera,
+        pane_size: [u32; 2],
+        octree: (&OctreeGrid, u64),
+        empty_rev: &mut Option<u64>,
+        spec: &FluidVisSpec,
+        control: FluidVisControl,
+    ) -> u64 {
+        let (grid, rev) = octree;
+        let cur_rev = self.octree_wire_slot.as_ref().map(|s| s.octree_rev);
+        if should_extract_octree_for_slot(cur_rev, *empty_rev, rev) {
+            let uploaded = OctreeWireSlotGpu::upload(gpu, &self.uniform_layout, grid, rev);
+            *empty_rev = if uploaded.is_none() { Some(rev) } else { None };
+            self.octree_wire_slot = uploaded;
+        }
+        let Some(slot) = self.octree_wire_slot.as_ref() else {
+            return 0;
+        };
+        let proxy_dims = FluidDims::new(1, 1, 1, slot.dims.finest_pitch(), slot.dims.origin)
+            .unwrap_or(FluidDims { nx: 1, ny: 1, nz: 1, h: 1.0, origin: slot.dims.origin });
+        let u = FluidVisUniform::of(
+            camera,
+            pane_size,
+            proxy_dims,
+            &spec.slice,
+            [0.0, 1.0],
+            &spec.volume,
+            [0.0, 1.0],
+            spec.render_mode,
+            false,
+            control,
+        );
+        tracked::write_buffer(gpu, &slot.uniform, 0, bytemuck::bytes_of(&u));
+        size_of::<FluidVisUniform>() as u64
+    }
+
+    fn draw_surface_in_pass(
+        &mut self,
+        gpu: &Gpu,
+        pass: &mut wgpu::RenderPass<'_>,
+        hdr_samples: Option<u32>,
+        mode: FluidRenderMode,
+    ) {
+        let Some(slot) = self.surface_slots[render_mode_idx(mode)].as_ref() else {
+            return;
+        };
+        let pipe = if let Some(samples) = hdr_samples {
+            if self.surface_hdr_pipeline.as_ref().is_none_or(|(s, _)| *s != samples) {
+                self.surface_hdr_pipeline = Some((
+                    samples,
+                    make_surface_pipeline(
+                        &gpu.device,
+                        &self.surface_pipeline_layout,
+                        &self.module,
+                        HDR_FORMAT,
+                        samples,
+                        self.depth_format,
+                    ),
+                ));
+            }
+            &self.surface_hdr_pipeline.as_ref().expect("populated above").1
+        } else {
+            self.surface_display_pipeline.get_or_insert_with(|| {
+                make_surface_pipeline(
+                    &gpu.device,
+                    &self.surface_pipeline_layout,
+                    &self.module,
+                    COLOUR_FORMAT,
+                    self.samples,
+                    self.depth_format,
+                )
+            })
+        };
+        pass.set_pipeline(pipe);
+        pass.set_bind_group(0, &slot.bind_group, &[]);
+        pass.set_vertex_buffer(0, slot.vertex_buf.slice(..));
+        pass.set_index_buffer(slot.index_buf.slice(..), wgpu::IndexFormat::Uint32);
+        pass.draw_indexed(0..slot.index_count, 0, 0..1);
+    }
+
+    fn draw_octree_wire_in_pass(
+        &mut self,
+        gpu: &Gpu,
+        pass: &mut wgpu::RenderPass<'_>,
+        hdr_samples: Option<u32>,
+    ) {
+        let Some(slot) = self.octree_wire_slot.as_ref() else {
+            return;
+        };
+        let pipe = if let Some(samples) = hdr_samples {
+            if self.octree_wire_hdr_pipeline.as_ref().is_none_or(|(s, _)| *s != samples) {
+                self.octree_wire_hdr_pipeline = Some((
+                    samples,
+                    make_octree_wire_pipeline(
+                        &gpu.device,
+                        &self.octree_wire_pipeline_layout,
+                        &self.module,
+                        HDR_FORMAT,
+                        samples,
+                        self.depth_format,
+                    ),
+                ));
+            }
+            &self.octree_wire_hdr_pipeline.as_ref().expect("populated above").1
+        } else {
+            self.octree_wire_display_pipeline.get_or_insert_with(|| {
+                make_octree_wire_pipeline(
+                    &gpu.device,
+                    &self.octree_wire_pipeline_layout,
+                    &self.module,
+                    COLOUR_FORMAT,
+                    self.samples,
+                    self.depth_format,
+                )
+            })
+        };
+        pass.set_pipeline(pipe);
+        pass.set_bind_group(0, &slot.bind_group, &[]);
+        pass.set_vertex_buffer(0, slot.vertex_buf.slice(..));
+        pass.draw(0..slot.vertex_count, 0..1);
     }
 
     fn draw_slice_in_pass(&mut self, gpu: &Gpu, pass: &mut wgpu::RenderPass<'_>, hdr_samples: Option<u32>) {
@@ -713,6 +1245,8 @@ impl FluidVisGpu {
             slot.auto_range,
             &spec.volume,
             slot.auto_range,
+            spec.render_mode,
+            false,
             control,
         );
         tracked::write_buffer(gpu, &slot.uniform, 0, bytemuck::bytes_of(&u));
@@ -768,11 +1302,30 @@ impl FluidVisGpu {
     }
 }
 
+fn render_mode_idx(mode: FluidRenderMode) -> usize {
+    match mode {
+        FluidRenderMode::Smooth => 0,
+        FluidRenderMode::Voxel => 1,
+    }
+}
+
+fn should_extract_surface_for_slot(slot_key: Option<u64>, empty_key: Option<u64>, rev_key: u64) -> bool {
+    !slot_key.is_some_and(|k| k == rev_key) && empty_key != Some(rev_key)
+}
+
+fn should_extract_octree_for_slot(slot_rev: Option<u64>, empty_rev: Option<u64>, rev: u64) -> bool {
+    !slot_rev.is_some_and(|r| r == rev) && empty_rev != Some(rev)
+}
+
 /// CPU + GPU fluid visualisation state held by [`crate::Renderer`].
 #[derive(Debug)]
 pub(crate) struct FluidVisState {
     pub(crate) source: Option<FluidVisSource>,
     pub(crate) source_rev: u64,
+    pub(crate) free_surface: Option<Arc<FluidFreeSurfaceData>>,
+    pub(crate) free_surface_rev: u64,
+    pub(crate) octree: Option<Arc<OctreeGrid>>,
+    pub(crate) octree_rev: u64,
     pub(crate) responses: BTreeMap<usize, (u64, Arc<FluidResponseMap>)>,
     pub(crate) response_rev_counter: u64,
     pub(crate) response_single_default: bool,
@@ -780,6 +1333,10 @@ pub(crate) struct FluidVisState {
     streamline_cache: Option<(StreamlineCacheKey, Vec<CachedSegment>)>,
     active_slice_targets: BTreeSet<u64>,
     active_volume_targets: BTreeSet<u64>,
+    active_surface_targets: [BTreeSet<u64>; 2],
+    active_octree_targets: BTreeSet<u64>,
+    empty_surface_keys: [Option<u64>; 2],
+    empty_octree_rev: Option<u64>,
     pub(crate) gpu: Option<FluidVisGpu>,
 }
 
@@ -788,6 +1345,10 @@ impl Default for FluidVisState {
         Self {
             source: None,
             source_rev: 0,
+            free_surface: None,
+            free_surface_rev: 0,
+            octree: None,
+            octree_rev: 0,
             responses: BTreeMap::new(),
             response_rev_counter: 0,
             response_single_default: false,
@@ -795,6 +1356,10 @@ impl Default for FluidVisState {
             streamline_cache: None,
             active_slice_targets: BTreeSet::new(),
             active_volume_targets: BTreeSet::new(),
+            active_surface_targets: [BTreeSet::new(), BTreeSet::new()],
+            active_octree_targets: BTreeSet::new(),
+            empty_surface_keys: [None, None],
+            empty_octree_rev: None,
             gpu: None,
         }
     }
@@ -820,12 +1385,42 @@ fn lookup_response(
 impl FluidVisState {
     pub(crate) fn set_source(&mut self, source: Option<FluidVisSource>) {
         self.source = source;
-        self.source_rev = self.source_rev.wrapping_add(1);
+        self.source_rev = self.source_rev.wrapping_add(1).max(1);
         self.streamline_cache = None;
+        if self.free_surface.is_none() {
+            self.empty_surface_keys = [None, None];
+        }
         if self.source.is_none() {
             self.active_slice_targets.clear();
             self.active_volume_targets.clear();
-            self.gpu = None;
+            self.drop_unused_slice_slot();
+            self.drop_unused_volume_slot();
+            if self.free_surface.is_none() {
+                self.active_surface_targets = [BTreeSet::new(), BTreeSet::new()];
+                self.drop_unused_surface_slot(0);
+                self.drop_unused_surface_slot(1);
+            }
+        }
+    }
+
+    pub(crate) fn set_free_surface(&mut self, data: Option<Arc<FluidFreeSurfaceData>>) {
+        self.free_surface = data;
+        self.free_surface_rev = self.free_surface_rev.wrapping_add(1).max(1);
+        self.empty_surface_keys = [None, None];
+        if self.free_surface.is_none() && self.source.is_none() {
+            self.active_surface_targets = [BTreeSet::new(), BTreeSet::new()];
+            self.drop_unused_surface_slot(0);
+            self.drop_unused_surface_slot(1);
+        }
+    }
+
+    pub(crate) fn set_octree(&mut self, grid: Option<Arc<OctreeGrid>>) {
+        self.octree = grid;
+        self.octree_rev = self.octree_rev.wrapping_add(1).max(1);
+        self.empty_octree_rev = None;
+        if self.octree.is_none() {
+            self.active_octree_targets.clear();
+            self.drop_unused_octree_slot();
         }
     }
 
@@ -918,7 +1513,68 @@ impl FluidVisState {
         fg.prepare_slice(gpu, camera, pane_size, (source, self.source_rev), resp, spec, self.control)
     }
 
-    pub(crate) fn update_target_activity(&mut self, target_id: u64, slice_on: bool, volume_on: bool) {
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn prepare_surface(
+        &mut self,
+        gpu: &Gpu,
+        samples: u32,
+        depth_format: wgpu::TextureFormat,
+        camera: &Camera,
+        pane_size: [u32; 2],
+        spec: &FluidVisSpec,
+        data_look: bool,
+    ) -> u64 {
+        if self.free_surface.is_none() && self.source.is_none() {
+            return 0;
+        }
+        let fg = self.gpu.get_or_insert_with(|| FluidVisGpu::new(gpu, samples, depth_format));
+        let fs = self.free_surface.as_deref().map(|d| (d, self.free_surface_rev));
+        let src = self.source.as_ref().map(|s| (s, self.source_rev));
+        fg.prepare_surface(
+            gpu,
+            camera,
+            pane_size,
+            fs,
+            src,
+            &mut self.empty_surface_keys,
+            spec,
+            data_look,
+            self.control,
+        )
+    }
+
+    pub(crate) fn prepare_octree_wire(
+        &mut self,
+        gpu: &Gpu,
+        samples: u32,
+        depth_format: wgpu::TextureFormat,
+        camera: &Camera,
+        pane_size: [u32; 2],
+        spec: &FluidVisSpec,
+    ) -> u64 {
+        let Some(grid) = self.octree.as_ref() else {
+            return 0;
+        };
+        let fg = self.gpu.get_or_insert_with(|| FluidVisGpu::new(gpu, samples, depth_format));
+        fg.prepare_octree_wire(
+            gpu,
+            camera,
+            pane_size,
+            (grid, self.octree_rev),
+            &mut self.empty_octree_rev,
+            spec,
+            self.control,
+        )
+    }
+
+    pub(crate) fn update_target_activity(
+        &mut self,
+        target_id: u64,
+        slice_on: bool,
+        volume_on: bool,
+        surface_mode: Option<FluidRenderMode>,
+        octree_on: bool,
+    ) {
         if slice_on {
             self.active_slice_targets.insert(target_id);
         } else {
@@ -935,12 +1591,31 @@ impl FluidVisState {
                 self.drop_unused_volume_slot();
             }
         }
+        let wanted_surface_idx = surface_mode.map(render_mode_idx);
+        for m in 0..2 {
+            if wanted_surface_idx == Some(m) {
+                self.active_surface_targets[m].insert(target_id);
+            } else {
+                self.active_surface_targets[m].remove(&target_id);
+                if self.active_surface_targets[m].is_empty() {
+                    self.drop_unused_surface_slot(m);
+                }
+            }
+        }
+        if octree_on {
+            self.active_octree_targets.insert(target_id);
+        } else {
+            self.active_octree_targets.remove(&target_id);
+            if self.active_octree_targets.is_empty() {
+                self.drop_unused_octree_slot();
+            }
+        }
     }
 
     pub(crate) fn drop_unused_slice_slot(&mut self) {
         if let Some(fg) = self.gpu.as_mut() {
             fg.slice_slot = None;
-            if fg.volume_slot.is_none() {
+            if !fg.has_any_slot() {
                 self.gpu = None;
             }
         }
@@ -949,10 +1624,63 @@ impl FluidVisState {
     pub(crate) fn drop_unused_volume_slot(&mut self) {
         if let Some(fg) = self.gpu.as_mut() {
             fg.volume_slot = None;
-            if fg.slice_slot.is_none() {
+            if !fg.has_any_slot() {
                 self.gpu = None;
             }
         }
+    }
+
+    pub(crate) fn drop_unused_surface_slot(&mut self, mode_idx: usize) {
+        self.empty_surface_keys[mode_idx] = None;
+        if let Some(fg) = self.gpu.as_mut() {
+            fg.surface_slots[mode_idx] = None;
+            if !fg.has_any_slot() {
+                self.gpu = None;
+            }
+        }
+    }
+
+    pub(crate) fn drop_unused_octree_slot(&mut self) {
+        self.empty_octree_rev = None;
+        if let Some(fg) = self.gpu.as_mut() {
+            fg.octree_wire_slot = None;
+            if !fg.has_any_slot() {
+                self.gpu = None;
+            }
+        }
+    }
+
+    pub(crate) fn draw_surface_in_pass(
+        &mut self,
+        gpu: &Gpu,
+        pass: &mut wgpu::RenderPass<'_>,
+        hdr_samples: Option<u32>,
+        mode: FluidRenderMode,
+    ) -> bool {
+        let Some(fg) = self.gpu.as_mut() else {
+            return false;
+        };
+        if fg.surface_slots[render_mode_idx(mode)].is_none() {
+            return false;
+        }
+        fg.draw_surface_in_pass(gpu, pass, hdr_samples, mode);
+        true
+    }
+
+    pub(crate) fn draw_octree_wire_in_pass(
+        &mut self,
+        gpu: &Gpu,
+        pass: &mut wgpu::RenderPass<'_>,
+        hdr_samples: Option<u32>,
+    ) -> bool {
+        let Some(fg) = self.gpu.as_mut() else {
+            return false;
+        };
+        if fg.octree_wire_slot.is_none() {
+            return false;
+        }
+        fg.draw_octree_wire_in_pass(gpu, pass, hdr_samples);
+        true
     }
 
     pub(crate) fn draw_slice_in_pass(
@@ -1147,6 +1875,106 @@ fn make_volume_pipeline(
     })
 }
 
+fn make_surface_pipeline(
+    device: &wgpu::Device,
+    layout: &wgpu::PipelineLayout,
+    module: &wgpu::ShaderModule,
+    format: wgpu::TextureFormat,
+    samples: u32,
+    depth_format: wgpu::TextureFormat,
+) -> wgpu::RenderPipeline {
+    let vertex_layout = wgpu::VertexBufferLayout {
+        array_stride: size_of::<SurfaceVertexGpu>() as u64,
+        step_mode: wgpu::VertexStepMode::Vertex,
+        attributes: &wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32x3],
+    };
+    device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        label: Some("fluid surface"),
+        layout: Some(layout),
+        vertex: wgpu::VertexState {
+            module,
+            entry_point: Some("vs_fluid_surface"),
+            compilation_options: wgpu::PipelineCompilationOptions::default(),
+            buffers: &[Some(vertex_layout)],
+        },
+        primitive: wgpu::PrimitiveState {
+            topology: wgpu::PrimitiveTopology::TriangleList,
+            cull_mode: Some(wgpu::Face::Back),
+            ..Default::default()
+        },
+        depth_stencil: Some(wgpu::DepthStencilState {
+            format: depth_format,
+            depth_write_enabled: Some(false),
+            depth_compare: Some(wgpu::CompareFunction::GreaterEqual),
+            stencil: wgpu::StencilState::default(),
+            bias: wgpu::DepthBiasState::default(),
+        }),
+        multisample: wgpu::MultisampleState { count: samples, ..Default::default() },
+        fragment: Some(wgpu::FragmentState {
+            module,
+            entry_point: Some("fs_fluid_surface"),
+            compilation_options: wgpu::PipelineCompilationOptions::default(),
+            targets: &[Some(wgpu::ColorTargetState {
+                format,
+                blend: Some(wgpu::BlendState::ALPHA_BLENDING),
+                write_mask: wgpu::ColorWrites::ALL,
+            })],
+        }),
+        multiview_mask: None,
+        cache: None,
+    })
+}
+
+fn make_octree_wire_pipeline(
+    device: &wgpu::Device,
+    layout: &wgpu::PipelineLayout,
+    module: &wgpu::ShaderModule,
+    format: wgpu::TextureFormat,
+    samples: u32,
+    depth_format: wgpu::TextureFormat,
+) -> wgpu::RenderPipeline {
+    let vertex_layout = wgpu::VertexBufferLayout {
+        array_stride: size_of::<OctreeWireVertexGpu>() as u64,
+        step_mode: wgpu::VertexStepMode::Vertex,
+        attributes: &wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32x4],
+    };
+    device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        label: Some("fluid octree wire"),
+        layout: Some(layout),
+        vertex: wgpu::VertexState {
+            module,
+            entry_point: Some("vs_octree_wire"),
+            compilation_options: wgpu::PipelineCompilationOptions::default(),
+            buffers: &[Some(vertex_layout)],
+        },
+        primitive: wgpu::PrimitiveState {
+            topology: wgpu::PrimitiveTopology::LineList,
+            cull_mode: None,
+            ..Default::default()
+        },
+        depth_stencil: Some(wgpu::DepthStencilState {
+            format: depth_format,
+            depth_write_enabled: Some(false),
+            depth_compare: Some(wgpu::CompareFunction::GreaterEqual),
+            stencil: wgpu::StencilState::default(),
+            bias: reversed_z_depth_bias(1, 0.0, 0.0),
+        }),
+        multisample: wgpu::MultisampleState { count: samples, ..Default::default() },
+        fragment: Some(wgpu::FragmentState {
+            module,
+            entry_point: Some("fs_octree_wire"),
+            compilation_options: wgpu::PipelineCompilationOptions::default(),
+            targets: &[Some(wgpu::ColorTargetState {
+                format,
+                blend: Some(wgpu::BlendState::ALPHA_BLENDING),
+                write_mask: wgpu::ColorWrites::ALL,
+            })],
+        }),
+        multiview_mask: None,
+        cache: None,
+    })
+}
+
 fn normalise3(v: [f32; 3]) -> [f32; 3] {
     let l = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt();
     if l > 1.0e-12 { [v[0] / l, v[1] / l, v[2] / l] } else { [0.0, 0.0, 1.0] }
@@ -1245,21 +2073,77 @@ mod tests {
     }
 
     #[test]
+    fn uniform_packs_voxel_mode_and_data_look_flags_preserving_256_bytes() {
+        assert_eq!(size_of::<FluidVisUniform>(), 256);
+        let dims = FluidDims::new(4, 4, 4, 0.25, Vec3::ZERO).unwrap();
+        let cam = Camera::new(&cav_sim::ViewSpec::home(&cav_sim::SceneSpec::room()), 1.0);
+        let slice = FluidSliceOverlaySpec::default();
+        let volume = FluidVolumeOverlaySpec::default();
+
+        let smooth_u = FluidVisUniform::of(
+            &cam,
+            [128, 128],
+            dims,
+            &slice,
+            [0.0, 1.0],
+            &volume,
+            [0.0, 1.0],
+            FluidRenderMode::Smooth,
+            false,
+            FluidVisControl::None,
+        );
+        assert_eq!(smooth_u.dims_flags[3] & FLAG_VOXEL_MODE, 0);
+        assert_eq!(smooth_u.dims_flags[3] & FLAG_DATA_LOOK, 0);
+
+        let voxel_u = FluidVisUniform::of(
+            &cam,
+            [128, 128],
+            dims,
+            &slice,
+            [0.0, 1.0],
+            &volume,
+            [0.0, 1.0],
+            FluidRenderMode::Voxel,
+            true,
+            FluidVisControl::None,
+        );
+        assert_ne!(voxel_u.dims_flags[3] & FLAG_VOXEL_MODE, 0);
+        assert_ne!(voxel_u.dims_flags[3] & FLAG_DATA_LOOK, 0);
+    }
+
+    #[test]
     fn multipane_target_activity_avoids_thrashing_while_allowing_zero_drop() {
         let mut st = FluidVisState::default();
-        st.update_target_activity(1, true, true);
+        st.update_target_activity(1, true, true, Some(FluidRenderMode::Smooth), true);
         assert!(st.active_slice_targets.contains(&1));
         assert!(st.active_volume_targets.contains(&1));
+        assert!(st.active_surface_targets[0].contains(&1));
+        assert!(!st.active_surface_targets[1].contains(&1));
+        assert!(st.active_octree_targets.contains(&1));
 
-        // Pane 2 has fluid off: must NOT clear pane 1's active slot membership.
-        st.update_target_activity(2, false, false);
+        // Pane 2 enables Voxel surface while Pane 1 keeps Smooth: both per-mode active sets stay
+        // populated independently so neither thrashes the other.
+        st.update_target_activity(2, false, false, Some(FluidRenderMode::Voxel), false);
+        assert!(st.active_surface_targets[0].contains(&1));
+        assert!(st.active_surface_targets[1].contains(&2));
+        assert!(!st.active_surface_targets[0].contains(&2));
+
+        // Pane 2 turns off fluid overlays: Voxel target set drains, Smooth stays alive.
+        st.update_target_activity(2, false, false, None, false);
         assert!(st.active_slice_targets.contains(&1));
         assert!(st.active_volume_targets.contains(&1));
+        assert!(st.active_surface_targets[0].contains(&1));
+        assert!(st.active_surface_targets[1].is_empty());
+        assert!(st.active_octree_targets.contains(&1));
 
-        // When pane 1 disables as well, both active sets drain completely.
-        st.update_target_activity(1, false, false);
+        // When pane 1 disables as well, all active sets drain completely and drop to 0 B.
+        st.update_target_activity(1, false, false, None, false);
         assert!(st.active_slice_targets.is_empty());
         assert!(st.active_volume_targets.is_empty());
+        assert!(st.active_surface_targets[0].is_empty());
+        assert!(st.active_surface_targets[1].is_empty());
+        assert!(st.active_octree_targets.is_empty());
+        assert_eq!(st.bytes_live(), 0);
 
         // Per-tower response map lookup routes distinct towers accurately without aliasing.
         let dims = FluidDims::new(2, 2, 2, 0.5, Vec3::new(-0.5, -0.5, 0.0)).unwrap();
@@ -1306,5 +2190,83 @@ mod tests {
         assert!(got0.is_some() && (got0.unwrap().spec.tower.x - 2.0).abs() < 1e-12);
         assert!(got1.is_some() && (got1.unwrap().spec.tower.x + 2.0).abs() < 1e-12);
         assert!(got2.is_none(), "missing tower must not alias another tower in multi-tower mode");
+    }
+
+    #[test]
+    fn empty_surface_and_octree_cache_skips_repeated_extraction_and_honours_slice_modes() {
+        let mut st = FluidVisState::default();
+        let dims = FluidDims::new(4, 4, 4, 0.25, Vec3::ZERO).unwrap();
+        let mut fill = vec![0.0_f64; dims.cell_count()];
+        fill[dims.cell_idx(1, 1, 1)] = 1.0;
+        let fs = Arc::new(FluidFreeSurfaceData::new(dims, fill, None, None).unwrap());
+        st.set_free_surface(Some(fs));
+        assert_eq!(st.empty_surface_keys, [None, None]);
+
+        // Unchanged empty surface key skips re-extraction for that mode until revision bumps.
+        let key_v1 = st.free_surface_rev.wrapping_shl(1) | 1;
+        assert!(should_extract_surface_for_slot(None, st.empty_surface_keys[0], key_v1));
+        st.empty_surface_keys[0] = Some(key_v1);
+        assert!(!should_extract_surface_for_slot(None, st.empty_surface_keys[0], key_v1));
+        // Other mode (Voxel) still extracts independently.
+        assert!(should_extract_surface_for_slot(None, st.empty_surface_keys[1], key_v1));
+        // Updating the free-surface snapshot clears empty caches.
+        let empty_fs =
+            Arc::new(FluidFreeSurfaceData::new(dims, vec![0.0; dims.cell_count()], None, None).unwrap());
+        st.set_free_surface(Some(Arc::clone(&empty_fs)));
+        assert_eq!(st.empty_surface_keys, [None, None]);
+        let key_v2 = st.free_surface_rev.wrapping_shl(1) | 1;
+        assert!(should_extract_surface_for_slot(None, st.empty_surface_keys[0], key_v2));
+
+        // Same for octree empty-revision cache.
+        st.set_octree(None);
+        assert!(should_extract_octree_for_slot(None, st.empty_octree_rev, 5));
+        st.empty_octree_rev = Some(5);
+        assert!(!should_extract_octree_for_slot(None, st.empty_octree_rev, 5));
+        assert!(should_extract_octree_for_slot(None, st.empty_octree_rev, 6));
+
+        // Verify FreeSurface CPU slices respect Smooth vs Voxel interpolation (MINOR #7).
+        let src = FluidVisSource::FreeSurface(empty_fs);
+        let mut grad_fill = vec![0.0_f64; dims.cell_count()];
+        for k in 0..dims.nz {
+            for j in 0..dims.ny {
+                for i in 0..dims.nx {
+                    grad_fill[dims.cell_idx(i, j, k)] = i as f64 / 3.0;
+                }
+            }
+        }
+        let grad_src = FluidVisSource::FreeSurface(Arc::new(
+            FluidFreeSurfaceData::new(dims, grad_fill, None, None).unwrap(),
+        ));
+        let slice_spec = FluidSliceSpec {
+            axis: SliceAxis::Z,
+            fraction: 0.5,
+            field: FluidVisField::FillFraction,
+            range_override: None,
+            resolution: Some([8, 2]),
+        };
+        let smooth_slice = grad_src.sample_slice_with_mode(
+            &slice_spec,
+            FluidSurfaceMode::Smooth,
+            None,
+            None,
+            FluidVisControl::None,
+        );
+        let voxel_slice = grad_src.sample_slice_with_mode(
+            &slice_spec,
+            FluidSurfaceMode::Voxel,
+            None,
+            None,
+            FluidVisControl::None,
+        );
+        let smooth_unique: std::collections::BTreeSet<u32> =
+            smooth_slice.values[..8].iter().map(|v| v.to_bits()).collect();
+        let voxel_unique: std::collections::BTreeSet<u32> =
+            voxel_slice.values[..8].iter().map(|v| v.to_bits()).collect();
+        assert!(
+            smooth_unique.len() > voxel_unique.len(),
+            "smooth trilinear differs from discrete voxel step"
+        );
+        assert!(voxel_unique.len() <= dims.nx);
+        drop(src);
     }
 }

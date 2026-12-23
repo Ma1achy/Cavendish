@@ -43,6 +43,7 @@ mod octree_regrid_continuity_tests;
 mod pressure;
 pub mod response;
 pub mod stamp;
+pub mod surface_mesh;
 #[cfg(test)]
 mod tests;
 pub mod vis;
@@ -88,6 +89,11 @@ pub use response::{
     FluidResponseMap, FluidResponseSpec, TemporalContributionMap, TemporalResponseMap,
 };
 pub use stamp::{BodyShape, StampControl, StampedBody, StampedField, stamp_bodies, stamp_bodies_with_base};
+pub use surface_mesh::{
+    DEFAULT_MAX_OCTREE_WIRE_BOXES, FluidFreeSurfaceData, FluidSurfaceMesh, FluidSurfaceMode,
+    OctreeWireVertex, SurfaceMeshVertex, extract_free_surface_mesh, extract_octree_wireframe_lines,
+    extract_octree_wireframe_lines_local, octree_level_colour,
+};
 pub use water_gravity::{
     MovingBallInWaterSource, WaterEos, WaterGravityControl, WaterGravityParams, WaterGravitySource,
     WaterResponseWeights, fill_submerged_body_water_anomaly_into, fill_water_cell_masses_into,

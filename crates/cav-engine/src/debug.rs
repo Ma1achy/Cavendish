@@ -73,6 +73,10 @@ pub enum ViewField {
     FluidResponse,
     /// `Overlay::fluid` 2D slice showing signed cell phase contribution (`TASK-S8-03`).
     FluidContribution,
+    /// `Overlay::fluid.free_surface`: 3D fluid free-surface mesh (`Smooth` or `Voxel`).
+    FluidSurface,
+    /// `Overlay::fluid.octree_grid`: adaptive `OctreeGrid` debug wireframe overlay.
+    FluidOctree,
 }
 
 impl ViewField {
@@ -98,6 +102,8 @@ impl ViewField {
                 overlay.fluid.slice.enabled
                     && overlay.fluid.slice.field == cav_sim::fluid_vis::FluidFieldSpec::PhaseContribution
             }
+            Self::FluidSurface => overlay.fluid.free_surface,
+            Self::FluidOctree => overlay.fluid.octree_grid,
         }
     }
 
@@ -141,6 +147,8 @@ impl ViewField {
                     overlay.fluid.slice.enabled = false;
                 }
             }
+            Self::FluidSurface => overlay.fluid.free_surface = on,
+            Self::FluidOctree => overlay.fluid.octree_grid = on,
         }
         overlay
     }

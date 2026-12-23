@@ -3025,8 +3025,20 @@ impl Shell {
         });
         if !any_enabled {
             surface.set_fluid_vis(0, None);
+            surface.set_fluid_free_surface(0, None);
+            surface.set_fluid_octree(0, None);
             surface.set_fluid_responses(std::collections::BTreeMap::new());
             return;
+        }
+        if let Some((rev, fs)) = self.engine.fluid_free_surface() {
+            surface.set_fluid_free_surface(rev, Some(fs.clone()));
+        } else {
+            surface.set_fluid_free_surface(0, None);
+        }
+        if let Some((rev, octree)) = self.engine.fluid_octree() {
+            surface.set_fluid_octree(rev, Some(octree.clone()));
+        } else {
+            surface.set_fluid_octree(0, None);
         }
         let fluid_rev_attached = match self.engine.fluid_grid() {
             Some((rev, cav_engine::EngineFluidGrid::Grid64(g))) => {
