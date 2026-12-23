@@ -29,6 +29,9 @@
 //!   displaced-volume cancellation (`TASK-S10-02`, [`water_gravity`]).
 
 pub mod cavity;
+pub mod coupling;
+#[cfg(test)]
+mod coupling_tests;
 pub mod free_surface;
 #[cfg(test)]
 mod free_surface_tests;
@@ -56,6 +59,10 @@ pub use cavity::{
     CavityReference, DE_VAHL_DAVIS_1983, HORTMANN_1990, HeatedCavityConfig, HeatedCavityMetrics,
     build_heated_cavity_grid, de_vahl_davis_ref, hortmann_ref, measure_heated_cavity, richardson_extrapolate,
     run_heated_cavity,
+};
+pub use coupling::{
+    CoupledFreeSurfaceSolver, CoupledRigidBody, CoupledStampResult, CoupledStepReport, CouplingControl,
+    CouplingJacobian, CouplingParams, CouplingSlip, CutCellMassMatrix, invert_6x6_spd, stamp_coupled_bodies,
 };
 pub use free_surface::{
     ClsvofGrid, FreeSurfaceControl, FreeSurfaceParams, FreeSurfaceStepReport, MassLedger, PlicPlane,
