@@ -116,6 +116,47 @@ struct LastReported {
     drawn: Vec<(u8, ChunkKey)>,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct FarReadyKey {
+    world: u64,
+    revision: u64,
+    seal_epoch: u64,
+    sway_rules_hash: u64,
+    surface_min_level: u8,
+    flags: u16,
+    effective_complete: bool,
+    meshes_a_frame: Option<usize>,
+    bricks_cap: usize,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct L0TodoEmptyCache {
+    world: u64,
+    revision: u64,
+    seal_epoch: u64,
+    handover_drawn_epoch: u64,
+    sway_rules_hash: u64,
+    flags: u16,
+    effective_complete: bool,
+    wanted: Vec<(u8, ChunkKey)>,
+    needed: Vec<(u8, ChunkKey)>,
+    initial: Vec<(u8, ChunkKey)>,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct HandoverStepCache {
+    world: u64,
+    revision: u64,
+    seal_epoch: u64,
+    options: HandoverOptions,
+    per_chunk: bool,
+    tree: cav_sim::world::live_cut::CutTree,
+    wanted: Vec<(u8, ChunkKey)>,
+    needed: Vec<(u8, ChunkKey)>,
+    waiting_non_empty: bool,
+    drawn: Vec<(u8, ChunkKey)>,
+}
+
 /// Renderer-side [`Handover`] state for one camera pane's [`CutHandover`] stream (`TASK-S25-64`).
 struct PaneHandover {
     handover: Handover,
@@ -124,6 +165,9 @@ struct PaneHandover {
     swap_log: Option<cav_sim::world::swap_log::SwapLog>,
     /// Last readiness report sent to `gpu_ready` for this stream.
     last_reported: Option<LastReported>,
+    drawn_epoch: u64,
+    l0_todo_empty: Option<L0TodoEmptyCache>,
+    step_cache: Option<HandoverStepCache>,
 }
 
 #[path = "world/ao_mesh.rs"]
@@ -4394,11 +4438,72 @@ impl WorldPipelines {
 
 type ChunkMap = std::collections::BTreeMap<ChunkKey, Arc<ChunkCells>>;
 type BrickMap = std::collections::BTreeMap<(u8, ChunkKey), Arc<cav_core::voxel::world::Brick>>;
+type ShadowChunkXyBuckets = FastHashMap<(i64, i64), Vec<(ChunkKey, Arc<ChunkCells>)>>;
+type ShadowBrickXyBuckets = FastHashMap<(i64, i64), Vec<(ChunkKey, Arc<cav_core::voxel::world::Brick>)>>;
+
+struct ShadowSpatialIndex {
+    chunk_xy: ShadowChunkXyBuckets,
+    chunk_set: FastHashSet<ChunkKey>,
+    brick_xy_by_level: Vec<ShadowBrickXyBuckets>,
+    brick_sets: Vec<FastHashSet<ChunkKey>>,
+    has_finer: FastHashSet<(u8, ChunkKey)>,
+    max_brick_level: u8,
+}
+
+impl ShadowSpatialIndex {
+    fn build(chunks: &ChunkMap, bricks: &BrickMap) -> Self {
+        let max_brick_level = bricks.keys().next_back().map_or(0, |&(l, _)| l);
+        let mut chunk_xy = ShadowChunkXyBuckets::default();
+        let mut chunk_set = FastHashSet::default();
+        chunk_set.reserve(chunks.len());
+        let mut has_finer = FastHashSet::default();
+        if max_brick_level > 0 {
+            has_finer.reserve(chunks.len() + bricks.len());
+        }
+        for (&ck, cells) in chunks {
+            chunk_set.insert(ck);
+            chunk_xy.entry((ck.x, ck.y)).or_default().push((ck, Arc::clone(cells)));
+            for lvl in 1..=max_brick_level {
+                has_finer.insert((lvl, cav_sim::world::clipmap::ancestor(0, ck, lvl)));
+            }
+        }
+        let n_levels = usize::from(max_brick_level) + 1;
+        let mut brick_xy_by_level: Vec<ShadowBrickXyBuckets> =
+            (0..n_levels).map(|_| ShadowBrickXyBuckets::default()).collect();
+        let mut brick_sets: Vec<FastHashSet<ChunkKey>> =
+            (0..n_levels).map(|_| FastHashSet::default()).collect();
+        for (&(lvl, bk), brick) in bricks {
+            if lvl == 0 || lvl > max_brick_level {
+                continue;
+            }
+            brick_sets[usize::from(lvl)].insert(bk);
+            brick_xy_by_level[usize::from(lvl)]
+                .entry((bk.x, bk.y))
+                .or_default()
+                .push((bk, Arc::clone(brick)));
+            for anc_l in (lvl + 1)..=max_brick_level {
+                has_finer.insert((anc_l, cav_sim::world::clipmap::ancestor(lvl, bk, anc_l)));
+            }
+        }
+        Self { chunk_xy, chunk_set, brick_xy_by_level, brick_sets, has_finer, max_brick_level }
+    }
+}
 
 #[derive(Default)]
 struct ShadowOccupancy {
     chunks: Arc<ChunkMap>,
     bricks: Arc<BrickMap>,
+    spatial: std::sync::OnceLock<ShadowSpatialIndex>,
+}
+
+impl ShadowOccupancy {
+    fn new(chunks: Arc<ChunkMap>, bricks: Arc<BrickMap>) -> Self {
+        Self { chunks, bricks, spatial: std::sync::OnceLock::new() }
+    }
+
+    fn spatial(&self) -> &ShadowSpatialIndex {
+        self.spatial.get_or_init(|| ShadowSpatialIndex::build(&self.chunks, &self.bricks))
+    }
 }
 
 type ShadowOccupancyLock = Arc<std::sync::RwLock<Arc<ShadowOccupancy>>>;
@@ -4552,10 +4657,8 @@ impl AutoLightCpu {
         } else {
             (Vec::new(), false)
         };
-        let next_snapshot = Arc::new(ShadowOccupancy {
-            chunks: Arc::clone(&frame.chunks),
-            bricks: Arc::clone(&frame.bricks),
-        });
+        let next_snapshot =
+            Arc::new(ShadowOccupancy::new(Arc::clone(&frame.chunks), Arc::clone(&frame.bricks)));
         if let Ok(mut guard) = self.occ.write() {
             *guard = Arc::clone(&next_snapshot);
         }
@@ -4888,13 +4991,7 @@ impl AutoLightVolume {
                         &boxes,
                         &light_boxes,
                         |block_shift, b, grid| {
-                            fill_shadow_block_grid_from_maps(
-                                &next_snapshot.chunks,
-                                &next_snapshot.bricks,
-                                block_shift,
-                                b,
-                                grid,
-                            );
+                            fill_shadow_block_grid_from_occupancy(&next_snapshot, block_shift, b, grid);
                         },
                     );
                     any_invalidated |= !light_boxes.is_empty();
@@ -4929,10 +5026,10 @@ struct AutoLightLaunch {
 
 impl AutoLightLaunch {
     fn from_frame(frame: &WorldFrame) -> Self {
-        let occ = Arc::new(std::sync::RwLock::new(Arc::new(ShadowOccupancy {
-            chunks: Arc::clone(&frame.chunks),
-            bricks: Arc::clone(&frame.bricks),
-        })));
+        let occ = Arc::new(std::sync::RwLock::new(Arc::new(ShadowOccupancy::new(
+            Arc::clone(&frame.chunks),
+            Arc::clone(&frame.bricks),
+        ))));
         let j = &frame.empty_l0_journal;
         let (known_empty_l0, empty_l0_journal_state) =
             if frame.revision != 0 && j.tracked_rev == frame.revision && j.tracked_len == frame.empty.len() {
@@ -5215,6 +5312,8 @@ pub struct WorldGpu {
     active_group3: bool,
     /// Per-frame visual wind state (`sway.wgsl`, `TASK-S6-34`), zeroed in `LookSpec::data()`.
     wind_state: crate::sway::WindFrameState,
+    /// Cached coarse far-field readiness key when all surfaces/bricks are allocated & uploaded.
+    far_ready_key: Option<FarReadyKey>,
     /// Per-material visual sway rules (`cav_sim::materials::sway_rules`), uploaded when active.
     sway_rules: Vec<[f32; 4]>,
     /// Content hash of [`Self::sway_rules`].
@@ -5722,6 +5821,22 @@ fn has_finer_resident(chunks: &ChunkMap, bricks: &BrickMap, level: u8, p: [i64; 
     false
 }
 
+#[inline]
+fn has_finer_resident_spatial(sp: &ShadowSpatialIndex, level: u8, p: [i64; 3]) -> bool {
+    let ck = ChunkKey::new(p[0].div_euclid(32), p[1].div_euclid(32), p[2].div_euclid(32));
+    if sp.chunk_set.contains(&ck) {
+        return true;
+    }
+    for fl in 1..level {
+        let fspan = 32i64 << fl;
+        let fk = ChunkKey::new(p[0].div_euclid(fspan), p[1].div_euclid(fspan), p[2].div_euclid(fspan));
+        if sp.brick_sets[usize::from(fl)].contains(&fk) {
+            return true;
+        }
+    }
+    false
+}
+
 /// Marks a finest-voxel box `[vlo, vhi)` directly into `grid` at `block_shift` resolution.
 #[inline]
 fn mark_shadow_block_box(
@@ -5739,12 +5854,144 @@ fn mark_shadow_block_box(
     }
 }
 
+#[inline]
+fn stamp_chunk_leaves_into_block_grid(
+    grid: &mut cav_sim::world::light::shadow::BlockGrid,
+    block_shift: u32,
+    lo: [i64; 3],
+    hi: [i64; 3],
+    key: ChunkKey,
+    cells: &ChunkCells,
+) {
+    let base = [key.x * 32, key.y * 32, key.z * 32];
+    let l_lo = [0, 1, 2].map(|a| (lo[a] - base[a]).clamp(0, 32));
+    let l_hi = [0, 1, 2].map(|a| (hi[a] - base[a]).clamp(0, 32));
+    for leaf in &cells.leaves {
+        if leaf.count == 0 {
+            continue;
+        }
+        let [lx, ly, lz] = cav_core::voxel::morton::decode(leaf.key);
+        let s = 1i64 << leaf.level;
+        let x0 = i64::from(lx).max(l_lo[0]);
+        let x1 = (i64::from(lx) + s).min(l_hi[0]);
+        let y0 = i64::from(ly).max(l_lo[1]);
+        let y1 = (i64::from(ly) + s).min(l_hi[1]);
+        let z0 = i64::from(lz).max(l_lo[2]);
+        let z1 = (i64::from(lz) + s).min(l_hi[2]);
+        if x0 >= x1 || y0 >= y1 || z0 >= z1 {
+            continue;
+        }
+        mark_shadow_block_box(
+            grid,
+            block_shift,
+            [base[0] + x0, base[1] + y0, base[2] + z0],
+            [base[0] + x1, base[1] + y1, base[2] + z1],
+        );
+    }
+}
+
+#[inline]
+#[allow(clippy::too_many_arguments)]
+fn stamp_brick_into_block_grid(
+    grid: &mut cav_sim::world::light::shadow::BlockGrid,
+    block_shift: u32,
+    lo: [i64; 3],
+    hi: [i64; 3],
+    level: u8,
+    key: ChunkKey,
+    brick: &cav_core::voxel::world::Brick,
+    has_finer_at: &impl Fn([i64; 3]) -> bool,
+) {
+    let scale = 1i64 << level;
+    let bspan = 32 * scale;
+    let base = [key.x * bspan, key.y * bspan, key.z * bspan];
+    let c_lo = [0, 1, 2].map(|a| (lo[a] - base[a]).div_euclid(scale).clamp(0, 32));
+    let c_hi = [0, 1, 2].map(|a| ((hi[a] - base[a] - 1).div_euclid(scale) + 1).clamp(0, 32));
+    for sz in 0..4i64 {
+        let z0 = (sz * 8).max(c_lo[2]);
+        let z1 = ((sz + 1) * 8).min(c_hi[2]);
+        if z0 >= z1 {
+            continue;
+        }
+        for sy in 0..4i64 {
+            let y0 = (sy * 8).max(c_lo[1]);
+            let y1 = ((sy + 1) * 8).min(c_hi[1]);
+            if y0 >= y1 {
+                continue;
+            }
+            for sx in 0..4i64 {
+                if (brick.mask >> (sx + 4 * sy + 16 * sz)) & 1 == 0 {
+                    continue;
+                }
+                let x0 = (sx * 8).max(c_lo[0]);
+                let x1 = ((sx + 1) * 8).min(c_hi[0]);
+                if x0 >= x1 {
+                    continue;
+                }
+                for bz in z0..z1 {
+                    let vz = base[2] + bz * scale;
+                    let vz0 = vz.max(lo[2]);
+                    let vz1 = (vz + scale).min(hi[2]);
+                    for by in y0..y1 {
+                        let vy = base[1] + by * scale;
+                        let vy0 = vy.max(lo[1]);
+                        let vy1 = (vy + scale).min(hi[1]);
+                        for bx in x0..x1 {
+                            if !brick.get([bx as u32, by as u32, bz as u32]) {
+                                continue;
+                            }
+                            let vx = base[0] + bx * scale;
+                            if has_finer_at([vx, vy, vz]) {
+                                continue;
+                            }
+                            let vx0 = vx.max(lo[0]);
+                            let vx1 = (vx + scale).min(hi[0]);
+                            if vx0 < vx1 && vy0 < vy1 && vz0 < vz1 {
+                                mark_shadow_block_box(grid, block_shift, [vx0, vy0, vz0], [vx1, vy1, vz1]);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Fills `grid` directly for `block_box` using a cached [`ShadowSpatialIndex`] inside `occ`.
+fn fill_shadow_block_grid_from_occupancy(
+    occ: &ShadowOccupancy,
+    block_shift: u32,
+    block_box: crate::light_volume::Box3,
+    grid: &mut cav_sim::world::light::shadow::BlockGrid,
+) {
+    fill_shadow_block_grid_with_index(
+        &occ.chunks,
+        &occ.bricks,
+        Some(occ.spatial()),
+        block_shift,
+        block_box,
+        grid,
+    );
+}
+
 /// Fills `grid` directly for `block_box` (block coordinates at `block_shift`) strictly from
 /// already-resident `L0` chunks and coarse `Brick` bitgrids without allocating an intermediate
 /// voxel coordinate list.
+#[cfg(test)]
 fn fill_shadow_block_grid_from_maps(
     chunks: &ChunkMap,
     bricks: &BrickMap,
+    block_shift: u32,
+    block_box: crate::light_volume::Box3,
+    grid: &mut cav_sim::world::light::shadow::BlockGrid,
+) {
+    fill_shadow_block_grid_with_index(chunks, bricks, None, block_shift, block_box, grid);
+}
+
+fn fill_shadow_block_grid_with_index(
+    chunks: &ChunkMap,
+    bricks: &BrickMap,
+    spatial: Option<&ShadowSpatialIndex>,
     block_shift: u32,
     block_box: crate::light_volume::Box3,
     grid: &mut cav_sim::world::light::shadow::BlockGrid,
@@ -5756,109 +6003,115 @@ fn fill_shadow_block_grid_from_maps(
     }
     let k_lo = lo.map(|c| c.div_euclid(32));
     let k_hi = hi.map(|c| (c - 1).div_euclid(32));
-    let start_key = ChunkKey::new(k_lo[0], k_lo[1], k_lo[2]);
-    let end_key = ChunkKey::new(k_hi[0], k_hi[1], k_hi[2]);
-    for (&key, cells) in chunks.range(start_key..=end_key) {
-        if key.y < k_lo[1] || key.y > k_hi[1] || key.z < k_lo[2] || key.z > k_hi[2] {
-            continue;
+    if let Some(sp) = spatial {
+        let xy_area = (k_hi[0] - k_lo[0] + 1).saturating_mul(k_hi[1] - k_lo[1] + 1);
+        if xy_area >= 0 && (xy_area as usize) <= chunks.len() {
+            for cx in k_lo[0]..=k_hi[0] {
+                for cy in k_lo[1]..=k_hi[1] {
+                    if let Some(col) = sp.chunk_xy.get(&(cx, cy)) {
+                        for (key, cells) in col {
+                            if key.z >= k_lo[2] && key.z <= k_hi[2] {
+                                stamp_chunk_leaves_into_block_grid(grid, block_shift, lo, hi, *key, cells);
+                            }
+                        }
+                    }
+                }
+            }
+        } else {
+            for (&key, cells) in chunks
+                .range(ChunkKey::new(k_lo[0], k_lo[1], k_lo[2])..=ChunkKey::new(k_hi[0], k_hi[1], k_hi[2]))
+            {
+                if key.y < k_lo[1] || key.y > k_hi[1] || key.z < k_lo[2] || key.z > k_hi[2] {
+                    continue;
+                }
+                stamp_chunk_leaves_into_block_grid(grid, block_shift, lo, hi, key, cells);
+            }
         }
-        let base = [key.x * 32, key.y * 32, key.z * 32];
-        let l_lo = [0, 1, 2].map(|a| (lo[a] - base[a]).clamp(0, 32));
-        let l_hi = [0, 1, 2].map(|a| (hi[a] - base[a]).clamp(0, 32));
-        for leaf in &cells.leaves {
-            if leaf.count == 0 {
+    } else {
+        let start_key = ChunkKey::new(k_lo[0], k_lo[1], k_lo[2]);
+        let end_key = ChunkKey::new(k_hi[0], k_hi[1], k_hi[2]);
+        for (&key, cells) in chunks.range(start_key..=end_key) {
+            if key.y < k_lo[1] || key.y > k_hi[1] || key.z < k_lo[2] || key.z > k_hi[2] {
                 continue;
             }
-            let [lx, ly, lz] = cav_core::voxel::morton::decode(leaf.key);
-            let s = 1i64 << leaf.level;
-            let x0 = i64::from(lx).max(l_lo[0]);
-            let x1 = (i64::from(lx) + s).min(l_hi[0]);
-            let y0 = i64::from(ly).max(l_lo[1]);
-            let y1 = (i64::from(ly) + s).min(l_hi[1]);
-            let z0 = i64::from(lz).max(l_lo[2]);
-            let z1 = (i64::from(lz) + s).min(l_hi[2]);
-            if x0 >= x1 || y0 >= y1 || z0 >= z1 {
-                continue;
-            }
-            mark_shadow_block_box(
-                grid,
-                block_shift,
-                [base[0] + x0, base[1] + y0, base[2] + z0],
-                [base[0] + x1, base[1] + y1, base[2] + z1],
-            );
+            stamp_chunk_leaves_into_block_grid(grid, block_shift, lo, hi, key, cells);
         }
     }
     if bricks.is_empty() {
         return;
     }
-    let max_level = bricks.keys().next_back().map_or(0, |&(l, _)| l);
-    for level in 1u8..=max_level {
-        let scale = 1i64 << level;
-        let bspan = 32 * scale;
-        let b_lo = lo.map(|c| c.div_euclid(bspan));
-        let b_hi = hi.map(|c| (c - 1).div_euclid(bspan));
-        for (&(_, key), brick) in bricks.range(
-            (level, ChunkKey::new(b_lo[0], b_lo[1], b_lo[2]))
-                ..=(level, ChunkKey::new(b_hi[0], b_hi[1], b_hi[2])),
-        ) {
-            if brick.mask == 0 || key.y < b_lo[1] || key.y > b_hi[1] || key.z < b_lo[2] || key.z > b_hi[2] {
+    if let Some(sp) = spatial {
+        for level in 1u8..=sp.max_brick_level {
+            let by_xy = &sp.brick_xy_by_level[usize::from(level)];
+            if by_xy.is_empty() {
                 continue;
             }
-            let base = [key.x * bspan, key.y * bspan, key.z * bspan];
-            let c_lo = [0, 1, 2].map(|a| (lo[a] - base[a]).div_euclid(scale).clamp(0, 32));
-            let c_hi = [0, 1, 2].map(|a| ((hi[a] - base[a] - 1).div_euclid(scale) + 1).clamp(0, 32));
-            for sz in 0..4i64 {
-                let z0 = (sz * 8).max(c_lo[2]);
-                let z1 = ((sz + 1) * 8).min(c_hi[2]);
-                if z0 >= z1 {
-                    continue;
-                }
-                for sy in 0..4i64 {
-                    let y0 = (sy * 8).max(c_lo[1]);
-                    let y1 = ((sy + 1) * 8).min(c_hi[1]);
-                    if y0 >= y1 {
-                        continue;
-                    }
-                    for sx in 0..4i64 {
-                        if (brick.mask >> (sx + 4 * sy + 16 * sz)) & 1 == 0 {
-                            continue;
-                        }
-                        let x0 = (sx * 8).max(c_lo[0]);
-                        let x1 = ((sx + 1) * 8).min(c_hi[0]);
-                        if x0 >= x1 {
-                            continue;
-                        }
-                        for bz in z0..z1 {
-                            let vz = base[2] + bz * scale;
-                            let vz0 = vz.max(lo[2]);
-                            let vz1 = (vz + scale).min(hi[2]);
-                            for by in y0..y1 {
-                                let vy = base[1] + by * scale;
-                                let vy0 = vy.max(lo[1]);
-                                let vy1 = (vy + scale).min(hi[1]);
-                                for bx in x0..x1 {
-                                    if !brick.get([bx as u32, by as u32, bz as u32]) {
-                                        continue;
-                                    }
-                                    let vx = base[0] + bx * scale;
-                                    if has_finer_resident(chunks, bricks, level, [vx, vy, vz]) {
-                                        continue;
-                                    }
-                                    let vx0 = vx.max(lo[0]);
-                                    let vx1 = (vx + scale).min(hi[0]);
-                                    if vx0 < vx1 && vy0 < vy1 && vz0 < vz1 {
-                                        mark_shadow_block_box(
-                                            grid,
-                                            block_shift,
-                                            [vx0, vy0, vz0],
-                                            [vx1, vy1, vz1],
-                                        );
-                                    }
+            let scale = 1i64 << level;
+            let bspan = 32 * scale;
+            let b_lo = lo.map(|c| c.div_euclid(bspan));
+            let b_hi = hi.map(|c| (c - 1).div_euclid(bspan));
+            let xy_area = (b_hi[0] - b_lo[0] + 1).saturating_mul(b_hi[1] - b_lo[1] + 1);
+            if xy_area >= 0 && (xy_area as usize) <= sp.brick_sets[usize::from(level)].len() {
+                for bx in b_lo[0]..=b_hi[0] {
+                    for by in b_lo[1]..=b_hi[1] {
+                        if let Some(col) = by_xy.get(&(bx, by)) {
+                            for (key, brick) in col {
+                                if brick.mask == 0 || key.z < b_lo[2] || key.z > b_hi[2] {
+                                    continue;
                                 }
+                                let check_finer = sp.has_finer.contains(&(level, *key));
+                                stamp_brick_into_block_grid(
+                                    grid,
+                                    block_shift,
+                                    lo,
+                                    hi,
+                                    level,
+                                    *key,
+                                    brick,
+                                    &|p| check_finer && has_finer_resident_spatial(sp, level, p),
+                                );
                             }
                         }
                     }
                 }
+            } else {
+                for (&(_, key), brick) in bricks.range(
+                    (level, ChunkKey::new(b_lo[0], b_lo[1], b_lo[2]))
+                        ..=(level, ChunkKey::new(b_hi[0], b_hi[1], b_hi[2])),
+                ) {
+                    if brick.mask == 0
+                        || key.y < b_lo[1]
+                        || key.y > b_hi[1]
+                        || key.z < b_lo[2]
+                        || key.z > b_hi[2]
+                    {
+                        continue;
+                    }
+                    let check_finer = sp.has_finer.contains(&(level, key));
+                    stamp_brick_into_block_grid(grid, block_shift, lo, hi, level, key, brick, &|p| {
+                        check_finer && has_finer_resident_spatial(sp, level, p)
+                    });
+                }
+            }
+        }
+    } else {
+        let max_level = bricks.keys().next_back().map_or(0, |&(l, _)| l);
+        for level in 1u8..=max_level {
+            let scale = 1i64 << level;
+            let bspan = 32 * scale;
+            let b_lo = lo.map(|c| c.div_euclid(bspan));
+            let b_hi = hi.map(|c| (c - 1).div_euclid(bspan));
+            for (&(_, key), brick) in bricks.range(
+                (level, ChunkKey::new(b_lo[0], b_lo[1], b_lo[2]))
+                    ..=(level, ChunkKey::new(b_hi[0], b_hi[1], b_hi[2])),
+            ) {
+                if brick.mask == 0 || key.y < b_lo[1] || key.y > b_hi[1] || key.z < b_lo[2] || key.z > b_hi[2]
+                {
+                    continue;
+                }
+                stamp_brick_into_block_grid(grid, block_shift, lo, hi, level, key, brick, &|p| {
+                    has_finer_resident(chunks, bricks, level, p)
+                });
             }
         }
     }
@@ -6713,7 +6966,7 @@ impl WorldGpu {
     /// What identifies a frame's meshing at a cap: the chunks to mesh and what is in use.
     fn fingerprint(&self, todo: &[(bool, f64, ChunkKey, &Arc<ChunkCells>)]) -> u64 {
         use std::hash::{Hash, Hasher};
-        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        let mut hasher = KeyHasher::default();
         let mut entries: Vec<(ChunkKey, bool, usize)> =
             todo.iter().map(|(stale, _, key, cells)| (*key, *stale, Arc::as_ptr(cells) as usize)).collect();
         entries.sort_unstable();
@@ -7150,10 +7403,8 @@ impl WorldGpu {
                 let now_print = occupancy_fingerprint(&frame.chunks, &frame.bricks);
                 let mut vol = crate::light_flood::FloodLightVolume::new(gpu, grid.pitch);
                 vol.add_only_control = self.add_only_flood_control;
-                let snap = Arc::new(ShadowOccupancy {
-                    chunks: Arc::clone(&frame.chunks),
-                    bricks: Arc::clone(&frame.bricks),
-                });
+                let snap =
+                    Arc::new(ShadowOccupancy::new(Arc::clone(&frame.chunks), Arc::clone(&frame.bricks)));
                 vol.update_from_chunks(gpu, target_rel, &snap.chunks, &frame.glow, None);
                 self.auto_flood = Some((
                     frame.world,
@@ -7185,10 +7436,8 @@ impl WorldGpu {
                     None
                 };
                 if occ_changed || glow_changed {
-                    active.occ = Arc::new(ShadowOccupancy {
-                        chunks: Arc::clone(&frame.chunks),
-                        bricks: Arc::clone(&frame.bricks),
-                    });
+                    active.occ =
+                        Arc::new(ShadowOccupancy::new(Arc::clone(&frame.chunks), Arc::clone(&frame.bricks)));
                     active.occ_print = now_print;
                     active.glow_print = glow_print;
                 }
@@ -7312,13 +7561,7 @@ impl WorldGpu {
                 Box::new(move |block_shift, block_box, grid| {
                     let snap =
                         Arc::clone(&source_occ.read().unwrap_or_else(std::sync::PoisonError::into_inner));
-                    fill_shadow_block_grid_from_maps(
-                        &snap.chunks,
-                        &snap.bricks,
-                        block_shift,
-                        block_box,
-                        grid,
-                    );
+                    fill_shadow_block_grid_from_occupancy(&snap, block_shift, block_box, grid);
                 });
             vol.set_shadows_direct(Some(direct_source));
             self.auto_light = Some((
@@ -7926,6 +8169,9 @@ impl WorldGpu {
                 last_prepare: seq,
                 swap_log: None,
                 last_reported: None,
+                drawn_epoch: 0,
+                l0_todo_empty: None,
+                step_cache: None,
             });
             entry.handover.set_options(handover_options);
             entry.ready = handover_in.gpu_ready.downgrade();
@@ -7974,37 +8220,6 @@ impl WorldGpu {
             self.handover_evict_dirty = false;
         }
 
-        scratch.candidate_l0.clear();
-        for &(l, k) in handover_in.wanted.iter().chain(&handover_in.needed).chain(&handover_in.initial) {
-            if l == 0 {
-                scratch.candidate_l0.insert(k);
-            }
-        }
-        if let Some(pane_entry) = self.handovers.get(&stream_id) {
-            for (l, k) in pane_entry.handover.drawn_iter() {
-                if l == 0 && frame.chunks.contains_key(&k) {
-                    scratch.candidate_l0.insert(k);
-                }
-            }
-        }
-        let mut near: Vec<(ChunkKey, &Arc<ChunkCells>)> = Vec::with_capacity(scratch.candidate_l0.len());
-        scratch.near_keys.clear();
-        if scratch.candidate_l0.len().saturating_mul(8) < frame.chunks.len() {
-            for &k in &scratch.candidate_l0 {
-                if let Some(c) = frame.chunks.get(&k) {
-                    near.push((k, c));
-                    scratch.near_keys.insert(k);
-                }
-            }
-        } else {
-            for (k, c) in frame.chunks.iter() {
-                if scratch.candidate_l0.contains(k) {
-                    near.push((*k, c));
-                    scratch.near_keys.insert(*k);
-                }
-            }
-        }
-
         let eye = camera.origin + camera.eye;
         let buried_drawn = self.buried_faces_drawn;
         let cull_undrawn = self.cull_against_undrawn_resident;
@@ -8015,56 +8230,40 @@ impl WorldGpu {
         let off_frame = self.background && !effective_complete && self.meshes_a_frame.is_none();
         let mut uploaded_bytes: u64 = 0;
         let arena_room = MAX_WORLD_QUADS as u32;
+        let flags = u16::from(accept_stale)
+            | (u16::from(buried_drawn) << 1)
+            | (u16::from(cull_undrawn) << 2)
+            | (u16::from(effective_complete) << 3)
+            | (u16::from(want_ao) << 4)
+            | (u16::from(use_cell_ref) << 5)
+            | (u16::from(per_chunk) << 6)
+            | (u16::from(self.disable_coarse_stitches) << 7)
+            | (u16::from(self.disable_finer_skirts) << 8)
+            | (u16::from(self.smear_coarse_subblock_materials) << 9)
+            | (u16::from(self.ao_diagonal_unflipped) << 10);
 
-        scratch.drawn_l0_before.clear();
-        if let Some(p) = self.handovers.get(&stream_id) {
-            for &k in self.meshes.keys().chain(self.empty.keys()) {
-                if p.handover.contains((0, k)) {
-                    scratch.drawn_l0_before.insert(k);
-                }
-            }
-        }
-        let initial_occluders =
-            if effective_complete || accept_stale { &scratch.near_keys } else { &scratch.drawn_l0_before };
-        let mut todo = self.to_mesh(&near, initial_occluders, frame, eye);
-        let fingerprint = self.fingerprint(&todo);
-        match &self.full {
-            Some((at, notes)) if *at == fingerprint => {
-                self.notes.extend(notes.iter().cloned());
-                todo.clear();
-            }
-            _ => self.full = None,
-        }
+        let l0_skip = frame.revision != 0
+            && self.full.is_none()
+            && self.sent_near.is_empty()
+            && self.mesher.as_ref().is_none_or(|m| m.in_flight.iter().all(|k| k.0 != 0))
+            && self
+                .handovers
+                .get(&stream_id)
+                .and_then(|p| p.l0_todo_empty.as_ref().map(|c| (c, p.drawn_epoch)))
+                .is_some_and(|(c, ep)| {
+                    c.world == frame.world
+                        && c.revision == frame.revision
+                        && c.seal_epoch == self.seal_cache_epoch
+                        && c.handover_drawn_epoch == ep
+                        && c.sway_rules_hash == self.sway_rules_hash
+                        && c.flags == flags
+                        && c.effective_complete == effective_complete
+                        && c.wanted == handover_in.wanted
+                        && c.needed == handover_in.needed
+                        && c.initial == handover_in.initial
+                });
 
-        let neighbours_of_with = |occluders: &HashSet<ChunkKey>,
-                                  key: ChunkKey|
-         -> [Option<Arc<ChunkCells>>; 6] {
-            if buried_drawn {
-                return std::array::from_fn(|_| None);
-            }
-            std::array::from_fn(|face| {
-                let d = AROUND[face];
-                let nb =
-                    ChunkKey::new(key.x + i64::from(d[0]), key.y + i64::from(d[1]), key.z + i64::from(d[2]));
-                if !cull_undrawn && !occluders.contains(&nb) {
-                    return None;
-                }
-                frame.chunks.get(&nb).cloned()
-            })
-        };
-        let sway_kinds = Arc::clone(&self.sway_kinds);
-        let mesh_of_with = |occluders: &HashSet<ChunkKey>, key: ChunkKey, cells: &ChunkCells| {
-            cav_prof::span!(L2, "chunk.mesh");
-            let around = neighbours_of_with(occluders, key);
-            mesh_chunk_for_world(
-                cells,
-                around.each_ref().map(Option::as_deref),
-                want_ao,
-                use_cell_ref,
-                &sway_kinds,
-            )
-        };
-
+        let mut near: Vec<(ChunkKey, &Arc<ChunkCells>)> = Vec::new();
         let make_buffers = |mesh: &mut Mesh, slot: u32| {
             for quad in mesh.vertices.as_chunks_mut::<4>().0 {
                 set_corner_bits(quad);
@@ -8092,230 +8291,200 @@ impl WorldGpu {
             )
         };
         let glow_mask = glow_mask_of(&frame.glow);
+        let sway_kinds = Arc::clone(&self.sway_kinds);
 
         let meshing = web_time::Instant::now();
         let mut skipped = 0usize;
-        if off_frame {
-            let threads = cav_sim::read::threads().max(1);
-            let mut ready: Vec<ReadyChunk> = Vec::new();
-            scratch.near_ptr.clear();
-            scratch.near_ptr.extend(near.iter().map(|(k, c)| (*k, Arc::as_ptr(*c) as usize)));
-            let near_flags_of = |k: ChunkKey| -> [bool; 6] {
-                AROUND.map(|d| {
-                    scratch.near_keys.contains(&ChunkKey::new(
-                        k.x + i64::from(d[0]),
-                        k.y + i64::from(d[1]),
-                        k.z + i64::from(d[2]),
-                    ))
-                })
-            };
-            let mut ready_now = ready_l0_keys(&near, &self.meshes, &self.empty);
-            self.refused_meshes
-                .retain(|k, c| scratch.near_ptr.get(k).is_some_and(|&p| p == Arc::as_ptr(c) as usize));
-            scratch.refused_notes.clear();
-            {
-                let events = {
-                    let mesher = self.mesher.get_or_insert_with(|| mesher::Mesher::new(threads));
-                    mesher.done()
-                };
+        if l0_skip {
+            if off_frame && self.mesher.as_ref().is_some_and(|m| !m.in_flight.is_empty()) {
+                let events = self.mesher.as_mut().expect("checked above").done();
+                scratch.refused_notes.clear();
                 for event in events {
                     match event {
-                        DoneEvent::Ready { item: (0, key), cells, around: then, data } => {
-                            let was_near = self.sent_near.remove(&key);
-                            if accept_stale {
-                                ready_now.insert(key);
-                                ready.push((key, cells, then, data));
-                                continue;
-                            }
-                            if was_near.is_none() {
-                                continue;
-                            }
-                            if scratch.near_ptr.get(&key).is_some_and(|&p| p == Arc::as_ptr(&cells) as usize)
-                            {
-                                ready_now.insert(key);
-                                ready.push((key, cells, then, data));
-                            }
-                        }
+                        DoneEvent::Ready { item: (0, _), .. } | DoneEvent::Refused { item: (0, _), .. } => {}
                         DoneEvent::Ready { item: (lvl, key), around: then, data, .. } => {
                             self.handle_brick_ready((lvl, key), then, data);
-                        }
-                        DoneEvent::Refused { item: (0, key), cells, why } => {
-                            self.sent_near.remove(&key);
-                            if !self.refused_meshes.get(&key).is_some_and(|c| Arc::ptr_eq(c, &cells)) {
-                                self.refused_meshes.insert(key, cells);
-                                scratch.refused_notes.push(why);
-                            }
                         }
                         DoneEvent::Refused { item: (lvl, key), why, .. } => {
                             self.handle_brick_refused((lvl, key), why, &mut scratch.refused_notes);
                         }
                     }
                 }
-                let mesher = self.mesher.get_or_insert_with(|| mesher::Mesher::new(threads));
-                if !accept_stale && !self.sent_near.is_empty() {
-                    scratch.stale_sent.clear();
-                    scratch
-                        .stale_sent
-                        .extend(self.sent_near.keys().copied().filter(|k| !scratch.near_ptr.contains_key(k)));
-                    for &k in &scratch.stale_sent {
-                        self.sent_near.remove(&k);
-                        mesher.cancel_stale((0, k), None);
+                for why in scratch.refused_notes.drain(..) {
+                    if !self.notes.contains(&why) {
+                        self.notes.push(why);
                     }
                 }
             }
-            for why in scratch.refused_notes.drain(..) {
-                if !self.notes.contains(&why) {
-                    self.notes.push(why);
-                }
-            }
-            scratch.taken.clear();
-            scratch.taken.extend(ready.iter().map(|r| r.0));
-            if !ready.is_empty() {
-                let verts: u64 = ready.iter().map(|r| r.3.vertex_count() as u64).sum();
-                cav_prof::count!(work, "mesh.chunks_meshed", ready.len() as u64);
-                cav_prof::count!(work, "mesh.vertices", verts);
-                self.meshed += ready.len() as u64;
-                for (key, cells, now, data) in ready {
-                    let sway_hash = sway_hash_for_palette(&cells.palette, &sway_kinds);
-                    uploaded_bytes += self.upload_l0_mesh(
-                        gpu,
-                        arena,
-                        arena_room,
-                        &make_buffers,
-                        key,
-                        &cells,
-                        now,
-                        data,
-                        sway_hash,
-                        &glow_mask,
-                    );
-                }
-            }
-            let mesher = self.mesher.get_or_insert_with(|| mesher::Mesher::new(threads));
-            if self.full.is_none() && !todo.is_empty() {
-                let in_flight_cap = mesher::IN_FLIGHT_PER_THREAD * mesher.workers();
-                let mut will_send: Vec<(ChunkKey, &Arc<ChunkCells>)> = Vec::new();
-                for (_, _, key, cells) in &todo {
-                    if scratch.taken.contains(key)
-                        || mesher.in_flight.contains(&(0, *key))
-                        || self.refused_meshes.get(key).is_some_and(|c| Arc::ptr_eq(c, cells))
-                    {
-                        continue;
-                    }
-                    if mesher.in_flight.len() + will_send.len() >= in_flight_cap {
-                        break;
-                    }
-                    will_send.push((*key, *cells));
-                }
-                if !will_send.is_empty() {
-                    let mut wave_occluders = ready_now;
-                    wave_occluders.extend(will_send.iter().map(|(k, _)| *k));
-                    for (key, cells) in will_send {
-                        let now = around_l0(frame, &wave_occluders, key, buried_drawn, cull_undrawn);
-                        let neighbours = neighbours_of_with(&wave_occluders, key);
-                        let need_rigid = !use_cell_ref && palette_has_sway(&cells.palette, &sway_kinds);
-                        let skirts = std::array::from_fn(|face| {
-                            mesh_wire::NeighbourSkirt::from_cells(
-                                neighbours[face].as_deref(),
-                                face,
-                                &sway_kinds,
-                                need_rigid,
-                            )
-                        });
-                        self.sent_near.insert(key, near_flags_of(key));
-                        mesher.send(
-                            (0, key),
-                            Arc::clone(cells),
-                            skirts,
-                            now,
-                            want_ao,
-                            use_cell_ref,
-                            !per_chunk,
-                            Arc::clone(&sway_kinds),
-                            cav_prof::context(),
-                        );
-                    }
-                }
-            }
-            let l0_in_flight = mesher.in_flight.iter().filter(|k| k.0 == 0).count();
-            skipped = todo
-                .iter()
-                .filter(|t| {
-                    !scratch.taken.contains(&t.2)
-                        && !self.refused_meshes.get(&t.2).is_some_and(|c| Arc::ptr_eq(c, t.3))
-                })
-                .count()
-                + l0_in_flight;
         } else {
-            if !effective_complete && todo.len() > most {
-                skipped = todo.len() - most;
-                todo.truncate(most);
-            }
-            let mut processed = 0usize;
-            if !todo.is_empty() {
-                let threads = cav_sim::read::threads().max(1);
-                scratch.batch_occluders.clear();
-                if effective_complete || accept_stale {
-                    scratch.batch_occluders.extend(scratch.near_keys.iter().copied());
-                } else {
-                    scratch.batch_occluders.extend(scratch.drawn_l0_before.iter().copied());
+            scratch.candidate_l0.clear();
+            for &(l, k) in handover_in.wanted.iter().chain(&handover_in.needed).chain(&handover_in.initial) {
+                if l == 0 {
+                    scratch.candidate_l0.insert(k);
                 }
-                let chunk_batch = if threads == 1 && !effective_complete && self.meshes_a_frame.is_none() {
-                    2
-                } else {
-                    threads * 8
-                };
-                for part in todo.chunks(chunk_batch) {
-                    let late = self.meshes_a_frame.is_none()
-                        && meshing.elapsed().as_secs_f64() * 1e3 > MESH_MILLISECONDS;
-                    if !effective_complete && processed > 0 && late {
-                        break;
+            }
+            if let Some(pane_entry) = self.handovers.get(&stream_id) {
+                for (l, k) in pane_entry.handover.drawn_iter() {
+                    if l == 0 && frame.chunks.contains_key(&k) {
+                        scratch.candidate_l0.insert(k);
                     }
-                    if !effective_complete && !accept_stale {
-                        scratch.batch_occluders.extend(part.iter().map(|t| t.2));
+                }
+            }
+            near.reserve(scratch.candidate_l0.len());
+            scratch.near_keys.clear();
+            if scratch.candidate_l0.len().saturating_mul(8) < frame.chunks.len() {
+                for &k in &scratch.candidate_l0 {
+                    if let Some(c) = frame.chunks.get(&k) {
+                        near.push((k, c));
+                        scratch.near_keys.insert(k);
                     }
-                    let occ_ref = &scratch.batch_occluders;
-                    let part_meshes: Vec<(Mesh, Vec<u8>)> = {
-                        let n_threads = threads.min(part.len()).max(1);
-                        if n_threads == 1 {
-                            part.iter().map(|(_, _, key, cells)| mesh_of_with(occ_ref, *key, cells)).collect()
-                        } else {
-                            let per = part.len().div_ceil(n_threads);
-                            let prof_ctx = cav_prof::context();
-                            std::thread::scope(|scope| {
-                                let handles: Vec<_> = part
-                                    .chunks(per)
-                                    .map(|share| {
-                                        let mesh_of_with = &mesh_of_with;
-                                        scope.spawn(move || {
-                                            let _adopted = cav_prof::adopt(prof_ctx);
-                                            share
-                                                .iter()
-                                                .map(|(_, _, key, cells)| mesh_of_with(occ_ref, *key, cells))
-                                                .collect::<Vec<_>>()
-                                        })
-                                    })
-                                    .collect();
-                                handles.into_iter().flat_map(|h| h.join().unwrap_or_default()).collect()
-                            })
+                }
+            } else {
+                for (k, c) in frame.chunks.iter() {
+                    if scratch.candidate_l0.contains(k) {
+                        near.push((*k, c));
+                        scratch.near_keys.insert(*k);
+                    }
+                }
+            }
+
+            scratch.drawn_l0_before.clear();
+            if let Some(p) = self.handovers.get(&stream_id) {
+                for &k in self.meshes.keys().chain(self.empty.keys()) {
+                    if p.handover.contains((0, k)) {
+                        scratch.drawn_l0_before.insert(k);
+                    }
+                }
+            }
+            let initial_occluders = if effective_complete || accept_stale {
+                &scratch.near_keys
+            } else {
+                &scratch.drawn_l0_before
+            };
+            let mut todo = self.to_mesh(&near, initial_occluders, frame, eye);
+            let fingerprint = self.fingerprint(&todo);
+            match &self.full {
+                Some((at, notes)) if *at == fingerprint => {
+                    self.notes.extend(notes.iter().cloned());
+                    todo.clear();
+                }
+                _ => self.full = None,
+            }
+
+            let neighbours_of_with =
+                |occluders: &HashSet<ChunkKey>, key: ChunkKey| -> [Option<Arc<ChunkCells>>; 6] {
+                    if buried_drawn {
+                        return std::array::from_fn(|_| None);
+                    }
+                    std::array::from_fn(|face| {
+                        let d = AROUND[face];
+                        let nb = ChunkKey::new(
+                            key.x + i64::from(d[0]),
+                            key.y + i64::from(d[1]),
+                            key.z + i64::from(d[2]),
+                        );
+                        if !cull_undrawn && !occluders.contains(&nb) {
+                            return None;
                         }
+                        frame.chunks.get(&nb).cloned()
+                    })
+                };
+            let mesh_of_with = |occluders: &HashSet<ChunkKey>, key: ChunkKey, cells: &ChunkCells| {
+                cav_prof::span!(L2, "chunk.mesh");
+                let around = neighbours_of_with(occluders, key);
+                mesh_chunk_for_world(
+                    cells,
+                    around.each_ref().map(Option::as_deref),
+                    want_ao,
+                    use_cell_ref,
+                    &sway_kinds,
+                )
+            };
+
+            if off_frame {
+                let threads = cav_sim::read::threads().max(1);
+                let mut ready: Vec<ReadyChunk> = Vec::new();
+                scratch.near_ptr.clear();
+                scratch.near_ptr.extend(near.iter().map(|(k, c)| (*k, Arc::as_ptr(*c) as usize)));
+                let near_flags_of = |k: ChunkKey| -> [bool; 6] {
+                    AROUND.map(|d| {
+                        scratch.near_keys.contains(&ChunkKey::new(
+                            k.x + i64::from(d[0]),
+                            k.y + i64::from(d[1]),
+                            k.z + i64::from(d[2]),
+                        ))
+                    })
+                };
+                let mut ready_now = ready_l0_keys(&near, &self.meshes, &self.empty);
+                self.refused_meshes
+                    .retain(|k, c| scratch.near_ptr.get(k).is_some_and(|&p| p == Arc::as_ptr(c) as usize));
+                scratch.refused_notes.clear();
+                {
+                    let events = {
+                        let mesher = self.mesher.get_or_insert_with(|| mesher::Mesher::new(threads));
+                        mesher.done()
                     };
-                    let mut part_verts = 0u64;
-                    let mut part_ready: Vec<ReadyChunk> = Vec::with_capacity(part.len());
-                    for ((_, _, key, cells), (mesh, sway_bytes)) in part.iter().zip(part_meshes) {
-                        part_verts += mesh.vertices.len() as u64;
-                        let now = around_l0(frame, occ_ref, *key, buried_drawn, cull_undrawn);
-                        part_ready.push((
-                            *key,
-                            Arc::clone(cells),
-                            now,
-                            ChunkMeshData::Mesh { mesh, sway_bytes },
-                        ));
+                    for event in events {
+                        match event {
+                            DoneEvent::Ready { item: (0, key), cells, around: then, data } => {
+                                let was_near = self.sent_near.remove(&key);
+                                if accept_stale {
+                                    ready_now.insert(key);
+                                    ready.push((key, cells, then, data));
+                                    continue;
+                                }
+                                if was_near.is_none() {
+                                    continue;
+                                }
+                                if scratch
+                                    .near_ptr
+                                    .get(&key)
+                                    .is_some_and(|&p| p == Arc::as_ptr(&cells) as usize)
+                                {
+                                    ready_now.insert(key);
+                                    ready.push((key, cells, then, data));
+                                }
+                            }
+                            DoneEvent::Ready { item: (lvl, key), around: then, data, .. } => {
+                                self.handle_brick_ready((lvl, key), then, data);
+                            }
+                            DoneEvent::Refused { item: (0, key), cells, why } => {
+                                self.sent_near.remove(&key);
+                                if !self.refused_meshes.get(&key).is_some_and(|c| Arc::ptr_eq(c, &cells)) {
+                                    self.refused_meshes.insert(key, cells);
+                                    scratch.refused_notes.push(why);
+                                }
+                            }
+                            DoneEvent::Refused { item: (lvl, key), why, .. } => {
+                                self.handle_brick_refused((lvl, key), why, &mut scratch.refused_notes);
+                            }
+                        }
                     }
-                    cav_prof::count!(work, "mesh.chunks_meshed", part_ready.len() as u64);
-                    cav_prof::count!(work, "mesh.vertices", part_verts);
-                    self.meshed += part_ready.len() as u64;
-                    for (key, cells, now, data) in part_ready {
+                    let mesher = self.mesher.get_or_insert_with(|| mesher::Mesher::new(threads));
+                    if !accept_stale && !self.sent_near.is_empty() {
+                        scratch.stale_sent.clear();
+                        scratch.stale_sent.extend(
+                            self.sent_near.keys().copied().filter(|k| !scratch.near_ptr.contains_key(k)),
+                        );
+                        for &k in &scratch.stale_sent {
+                            self.sent_near.remove(&k);
+                            mesher.cancel_stale((0, k), None);
+                        }
+                    }
+                }
+                for why in scratch.refused_notes.drain(..) {
+                    if !self.notes.contains(&why) {
+                        self.notes.push(why);
+                    }
+                }
+                scratch.taken.clear();
+                scratch.taken.extend(ready.iter().map(|r| r.0));
+                if !ready.is_empty() {
+                    let verts: u64 = ready.iter().map(|r| r.3.vertex_count() as u64).sum();
+                    cav_prof::count!(work, "mesh.chunks_meshed", ready.len() as u64);
+                    cav_prof::count!(work, "mesh.vertices", verts);
+                    self.meshed += ready.len() as u64;
+                    for (key, cells, now, data) in ready {
                         let sway_hash = sway_hash_for_palette(&cells.palette, &sway_kinds);
                         uploaded_bytes += self.upload_l0_mesh(
                             gpu,
@@ -8330,217 +8499,444 @@ impl WorldGpu {
                             &glow_mask,
                         );
                     }
-                    processed += part.len();
-                    if self.full.is_some() {
-                        break;
+                }
+                let mesher = self.mesher.get_or_insert_with(|| mesher::Mesher::new(threads));
+                if self.full.is_none() && !todo.is_empty() {
+                    let in_flight_cap = mesher::IN_FLIGHT_PER_THREAD * mesher.workers();
+                    let mut will_send: Vec<(ChunkKey, &Arc<ChunkCells>)> = Vec::new();
+                    for (_, _, key, cells) in &todo {
+                        if scratch.taken.contains(key)
+                            || mesher.in_flight.contains(&(0, *key))
+                            || self.refused_meshes.get(key).is_some_and(|c| Arc::ptr_eq(c, cells))
+                        {
+                            continue;
+                        }
+                        if mesher.in_flight.len() + will_send.len() >= in_flight_cap {
+                            break;
+                        }
+                        will_send.push((*key, *cells));
+                    }
+                    if !will_send.is_empty() {
+                        let mut wave_occluders = ready_now;
+                        wave_occluders.extend(will_send.iter().map(|(k, _)| *k));
+                        for (key, cells) in will_send {
+                            let now = around_l0(frame, &wave_occluders, key, buried_drawn, cull_undrawn);
+                            let neighbours = neighbours_of_with(&wave_occluders, key);
+                            let need_rigid = !use_cell_ref && palette_has_sway(&cells.palette, &sway_kinds);
+                            let skirts = std::array::from_fn(|face| {
+                                mesh_wire::NeighbourSkirt::from_cells(
+                                    neighbours[face].as_deref(),
+                                    face,
+                                    &sway_kinds,
+                                    need_rigid,
+                                )
+                            });
+                            self.sent_near.insert(key, near_flags_of(key));
+                            mesher.send(
+                                (0, key),
+                                Arc::clone(cells),
+                                skirts,
+                                now,
+                                want_ao,
+                                use_cell_ref,
+                                !per_chunk,
+                                Arc::clone(&sway_kinds),
+                                cav_prof::context(),
+                            );
+                        }
                     }
                 }
+                let l0_in_flight = mesher.in_flight.iter().filter(|k| k.0 == 0).count();
+                skipped = todo
+                    .iter()
+                    .filter(|t| {
+                        !scratch.taken.contains(&t.2)
+                            && !self.refused_meshes.get(&t.2).is_some_and(|c| Arc::ptr_eq(c, t.3))
+                    })
+                    .count()
+                    + l0_in_flight;
+            } else {
+                if !effective_complete && todo.len() > most {
+                    skipped = todo.len() - most;
+                    todo.truncate(most);
+                }
+                let mut processed = 0usize;
+                if !todo.is_empty() {
+                    let threads = cav_sim::read::threads().max(1);
+                    scratch.batch_occluders.clear();
+                    if effective_complete || accept_stale {
+                        scratch.batch_occluders.extend(scratch.near_keys.iter().copied());
+                    } else {
+                        scratch.batch_occluders.extend(scratch.drawn_l0_before.iter().copied());
+                    }
+                    let chunk_batch = if threads == 1 && !effective_complete && self.meshes_a_frame.is_none()
+                    {
+                        2
+                    } else {
+                        threads * 8
+                    };
+                    for part in todo.chunks(chunk_batch) {
+                        let late = self.meshes_a_frame.is_none()
+                            && meshing.elapsed().as_secs_f64() * 1e3 > MESH_MILLISECONDS;
+                        if !effective_complete && processed > 0 && late {
+                            break;
+                        }
+                        if !effective_complete && !accept_stale {
+                            scratch.batch_occluders.extend(part.iter().map(|t| t.2));
+                        }
+                        let occ_ref = &scratch.batch_occluders;
+                        let part_meshes: Vec<(Mesh, Vec<u8>)> = {
+                            let n_threads = threads.min(part.len()).max(1);
+                            if n_threads == 1 {
+                                part.iter()
+                                    .map(|(_, _, key, cells)| mesh_of_with(occ_ref, *key, cells))
+                                    .collect()
+                            } else {
+                                let per = part.len().div_ceil(n_threads);
+                                let prof_ctx = cav_prof::context();
+                                std::thread::scope(|scope| {
+                                    let handles: Vec<_> = part
+                                        .chunks(per)
+                                        .map(|share| {
+                                            let mesh_of_with = &mesh_of_with;
+                                            scope.spawn(move || {
+                                                let _adopted = cav_prof::adopt(prof_ctx);
+                                                share
+                                                    .iter()
+                                                    .map(|(_, _, key, cells)| {
+                                                        mesh_of_with(occ_ref, *key, cells)
+                                                    })
+                                                    .collect::<Vec<_>>()
+                                            })
+                                        })
+                                        .collect();
+                                    handles.into_iter().flat_map(|h| h.join().unwrap_or_default()).collect()
+                                })
+                            }
+                        };
+                        let mut part_verts = 0u64;
+                        let mut part_ready: Vec<ReadyChunk> = Vec::with_capacity(part.len());
+                        for ((_, _, key, cells), (mesh, sway_bytes)) in part.iter().zip(part_meshes) {
+                            part_verts += mesh.vertices.len() as u64;
+                            let now = around_l0(frame, occ_ref, *key, buried_drawn, cull_undrawn);
+                            part_ready.push((
+                                *key,
+                                Arc::clone(cells),
+                                now,
+                                ChunkMeshData::Mesh { mesh, sway_bytes },
+                            ));
+                        }
+                        cav_prof::count!(work, "mesh.chunks_meshed", part_ready.len() as u64);
+                        cav_prof::count!(work, "mesh.vertices", part_verts);
+                        self.meshed += part_ready.len() as u64;
+                        for (key, cells, now, data) in part_ready {
+                            let sway_hash = sway_hash_for_palette(&cells.palette, &sway_kinds);
+                            uploaded_bytes += self.upload_l0_mesh(
+                                gpu,
+                                arena,
+                                arena_room,
+                                &make_buffers,
+                                key,
+                                &cells,
+                                now,
+                                data,
+                                sway_hash,
+                                &glow_mask,
+                            );
+                        }
+                        processed += part.len();
+                        if self.full.is_some() {
+                            break;
+                        }
+                    }
+                }
+                skipped += todo.len() - processed;
             }
-            skipped += todo.len() - processed;
+            let seal_epoch_after_l0 = self.seal_cache_epoch;
+            let cache_l0_empty = todo.is_empty()
+                && skipped == 0
+                && self.full.is_none()
+                && frame.revision != 0
+                && self.sent_near.is_empty();
+            if let Some(p) = self.handovers.get_mut(&stream_id) {
+                p.l0_todo_empty = if cache_l0_empty {
+                    Some(L0TodoEmptyCache {
+                        world: frame.world,
+                        revision: frame.revision,
+                        seal_epoch: seal_epoch_after_l0,
+                        handover_drawn_epoch: p.drawn_epoch,
+                        sway_rules_hash: self.sway_rules_hash,
+                        flags,
+                        effective_complete,
+                        wanted: handover_in.wanted.clone(),
+                        needed: handover_in.needed.clone(),
+                        initial: handover_in.initial.clone(),
+                    })
+                } else {
+                    None
+                };
+            }
         }
 
         // Reserve slots and upload all resident smooth coarse surfaces (`frame.surfaces`, `level >= 1`)
         // and any fallback cubic coarse bricks (`frame.bricks` without a `frame.surfaces` entry),
         // independent of frustum so `Handover::drawn` and `SwapLog` never depend on camera orientation.
-        scratch.far_keys.clear();
-        scratch.far_keys.extend(
-            frame
-                .surfaces
-                .keys()
-                .filter(|k| self.use_surface_for(frame, k))
-                .chain(frame.bricks.keys().filter(|k| !self.use_surface_for(frame, k)))
-                .copied()
-                .filter(|(level, _)| *level > 0),
-        );
-        scratch.far_keys.sort_by(|a, b| {
-            let da = (grid.brick_box(a.0, a.1).centre() - eye).length();
-            let db = (grid.brick_box(b.0, b.1).centre() - eye).length();
-            da.total_cmp(&db).then(a.cmp(b))
-        });
-        scratch.far_keys.dedup();
-
-        scratch.coarse_mesh_buf.vertices.clear();
-        scratch.coarse_mesh_buf.indices.clear();
-        scratch.coarse_sway_buf.clear();
+        let surface_min_level = self.effective_surface_min_level(frame);
+        let far_key = FarReadyKey {
+            world: frame.world,
+            revision: frame.revision,
+            seal_epoch: self.seal_cache_epoch,
+            sway_rules_hash: self.sway_rules_hash,
+            surface_min_level,
+            flags,
+            effective_complete,
+            meshes_a_frame: self.meshes_a_frame,
+            bricks_cap: self.caps.bricks,
+        };
         let deadline =
             (!effective_complete && self.meshes_a_frame.is_none()).then_some((meshing, MESH_MILLISECONDS));
         let mut deferred = false;
-        for &key in &scratch.far_keys {
-            if self.use_surface_for(frame, &key)
-                && let Some(surface) = frame.surfaces.get(&key)
-            {
-                if self.bricks.contains_key(&key) {
-                    self.drop_brick(key);
-                }
-                if !self.surfaces.contains_key(&key) {
+        if frame.revision == 0 || self.far_ready_key != Some(far_key) {
+            scratch.far_keys.clear();
+            scratch.far_keys.extend(
+                frame
+                    .surfaces
+                    .keys()
+                    .filter(|k| self.use_surface_for(frame, k))
+                    .chain(frame.bricks.keys().filter(|k| !self.use_surface_for(frame, k)))
+                    .copied()
+                    .filter(|(level, _)| *level > 0),
+            );
+            scratch.far_keys.sort_by(|a, b| {
+                let da = (grid.brick_box(a.0, a.1).centre() - eye).length();
+                let db = (grid.brick_box(b.0, b.1).centre() - eye).length();
+                da.total_cmp(&db).then(a.cmp(b))
+            });
+            scratch.far_keys.dedup();
+
+            scratch.coarse_mesh_buf.vertices.clear();
+            scratch.coarse_mesh_buf.indices.clear();
+            scratch.coarse_sway_buf.clear();
+            let mut brick_cap_hit = false;
+            for &key in &scratch.far_keys {
+                if self.use_surface_for(frame, &key)
+                    && let Some(surface) = frame.surfaces.get(&key)
+                {
+                    if self.bricks.contains_key(&key) {
+                        self.drop_brick(key);
+                    }
+                    if !self.surfaces.contains_key(&key) {
+                        let Some(slot) = self.free_bricks.pop() else {
+                            self.notes.push(format!(
+                                "far field: bricks past {} are not drawn (the nearest are)",
+                                self.caps.bricks
+                            ));
+                            brick_cap_hit = true;
+                            break;
+                        };
+                        self.surfaces.insert(
+                            key,
+                            GpuSurface {
+                                slot,
+                                buffers: None,
+                                vert_block: None,
+                                idx_block: None,
+                                count: u32::MAX,
+                                source: Arc::clone(surface),
+                                verts_uploaded: false,
+                                index_key: (0, 0, 0, false, false, false),
+                            },
+                        );
+                        self.seal_cache_epoch = self.seal_cache_epoch.wrapping_add(1);
+                    }
+                } else if let Some(brick) = frame.bricks.get(&key)
+                    && !self.surfaces.contains_key(&key)
+                    && !self.bricks.contains_key(&key)
+                {
                     let Some(slot) = self.free_bricks.pop() else {
                         self.notes.push(format!(
                             "far field: bricks past {} are not drawn (the nearest are)",
                             self.caps.bricks
                         ));
+                        brick_cap_hit = true;
                         break;
                     };
-                    self.surfaces.insert(
+                    self.bricks.insert(
                         key,
-                        GpuSurface {
+                        GpuBrick {
                             slot,
                             buffers: None,
-                            vert_block: None,
-                            idx_block: None,
+                            block: None,
+                            quads: 0,
                             count: u32::MAX,
-                            source: Arc::clone(surface),
-                            verts_uploaded: false,
-                            index_key: (0, 0, 0, false, false, false),
+                            source: Arc::clone(brick),
+                            around: [false; 6],
+                            smeared: false,
+                            cell_ref: false,
+                            per_chunk: false,
+                            ao: false,
+                            sway_hash: 0,
+                            glow_mask: [0; 4],
+                            glow_quads: Vec::new(),
                         },
                     );
                     self.seal_cache_epoch = self.seal_cache_epoch.wrapping_add(1);
                 }
-            } else if let Some(brick) = frame.bricks.get(&key)
-                && !self.surfaces.contains_key(&key)
-                && !self.bricks.contains_key(&key)
-            {
-                let Some(slot) = self.free_bricks.pop() else {
-                    self.notes.push(format!(
-                        "far field: bricks past {} are not drawn (the nearest are)",
-                        self.caps.bricks
-                    ));
-                    break;
-                };
-                self.bricks.insert(
-                    key,
-                    GpuBrick {
-                        slot,
-                        buffers: None,
-                        block: None,
-                        quads: 0,
-                        count: u32::MAX,
-                        source: Arc::clone(brick),
-                        around: [false; 6],
-                        smeared: false,
-                        cell_ref: false,
-                        per_chunk: false,
-                        ao: false,
-                        sway_hash: 0,
-                        glow_mask: [0; 4],
-                        glow_quads: Vec::new(),
-                    },
-                );
-                self.seal_cache_epoch = self.seal_cache_epoch.wrapping_add(1);
             }
-        }
 
-        scratch.drawn_coarse_before.clear();
-        if let Some(p) = self.handovers.get(&stream_id) {
-            for &k in self.bricks.keys() {
-                if p.handover.contains(k) {
-                    scratch.drawn_coarse_before.insert(k);
+            scratch.drawn_coarse_before.clear();
+            if let Some(p) = self.handovers.get(&stream_id) {
+                for &k in self.bricks.keys() {
+                    if p.handover.contains(k) {
+                        scratch.drawn_coarse_before.insert(k);
+                    }
                 }
             }
-        }
-        let stitches_on = !self.disable_coarse_stitches;
-        let skirts_off = self.disable_finer_skirts;
-        let surface_min_level = self.effective_surface_min_level(frame);
-        let mut coarse_surface_uploads = 0usize;
-        for &key in &scratch.far_keys {
-            if let Some(gs) = self.surfaces.get(&key) {
-                let skirts_on = !skirts_off && key.0 == surface_min_level;
-                let source_matches = frame.surfaces.get(&key).is_none_or(|src| Arc::ptr_eq(&gs.source, src));
-                let buffers_ready = gs.count == 0
-                    || if per_chunk {
-                        gs.buffers.is_some()
-                    } else {
-                        gs.verts_uploaded && gs.vert_block.is_some() && gs.idx_block.is_some()
-                    };
-                let already_uploaded = gs.count != u32::MAX
-                    && source_matches
-                    && buffers_ready
-                    && gs.index_key.3 == stitches_on
-                    && gs.index_key.4 == skirts_on
-                    && gs.index_key.5 == per_chunk;
-                if !already_uploaded {
-                    if coarse_surface_uploads >= 4
-                        && deadline.is_some_and(|(start, limit)| start.elapsed().as_secs_f64() * 1e3 > limit)
-                    {
-                        deferred = true;
-                        continue;
+            let stitches_on = !self.disable_coarse_stitches;
+            let skirts_off = self.disable_finer_skirts;
+            let mut coarse_surface_uploads = 0usize;
+            for &key in &scratch.far_keys {
+                if let Some(gs) = self.surfaces.get(&key) {
+                    let skirts_on = !skirts_off && key.0 == surface_min_level;
+                    let source_matches =
+                        frame.surfaces.get(&key).is_none_or(|src| Arc::ptr_eq(&gs.source, src));
+                    let buffers_ready = gs.count == 0
+                        || if per_chunk {
+                            gs.buffers.is_some()
+                        } else {
+                            gs.verts_uploaded && gs.vert_block.is_some() && gs.idx_block.is_some()
+                        };
+                    let already_uploaded = gs.count != u32::MAX
+                        && source_matches
+                        && buffers_ready
+                        && gs.index_key.3 == stitches_on
+                        && gs.index_key.4 == skirts_on
+                        && gs.index_key.5 == per_chunk;
+                    if !already_uploaded {
+                        if coarse_surface_uploads >= 4
+                            && deadline
+                                .is_some_and(|(start, limit)| start.elapsed().as_secs_f64() * 1e3 > limit)
+                        {
+                            deferred = true;
+                            continue;
+                        }
+                        uploaded_bytes += self.ensure_coarse_surface(gpu, pipelines, frame, key, 0, 0, 0);
+                        coarse_surface_uploads += 1;
                     }
-                    uploaded_bytes += self.ensure_coarse_surface(gpu, pipelines, frame, key, 0, 0, 0);
-                    coarse_surface_uploads += 1;
+                } else if let Some(gb) = self.bricks.get(&key) {
+                    let source_matches =
+                        frame.bricks.get(&key).is_none_or(|src| Arc::ptr_eq(&gb.source, src));
+                    let buffers_ready =
+                        gb.quads == 0 || if per_chunk { gb.buffers.is_some() } else { gb.block.is_some() };
+                    let want_sway = sway_hash_for_palette(&gb.source.cells.palette, &sway_kinds);
+                    let already_uploaded = gb.count != u32::MAX
+                        && source_matches
+                        && buffers_ready
+                        && gb.smeared == self.smear_coarse_subblock_materials
+                        && gb.cell_ref == use_cell_ref
+                        && gb.per_chunk == per_chunk
+                        && (gb.ao || !want_ao)
+                        && gb.sway_hash == want_sway;
+                    if !already_uploaded {
+                        let (bytes, was_deferred) = self.ensure_coarse_brick(
+                            gpu,
+                            arena,
+                            arena_room,
+                            frame,
+                            &scratch.drawn_coarse_before,
+                            &make_buffers,
+                            &mut scratch.coarse_mesh_buf,
+                            &mut scratch.coarse_sway_buf,
+                            &sway_kinds,
+                            key,
+                            stream_id,
+                            want_ao,
+                            deadline,
+                            true,
+                            off_frame,
+                        );
+                        uploaded_bytes += bytes;
+                        deferred |= was_deferred;
+                    }
                 }
-            } else if let Some(gb) = self.bricks.get(&key) {
-                let source_matches = frame.bricks.get(&key).is_none_or(|src| Arc::ptr_eq(&gb.source, src));
-                let buffers_ready =
-                    gb.quads == 0 || if per_chunk { gb.buffers.is_some() } else { gb.block.is_some() };
-                let want_sway = sway_hash_for_palette(&gb.source.cells.palette, &sway_kinds);
-                let already_uploaded = gb.count != u32::MAX
-                    && source_matches
-                    && buffers_ready
-                    && gb.smeared == self.smear_coarse_subblock_materials
-                    && gb.cell_ref == use_cell_ref
-                    && gb.per_chunk == per_chunk
-                    && (gb.ao || !want_ao)
-                    && gb.sway_hash == want_sway;
-                if !already_uploaded {
-                    let (bytes, was_deferred) = self.ensure_coarse_brick(
-                        gpu,
-                        arena,
-                        arena_room,
-                        frame,
-                        &scratch.drawn_coarse_before,
-                        &make_buffers,
-                        &mut scratch.coarse_mesh_buf,
-                        &mut scratch.coarse_sway_buf,
-                        &sway_kinds,
-                        key,
-                        stream_id,
-                        want_ao,
-                        deadline,
-                        true,
-                        off_frame,
-                    );
-                    uploaded_bytes += bytes;
-                    deferred |= was_deferred;
-                }
+            }
+            if frame.revision != 0 && !deferred && !brick_cap_hit {
+                self.far_ready_key = Some(FarReadyKey { seal_epoch: self.seal_cache_epoch, ..far_key });
+            } else {
+                self.far_ready_key = None;
             }
         }
 
         // Step this pane's renderer `Handover` with GPU readiness (`resident, meshed and uploaded`).
-        let (step, drawn_changed) = {
-            let mut handover = self
-                .handovers
-                .get_mut(&stream_id)
-                .map(|p| std::mem::take(&mut p.handover))
-                .unwrap_or_else(|| Handover::with_options(self.handover_options));
-            handover.set_options(self.handover_options);
-            if handover.is_empty() {
-                let _ = handover
-                    .adopt(&handover_in.tree, &handover_in.initial, &|n| self.is_node_ready(frame, n));
+        let (step_waiting_non_empty, drawn_changed, step_waiting) = {
+            let skip_step = !self.dump_frame
+                && frame.revision != 0
+                && self
+                    .handovers
+                    .get(&stream_id)
+                    .and_then(|p| p.step_cache.as_ref().filter(|_| !p.handover.is_empty()))
+                    .is_some_and(|sc| {
+                        sc.world == frame.world
+                            && sc.revision == frame.revision
+                            && sc.seal_epoch == self.seal_cache_epoch
+                            && sc.options == self.handover_options
+                            && sc.per_chunk == per_chunk
+                            && sc.tree == handover_in.tree
+                            && sc.wanted == handover_in.wanted
+                            && sc.needed == handover_in.needed
+                    });
+            if skip_step {
+                let p = self.handovers.get(&stream_id).expect("checked above");
+                let sc = p.step_cache.as_ref().expect("checked above");
+                scratch.drawn_tmp.clear();
+                scratch.drawn_tmp.extend_from_slice(&sc.drawn);
+                (sc.waiting_non_empty, false, None)
+            } else {
+                let mut handover = self
+                    .handovers
+                    .get_mut(&stream_id)
+                    .map(|p| std::mem::take(&mut p.handover))
+                    .unwrap_or_else(|| Handover::with_options(self.handover_options));
+                handover.set_options(self.handover_options);
+                let mut adopted = false;
+                if handover.is_empty() {
+                    let _ = handover
+                        .adopt(&handover_in.tree, &handover_in.initial, &|n| self.is_node_ready(frame, n));
+                    adopted = true;
+                }
+                let (step, drawn_changed) = handover.step_checking_change(
+                    &handover_in.tree,
+                    &handover_in.wanted,
+                    &handover_in.needed,
+                    &|n| self.is_node_ready(frame, n),
+                );
+                handover.drawn_into(&mut scratch.drawn_tmp);
+                let waiting_non_empty = !step.waiting.is_empty();
+                let step_capped = step.capped;
+                let waiting_dump = self.dump_frame.then_some(step.waiting);
+                if let Some(p) = self.handovers.get_mut(&stream_id) {
+                    p.handover = handover;
+                    if drawn_changed || adopted {
+                        p.drawn_epoch = p.drawn_epoch.wrapping_add(1);
+                    }
+                    p.step_cache = (frame.revision != 0 && !step_capped).then(|| HandoverStepCache {
+                        world: frame.world,
+                        revision: frame.revision,
+                        seal_epoch: self.seal_cache_epoch,
+                        options: self.handover_options,
+                        per_chunk,
+                        tree: handover_in.tree.clone(),
+                        wanted: handover_in.wanted.clone(),
+                        needed: handover_in.needed.clone(),
+                        waiting_non_empty,
+                        drawn: scratch.drawn_tmp.clone(),
+                    });
+                }
+                (waiting_non_empty, drawn_changed, waiting_dump)
             }
-            let (step, drawn_changed) = handover.step_checking_change(
-                &handover_in.tree,
-                &handover_in.wanted,
-                &handover_in.needed,
-                &|n| self.is_node_ready(frame, n),
-            );
-            handover.drawn_into(&mut scratch.drawn_tmp);
-            if let Some(p) = self.handovers.get_mut(&stream_id) {
-                p.handover = handover;
-            }
-            (step, drawn_changed)
         };
 
         {
-            let flags = u16::from(accept_stale)
-                | (u16::from(buried_drawn) << 1)
-                | (u16::from(cull_undrawn) << 2)
-                | (u16::from(effective_complete) << 3)
-                | (u16::from(want_ao) << 4)
-                | (u16::from(use_cell_ref) << 5)
-                | (u16::from(per_chunk) << 6)
-                | (u16::from(self.disable_coarse_stitches) << 7)
-                | (u16::from(self.disable_finer_skirts) << 8)
-                | (u16::from(self.smear_coarse_subblock_materials) << 9)
-                | (u16::from(self.ao_diagonal_unflipped) << 10);
             let frame_fp = if frame.revision != 0 { frame.revision } else { frame_seal_fingerprint(frame) };
             let frame_rev = frame.revision;
             let epoch_before = self.seal_cache_epoch;
@@ -8746,7 +9142,7 @@ impl WorldGpu {
                 *then = at;
             }
         }
-        self.incomplete = (deferred || skipped > 0 || !step.waiting.is_empty()) && self.full.is_none();
+        self.incomplete = (deferred || skipped > 0 || step_waiting_non_empty) && self.full.is_none();
 
         if frame.revision == 0 || drawn_changed || self.handover_evict_dirty {
             scratch.evict_meshes.clear();
@@ -9008,20 +9404,22 @@ impl WorldGpu {
                     octants: 0,
                 });
             }
-            for &(level, key) in &step.waiting {
-                let (lo, side) = place(level, key);
-                items.push(DumpItem {
-                    kind: 'U',
-                    level,
-                    key,
-                    lo,
-                    side,
-                    selected: true,
-                    in_order: false,
-                    mode: String::new(),
-                    quads: None,
-                    octants: 0,
-                });
+            if let Some(waiting) = &step_waiting {
+                for &(level, key) in waiting {
+                    let (lo, side) = place(level, key);
+                    items.push(DumpItem {
+                        kind: 'U',
+                        level,
+                        key,
+                        lo,
+                        side,
+                        selected: true,
+                        in_order: false,
+                        mode: String::new(),
+                        quads: None,
+                        octants: 0,
+                    });
+                }
             }
             FrameDump { view_proj: camera.view_proj.to_f32(), items }
         });
@@ -14948,7 +15346,7 @@ mod tests {
         );
 
         // Level-0 LightVolume cell [1, 0, 0] covers finest [2..4)^3 -> 8/8 octants solid via L1 brick.
-        let occ = ShadowOccupancy { chunks: Arc::new(chunks), bricks: Arc::new(bricks) };
+        let occ = ShadowOccupancy::new(Arc::new(chunks), Arc::new(bricks));
         let mut cc = None;
         let mut bc = None;
         assert!(light_cell_is_solid_in_occupancy(&occ, &mut cc, &mut bc, 0, [1, 0, 0]));
@@ -17049,10 +17447,7 @@ mod tests {
         frame.bricks_mut().insert((1, k0), Arc::new(Brick::empty(1, k0)));
 
         // ShadowOccupancy takes an O(1) Arc snapshot.
-        let snap = Arc::new(ShadowOccupancy {
-            chunks: Arc::clone(&frame.chunks),
-            bricks: Arc::clone(&frame.bricks),
-        });
+        let snap = Arc::new(ShadowOccupancy::new(Arc::clone(&frame.chunks), Arc::clone(&frame.bricks)));
         assert!(Arc::ptr_eq(&snap.chunks, &frame.chunks));
         assert!(Arc::ptr_eq(&snap.bricks, &frame.bricks));
 
@@ -17118,10 +17513,8 @@ mod tests {
             let t0 = std::time::Instant::now();
             let mut sink = 0usize;
             for _ in 0..iters {
-                let snap = Arc::new(ShadowOccupancy {
-                    chunks: Arc::clone(&frame.chunks),
-                    bricks: Arc::clone(&frame.bricks),
-                });
+                let snap =
+                    Arc::new(ShadowOccupancy::new(Arc::clone(&frame.chunks), Arc::clone(&frame.bricks)));
                 sink ^= snap.chunks.len() + snap.bricks.len();
                 std::hint::black_box(&snap);
             }
@@ -17542,10 +17935,10 @@ mod tests {
             let mut before_total_ms = 0.0;
             for _ in 0..before_iters {
                 let mut cpu = AutoLightCpu {
-                    occ: Arc::new(std::sync::RwLock::new(Arc::new(ShadowOccupancy {
-                        chunks: Arc::clone(&base_frame.chunks),
-                        bricks: Arc::clone(&base_frame.bricks),
-                    }))),
+                    occ: Arc::new(std::sync::RwLock::new(Arc::new(ShadowOccupancy::new(
+                        Arc::clone(&base_frame.chunks),
+                        Arc::clone(&base_frame.bricks),
+                    )))),
                     occ_print: occupancy_fingerprint(&base_frame.chunks, &base_frame.bricks),
                     last_occ_ptrs: None,
                     glow_print: glow_fingerprint(&base_frame.glow),
@@ -17573,10 +17966,10 @@ mod tests {
             let mut after_total_us = 0.0;
             for _ in 0..after_iters {
                 let mut cpu = AutoLightCpu {
-                    occ: Arc::new(std::sync::RwLock::new(Arc::new(ShadowOccupancy {
-                        chunks: Arc::clone(&base_frame.chunks),
-                        bricks: Arc::clone(&base_frame.bricks),
-                    }))),
+                    occ: Arc::new(std::sync::RwLock::new(Arc::new(ShadowOccupancy::new(
+                        Arc::clone(&base_frame.chunks),
+                        Arc::clone(&base_frame.bricks),
+                    )))),
                     occ_print: occupancy_fingerprint(&base_frame.chunks, &base_frame.bricks),
                     last_occ_ptrs: None,
                     glow_print: glow_fingerprint(&base_frame.glow),
@@ -17906,10 +18299,10 @@ mod tests {
 
         // 1. Measure `AutoLightCpu::update_occupancy` incremental journal `known_empty_l0` update on arrival.
         let mut cpu = AutoLightCpu {
-            occ: Arc::new(std::sync::RwLock::new(Arc::new(ShadowOccupancy {
-                chunks: Arc::clone(&base_frame.chunks),
-                bricks: Arc::clone(&base_frame.bricks),
-            }))),
+            occ: Arc::new(std::sync::RwLock::new(Arc::new(ShadowOccupancy::new(
+                Arc::clone(&base_frame.chunks),
+                Arc::clone(&base_frame.bricks),
+            )))),
             occ_print: occupancy_fingerprint(&base_frame.chunks, &base_frame.bricks),
             last_occ_ptrs: Some((
                 Arc::as_ptr(&base_frame.chunks) as usize,
@@ -18176,6 +18569,61 @@ mod tests {
                 );
                 win_voxels.clean(lvl);
                 win_direct.clean(lvl);
+            }
+        }
+    }
+
+    #[test]
+    fn shadow_spatial_index_matches_brute_force_grid_and_fingerprint_is_deterministic() {
+        let spec = cav_sim::load("alpine-valley").expect("alpine-valley");
+        let world_spec = spec.world.as_ref().expect("world");
+        let sim_world = cav_sim::world::World::new(world_spec);
+        let mut chunks = ChunkMap::new();
+        for kz in -1..=1 {
+            for ky in -2..=2 {
+                for kx in -2..=2 {
+                    let key = ChunkKey::new(kx, ky, kz);
+                    if let Ok(Some(c)) = sim_world.chunk(key) {
+                        chunks.insert(key, Arc::new(ChunkCells::of(&c)));
+                    }
+                }
+            }
+        }
+        let mut bricks = BrickMap::new();
+        for lvl in 1u8..=3 {
+            for kz in -1..=0 {
+                for ky in -1..=0 {
+                    for kx in -1..=0 {
+                        let key = ChunkKey::new(kx, ky, kz);
+                        if let Some(b) = sim_world.brick(lvl, key) {
+                            bricks.insert((lvl, key), Arc::new(b));
+                        }
+                    }
+                }
+            }
+        }
+        let occ = ShadowOccupancy::new(Arc::new(chunks), Arc::new(bricks));
+        let query_boxes = [
+            crate::light_volume::Box3 { lo: [-64, -64, -64], hi: [64, 64, 64] },
+            crate::light_volume::Box3 { lo: [-64, 15, -64], hi: [64, 16, 64] }, // 1-block Y scroll
+            crate::light_volume::Box3 { lo: [-32, -32, -1], hi: [32, 32, 0] },  // 1-block Z scroll
+            crate::light_volume::Box3 { lo: [248, -8, -8], hi: [264, 8, 8] },   // toroidal wrap
+        ];
+        for block_shift in [0u32, 1, 2] {
+            for &qbox in &query_boxes {
+                let mut ref_grid = cav_sim::world::light::shadow::BlockGrid::new(block_shift);
+                let mut idx_grid = cav_sim::world::light::shadow::BlockGrid::new(block_shift);
+                fill_shadow_block_grid_from_maps(&occ.chunks, &occ.bricks, block_shift, qbox, &mut ref_grid);
+                fill_shadow_block_grid_from_occupancy(&occ, block_shift, qbox, &mut idx_grid);
+                assert_eq!(
+                    idx_grid.words(),
+                    ref_grid.words(),
+                    "spatial index words mismatch at shift={block_shift} box={qbox:?}"
+                );
+                let (m_idx, d_idx) = idx_grid.sync_macro();
+                let (m_ref, d_ref) = ref_grid.sync_macro();
+                assert_eq!(m_idx, m_ref, "macro words mismatch at shift={block_shift}");
+                assert_eq!(d_idx, d_ref, "dirty_macro_z mismatch at shift={block_shift}");
             }
         }
     }

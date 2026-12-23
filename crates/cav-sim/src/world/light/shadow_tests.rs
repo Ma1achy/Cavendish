@@ -429,3 +429,47 @@ fn macro_skip_is_bit_identical_to_fine_dda_across_randomized_and_edge_rays() {
         );
     }
 }
+
+#[test]
+fn incremental_sync_macro_matches_full_recompute_across_xy_scrolls_and_edits() {
+    let mut rng = Rng(0x8E_0123_4567_89AB);
+    let mut grid = BlockGrid::new(0);
+    // Seed sparse occupancy across the full 256^3 toroidal window including negative/wrapping bounds.
+    for _ in 0..2500 {
+        let p = [0, 1, 2].map(|_| rng.between(-300, 300));
+        grid.set(p, true);
+    }
+    grid.set_box([-10, 60, -20], [35, 72, 18]);
+    let _ = grid.sync_macro();
+    grid.clear_dirty_z();
+
+    // Simulate 1-block X, Y, Z toroidal scroll clears + sparse refills + single-block clears.
+    let ops = [
+        ([-128i64, -128, -128], [-127i64, 128, 128]), // 1-block X scroll slab
+        ([31i64, -128, -128], [32i64, 128, 128]),     // X word-boundary slab
+        ([-128i64, 63, -128], [128i64, 64, 128]),     // 1-block Y scroll slab
+        ([-128i64, -128, 12], [128i64, 128, 13]),     // 1-block Z scroll slab
+        ([248i64, 248, 248], [264i64, 264, 264]),     // wrapping multi-word box
+    ];
+    for (step, &(clo, chi)) in ops.iter().enumerate() {
+        grid.clear_box(clo, chi);
+        // Re-populate a few blocks inside the cleared slice, then clear one of them individually.
+        let sample = [clo[0], (clo[1] + chi[1]) / 2, (clo[2] + chi[2]) / 2];
+        grid.set(sample, true);
+        if step % 2 == 1 {
+            grid.set(sample, false);
+        }
+        grid.set_word_mask(clo[0] & !31, sample[1], sample[2], 0x0101_0001);
+        let mut fresh = grid.clone();
+        fresh.mark_all_z_dirty();
+        let full_macro = fresh.sync_macro().0.to_vec();
+        let (inc_macro, dirty_mz) = grid.sync_macro();
+        assert_eq!(
+            inc_macro,
+            full_macro.as_slice(),
+            "step {step}: incremental sync_macro diverged from full recompute"
+        );
+        assert_ne!(dirty_mz, 0, "step {step}: expected non-zero dirty_macro_z");
+        grid.clear_dirty_z();
+    }
+}

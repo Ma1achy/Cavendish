@@ -197,6 +197,9 @@ pub struct Streaming {
     /// Whether [`Self::sync_cut_wants`] must run because a cut changed, streaming items arrived,
     /// or GPU readiness / sync flags changed.
     cut_wants_dirty: bool,
+    /// Whether a previous `step_cut_errors_bg` hit the frame time budget before refreshing every
+    /// provisional pane.
+    pending_bg_cut_refresh: bool,
     /// Last [`cuts::PaneCuts::gpu_readiness_stamp`] observed by [`Self::sync_cut_wants`].
     seen_gpu_readiness: u64,
     /// Last `(check_gpu, keep_settled_ancestors)` flags passed to [`Self::sync_cut_wants`].
@@ -1263,6 +1266,23 @@ impl Streaming {
         self.cuts.cut_stamp(pane)
     }
 
+    /// Updates `dst_cut` and `dst_handover` in place for `pane`, reusing existing `Vec` heap
+    /// capacities across cut refreshes.
+    pub fn sync_cut_handover_into(
+        &self,
+        pane: usize,
+        dst_cut: &mut Option<Vec<Entry>>,
+        dst_handover: &mut Option<cav_sim::world::lod_view::CutHandover>,
+    ) {
+        self.cuts.handover_frame_into(pane, dst_cut, dst_handover);
+    }
+
+    /// Whether `prev`'s `CutTree` snapshot still matches `pane`'s active `LiveCut` (`Arc::ptr_eq`).
+    #[must_use]
+    pub fn cut_tree_matches(&self, pane: usize, prev: &cav_sim::world::lod_view::CutHandover) -> bool {
+        self.cuts.cut_tree_matches(pane, prev)
+    }
+
     /// Rule switches of the cameras' cuts ([`cav_sim::world::cut::CutOptions`]).
     #[must_use]
     pub const fn cut_options(&self) -> cav_sim::world::cut::CutOptions {
@@ -2227,6 +2247,7 @@ impl Streaming {
         &mut self,
         hash: u64,
         world: &Arc<World>,
+        deadline: Option<web_time::Instant>,
     ) -> (bool, Vec<(Want, cav_core::voxel::world::Brick)>) {
         self.ensure_maker(hash, world);
         let answers = self.maker.as_mut().map(maker::Maker::take_cut_errors).unwrap_or_default();
@@ -2258,7 +2279,13 @@ impl Streaming {
             }
             self.cuts.recall(&delta);
             self.cuts.record_external_builds(built_count);
-            self.cuts.refresh_known()
+            let (refreshed, done_all) = self.cuts.refresh_known_until(deadline);
+            self.pending_bg_cut_refresh = !done_all;
+            refreshed
+        } else if self.pending_bg_cut_refresh {
+            let (refreshed, done_all) = self.cuts.refresh_known_until(deadline);
+            self.pending_bg_cut_refresh = !done_all;
+            refreshed
         } else {
             false
         };
@@ -2303,7 +2330,11 @@ impl Streaming {
         let use_bg = self.background && maker::available() && (!infinite || maker::can_wait());
         let use_bg_cuts = self.use_cut && use_bg && !maker::can_wait() && !infinite;
         let (cut_step_changed, cut_bricks) = if use_bg_cuts {
-            self.step_cut_errors_bg(hash, &world)
+            let cut_deadline = Some(
+                started
+                    + web_time::Duration::from_secs_f64(milliseconds.clamp(0.0, STEP_MILLISECONDS) * 1e-3),
+            );
+            self.step_cut_errors_bg(hash, &world, cut_deadline)
         } else {
             let timed_ms = milliseconds.min(STEP_MILLISECONDS);
             let ch = if infinite { self.cuts.complete_until(deadline) } else { self.cuts.step(timed_ms) };
@@ -2315,6 +2346,7 @@ impl Streaming {
         let check_gpu = !settle;
         let keep_ancestors = settle && self.cuts.any_gpu_attached();
         if self.use_cut
+            && (!use_bg || cut_step_changed || !cut_bricks.is_empty() || self.cuts.any_fast_forwarding())
             && (self.needs_sync_cut_wants(check_gpu, keep_ancestors) || self.cuts.any_fast_forwarding())
         {
             self.sync_cut_wants(&world, check_gpu, keep_ancestors, false, !infinite);
@@ -2344,7 +2376,7 @@ impl Streaming {
                 };
                 self.make(hash, &world, most, make_ms, deadline, check_gpu, keep_ancestors)
             };
-        if self.use_cut {
+        if !use_bg && self.use_cut {
             self.cuts.set_resident_bytes(self.resident_world_bytes_estimate());
             if self.cuts.enforce_byte_budget() {
                 self.cut_dirty = true;
@@ -2384,10 +2416,18 @@ impl Streaming {
             }
             changed |= self.take(hash, &world.grid, want, made);
         }
-        if self.use_cut && self.needs_sync_cut_wants(check_gpu, keep_ancestors) {
-            let before_bytes = self.bytes;
-            self.sync_cut_wants(world, check_gpu, keep_ancestors, false, !wait);
-            changed |= self.bytes != before_bytes;
+        if self.use_cut {
+            self.cuts.set_resident_bytes(self.resident_world_bytes_estimate());
+            if self.cuts.enforce_byte_budget() {
+                self.cut_dirty = true;
+                self.cut_wants_dirty = true;
+                self.refused.clear();
+            }
+            if self.needs_sync_cut_wants(check_gpu, keep_ancestors) {
+                let before_bytes = self.bytes;
+                self.sync_cut_wants(world, check_gpu, keep_ancestors, false, !wait);
+                changed |= self.bytes != before_bytes;
+            }
         }
         // The cache's notes, when no thread holds it (the frame never waits for a file).
         if let Some(note) = self.cache.as_ref().and_then(|c| c.try_lock().ok().and_then(|mut c| c.note())) {
@@ -4457,5 +4497,52 @@ pub(crate) mod tests {
         assert_eq!(s.keep, keep1);
         assert_eq!(s.frame.waiting, waiting1);
         assert_eq!(s.resident_world_bytes_estimate(), bytes1);
+    }
+
+    #[test]
+    fn coalesced_cut_refresh_and_in_place_sync_lods_cuts_match_full_refresh() {
+        let spec = cut_spec();
+        let views = [view_above([5.0, 5.0, 0.0], 80.0), view_above([20.0, 10.0, 0.0], 120.0)];
+        let contents = [PaneContent::Scene, PaneContent::Scene];
+
+        let mut s = Streaming { use_cut: true, ..Streaming::default() };
+        s.refresh(&spec, &views, &contents);
+        // Step with finite budget so cuts stay provisional across multiple panes, then exercise
+        // `refresh_known_until` + `handover_frame_into` + `Lods::set_cuts_stamped_in_place`.
+        let mut lods_in_place = crate::lod::Lods::default();
+        let mut lods_ref = crate::lod::Lods::default();
+        lods_in_place.refresh(&views, &contents, None, true);
+        lods_ref.refresh(&views, &contents, None, true);
+
+        let sync_both = |s: &Streaming, lods_a: &mut crate::lod::Lods, lods_b: &mut crate::lod::Lods| {
+            lods_a.set_cuts_stamped_in_place(
+                |p| s.cut_stamp(p),
+                |p, h| s.cut_tree_matches(p, h),
+                |p, c, h| s.sync_cut_handover_into(p, c, h),
+            );
+            lods_b.set_cuts_stamped(
+                |p| s.cut_stamp(p),
+                |p| (s.cut_list(p).map(<[_]>::to_vec), s.cut_handover(p)),
+            );
+            for pane in 0..views.len() {
+                assert_eq!(lods_a.frame(pane), lods_b.frame(pane), "pane {pane} frame mismatch");
+            }
+        };
+
+        sync_both(&s, &mut lods_in_place, &mut lods_ref);
+        // Zero-budget deadline must process at least 1 provisional pane and report `completed_all == false`
+        // when multiple panes are provisional, then finish cleanly on the follow-up call.
+        let past_deadline = Some(web_time::Instant::now() - web_time::Duration::from_millis(1));
+        assert!(s.cuts.provisional() >= 2, "expected multiple provisional panes across views");
+        let (_, done_all) = s.cuts.refresh_known_until(past_deadline);
+        assert!(!done_all, "expired deadline across multiple provisional panes must yield early");
+        let (_, done_rest) = s.cuts.refresh_known_until(None);
+        assert!(done_rest, "unbounded follow-up refresh must complete all provisional panes");
+        while s.pending() > 0 {
+            s.step(MAX_BUILDS_PER_POLL, 3.0);
+            sync_both(&s, &mut lods_in_place, &mut lods_ref);
+        }
+        settle_cut(&mut s, &spec, &views, &contents);
+        sync_both(&s, &mut lods_in_place, &mut lods_ref);
     }
 }

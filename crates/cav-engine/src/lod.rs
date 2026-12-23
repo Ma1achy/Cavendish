@@ -152,6 +152,50 @@ impl Lods {
         }
     }
 
+    /// As [`Self::set_cuts_stamped`], updating `frame.cut` and `frame.handover` in place to reuse
+    /// `Vec` allocations and also skipping updates when only `live.known()` changed without altering
+    /// `handover_stamp` or [`CutTree`](cav_sim::world::live_cut::CutTree).
+    pub fn set_cuts_stamped_in_place(
+        &mut self,
+        stamp: impl Fn(usize) -> Option<(u64, u64, usize)>,
+        tree_unchanged: impl Fn(usize, &cav_sim::world::lod_view::CutHandover) -> bool,
+        mut fill: impl FnMut(
+            usize,
+            &mut Option<Vec<crate::world::Entry>>,
+            &mut Option<cav_sim::world::lod_view::CutHandover>,
+        ),
+    ) {
+        for (pane, slot) in self.frames.iter_mut().enumerate() {
+            if let Some(frame) = slot {
+                if frame.list.is_none() {
+                    let s = stamp(pane);
+                    let unchanged = match (s, self.cut_stamps[pane]) {
+                        (Some(cur), Some(prev)) => {
+                            cur.0 == prev.0
+                                && cur.1 == prev.1
+                                && (cur.2 == prev.2
+                                    || frame.handover.as_ref().is_some_and(|h| tree_unchanged(pane, h)))
+                        }
+                        (None, None) => frame.cut.is_none() && frame.handover.is_none(),
+                        _ => false,
+                    };
+                    if unchanged {
+                        self.cut_stamps[pane] = s;
+                        continue;
+                    }
+                    fill(pane, &mut frame.cut, &mut frame.handover);
+                    self.cut_stamps[pane] = s;
+                } else {
+                    frame.cut = None;
+                    frame.handover = None;
+                    self.cut_stamps[pane] = None;
+                }
+            } else {
+                self.cut_stamps[pane] = None;
+            }
+        }
+    }
+
     /// Whether `read` is not the one the frames were made from.
     #[must_use]
     pub fn stale(&self, read: Option<&Arc<ReadView>>) -> bool {

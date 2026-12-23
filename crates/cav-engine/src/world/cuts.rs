@@ -631,16 +631,35 @@ impl PaneCuts {
 
     /// Re-evaluates all panes that currently have provisional nodes with zero synchronous brick
     /// builds after external [`CutMemory`] has been recalled into [`LiveCut`].
+    #[cfg(test)]
     pub(super) fn refresh_known(&mut self) -> bool {
+        self.refresh_known_until(None).0
+    }
+
+    /// Re-evaluates provisional panes up to `deadline` (always checking at least one provisional
+    /// pane when any exist), returning `(changed, completed_all)`.
+    pub(super) fn refresh_known_until(&mut self, deadline: Option<web_time::Instant>) -> (bool, bool) {
         if self.provisional() == 0 {
-            return false;
+            return (false, true);
         }
+        let count = self.panes.len();
+        if count == 0 {
+            return (false, true);
+        }
+        let start_pane = self.next_pane % count;
         let mut changed = false;
-        for pane in 0..self.panes.len() {
+        let mut checked = 0usize;
+        for offset in 0..count {
+            let pane = (start_pane + offset) % count;
             let Some(view) = self.panes[pane].view else { continue };
             if self.panes[pane].provisional == 0 {
                 continue;
             }
+            if checked > 0 && deadline.is_some_and(|d| web_time::Instant::now() >= d) {
+                self.next_pane = pane;
+                return (changed, false);
+            }
+            checked += 1;
             let budget = self.pane_budget(pane);
             let Some(live) = &self.live else { break };
             let grid = live.world().grid;
@@ -657,7 +676,7 @@ impl PaneCuts {
             changed |=
                 Self::keep(&mut self.panes[pane], view, None, &grid, run, &mut self.next_handover_stamp);
         }
-        changed
+        (changed, true)
     }
 
     /// Pane `pane`'s list: the nodes its cut wants drawn, `(level, key)`, a partition of the
@@ -893,6 +912,78 @@ impl PaneCuts {
         let live = self.live.as_ref()?;
         let p = self.panes.get(pane).filter(|p| p.view.is_some())?;
         Some((self.live_id, p.handover_stamp, live.known()))
+    }
+
+    /// Updates `dst_cut` and `dst_handover` in place for `pane`, reusing existing `Vec` heap
+    /// capacities across refreshes to avoid allocation churn.
+    pub fn handover_frame_into(
+        &self,
+        pane: usize,
+        dst_cut: &mut Option<Vec<Entry>>,
+        dst_handover: &mut Option<CutHandover>,
+    ) {
+        let Some(live) = self.live.as_ref() else {
+            *dst_cut = None;
+            *dst_handover = None;
+            return;
+        };
+        let Some(p) = self.panes.get(pane).filter(|p| p.view.is_some()) else {
+            *dst_cut = None;
+            *dst_handover = None;
+            return;
+        };
+        match dst_cut {
+            Some(buf) => {
+                buf.clear();
+                buf.extend_from_slice(&p.list);
+            }
+            None => *dst_cut = Some(p.list.clone()),
+        }
+        let tau_milli = p.view.map_or(1000, |v| v.tau_milli);
+        let tau_eff_milli = p.state.tau_eff_milli.max(tau_milli);
+        let tau_app_eff_milli = p.tau_app_eff_milli.max(tau_eff_milli);
+        let morph_scale = p.view.map_or(0.0, |v| v.morph_scale_f32(tau_app_eff_milli));
+        match dst_handover {
+            Some(h) => {
+                h.tree = live.tree();
+                h.wanted.clear();
+                h.wanted.extend_from_slice(&p.list);
+                h.needed.clear();
+                h.needed.extend_from_slice(&p.needed);
+                p.handover.drawn_into(&mut h.initial);
+                h.morph_scale = morph_scale;
+                h.tau_milli = tau_milli;
+                h.tau_eff_milli = tau_eff_milli;
+                h.tau_app_eff_milli = tau_app_eff_milli;
+                h.limited = p.limited;
+                h.gpu_ready = p.gpu_ready.clone();
+            }
+            None => {
+                *dst_handover = Some(CutHandover {
+                    tree: live.tree(),
+                    wanted: p.list.clone(),
+                    needed: p.needed.clone(),
+                    initial: p.handover.drawn(),
+                    morph_scale,
+                    tau_milli,
+                    tau_eff_milli,
+                    tau_app_eff_milli,
+                    limited: p.limited,
+                    gpu_ready: p.gpu_ready.clone(),
+                });
+            }
+        }
+    }
+
+    /// Returns whether `prev` has the exact same [`cav_sim::world::live_cut::CutTree`] snapshot as
+    /// the current [`LiveCut`] for `pane` (using O(1) `Arc::ptr_eq` on `world` and `empty`).
+    #[must_use]
+    pub fn cut_tree_matches(&self, pane: usize, prev: &CutHandover) -> bool {
+        let Some(live) = self.live.as_ref() else { return false };
+        if self.panes.get(pane).is_none_or(|p| p.view.is_none()) {
+            return false;
+        }
+        live.tree() == prev.tree
     }
 
     /// Pane `pane`'s [`CutHandover`] payload for the renderer's [`Handover`], or `None` when the
