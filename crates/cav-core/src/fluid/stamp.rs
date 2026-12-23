@@ -23,7 +23,7 @@ use crate::Vec3;
 const SOLID_EPS: f64 = 1e-8;
 
 /// 8-point Gauss–Legendre quadrature nodes and weights on `[-1, 1]`.
-const GL8_NODES: [f64; 8] = [
+pub(crate) const GL8_NODES: [f64; 8] = [
     -0.960_289_856_497_536_3,
     -0.796_666_477_413_626_7,
     -0.525_532_409_916_329,
@@ -34,7 +34,7 @@ const GL8_NODES: [f64; 8] = [
     0.960_289_856_497_536_3,
 ];
 
-const GL8_WEIGHTS: [f64; 8] = [
+pub(crate) const GL8_WEIGHTS: [f64; 8] = [
     0.101_228_536_290_376_3,
     0.222_381_034_453_374_5,
     0.313_706_645_877_887_3,
@@ -43,6 +43,45 @@ const GL8_WEIGHTS: [f64; 8] = [
     0.313_706_645_877_887_3,
     0.222_381_034_453_374_5,
     0.101_228_536_290_376_3,
+];
+
+/// 16-point Gauss–Legendre nodes and weights on `[-1, 1]`.
+pub(crate) const GL16_NODES: [f64; 16] = [
+    -0.989_400_934_991_649_9,
+    -0.944_575_023_073_232_6,
+    -0.865_631_202_387_831_8,
+    -0.755_404_408_355_003,
+    -0.617_876_244_402_643_8,
+    -0.458_016_777_657_227_4,
+    -0.281_603_550_779_258_9,
+    -0.095_012_509_837_637_4,
+    0.095_012_509_837_637_4,
+    0.281_603_550_779_258_9,
+    0.458_016_777_657_227_4,
+    0.617_876_244_402_643_8,
+    0.755_404_408_355_003,
+    0.865_631_202_387_831_8,
+    0.944_575_023_073_232_6,
+    0.989_400_934_991_649_9,
+];
+
+pub(crate) const GL16_WEIGHTS: [f64; 16] = [
+    0.027_152_459_411_754_1,
+    0.062_253_523_938_647_9,
+    0.095_158_511_682_492_8,
+    0.124_628_971_255_533_9,
+    0.149_595_988_816_576_7,
+    0.169_156_519_395_002_5,
+    0.182_603_415_044_923_6,
+    0.189_450_610_455_068_5,
+    0.189_450_610_455_068_5,
+    0.182_603_415_044_923_6,
+    0.169_156_519_395_002_5,
+    0.149_595_988_816_576_7,
+    0.124_628_971_255_533_9,
+    0.095_158_511_682_492_8,
+    0.062_253_523_938_647_9,
+    0.027_152_459_411_754_1,
 ];
 
 /// Geometric primitive for conservative moving-body stamping.
@@ -1112,7 +1151,15 @@ fn shape_zface_solid_area_and_centroid(
 
 /// Exact area and first moments `(area, int (x - cx) dA, int (y - cy) dA)` of a disk of radius
 /// `r` centred at `(cx, cy)` intersected with rectangle `[x0, x1] x [y0, y1]`.
-fn circle_rect_moments(cx: f64, cy: f64, r: f64, x0: f64, x1: f64, y0: f64, y1: f64) -> (f64, f64, f64) {
+pub(crate) fn circle_rect_moments(
+    cx: f64,
+    cy: f64,
+    r: f64,
+    x0: f64,
+    x1: f64,
+    y0: f64,
+    y1: f64,
+) -> (f64, f64, f64) {
     if r <= 0.0 || x1 <= x0 || y1 <= y0 {
         return (0.0, 0.0, 0.0);
     }
@@ -1217,7 +1264,7 @@ fn quadrant_circle_rect_moments(r: f64, a: f64, b: f64, c: f64, d: f64) -> (f64,
 /// High-accuracy intersection volume of a sphere with an axis-aligned cell, integrating the exact
 /// 2D cross-section area along `z` split at all edge/corner tangency breakpoints.
 #[allow(clippy::too_many_arguments)]
-fn sphere_cell_solid_volume(
+pub(crate) fn sphere_cell_solid_volume(
     cx: f64,
     cy: f64,
     cz: f64,
@@ -1229,12 +1276,30 @@ fn sphere_cell_solid_volume(
     z0: f64,
     z1: f64,
 ) -> f64 {
+    sphere_cell_solid_volume_and_centroid(cx, cy, cz, r, x0, x1, y0, y1, z0, z1).0
+}
+
+/// High-accuracy intersection volume and world centroid of a sphere with an axis-aligned cell.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn sphere_cell_solid_volume_and_centroid(
+    cx: f64,
+    cy: f64,
+    cz: f64,
+    r: f64,
+    x0: f64,
+    x1: f64,
+    y0: f64,
+    y1: f64,
+    z0: f64,
+    z1: f64,
+) -> (f64, Vec3) {
+    let cell_centre = Vec3::new(0.5 * (x0 + x1), 0.5 * (y0 + y1), 0.5 * (z0 + z1));
     let r2 = r * r;
     let dx_near = (cx.clamp(x0, x1) - cx).abs();
     let dy_near = (cy.clamp(y0, y1) - cy).abs();
     let dz_near = (cz.clamp(z0, z1) - cz).abs();
     if dx_near * dx_near + dy_near * dy_near + dz_near * dz_near >= r2 {
-        return 0.0;
+        return (0.0, cell_centre);
     }
 
     let dx_far = (x0 - cx).abs().max((x1 - cx).abs());
@@ -1242,13 +1307,13 @@ fn sphere_cell_solid_volume(
     let dz_far = (z0 - cz).abs().max((z1 - cz).abs());
     let cell_vol = (x1 - x0) * (y1 - y0) * (z1 - z0);
     if dx_far * dx_far + dy_far * dy_far + dz_far * dz_far <= r2 {
-        return cell_vol;
+        return (cell_vol, cell_centre);
     }
 
     let za = z0.max(cz - r);
     let zb = z1.min(cz + r);
     if zb <= za {
-        return 0.0;
+        return (0.0, cell_centre);
     }
 
     let dx0 = (x0 - cx).abs();
@@ -1288,23 +1353,48 @@ fn sphere_cell_solid_volume(
 
     let tol = 1e-13 * (zb - za);
     let mut vol = 0.0;
+    let mut mom_x = 0.0;
+    let mut mom_y = 0.0;
+    let mut mom_z = 0.0;
     let mut prev = slice[0];
     for &next in &slice[1..] {
         if next - prev <= tol {
             continue;
         }
-        let half_len = 0.5 * (next - prev);
-        let mid = 0.5 * (next + prev);
+        // Substitute dz = r * sin(theta) so r_slice = r * cos(theta) and the integrand is C^inf
+        // smooth even at the sphere poles z = cz +- r (eliminating the sqrt singularity).
+        let th_a = ((prev - cz) / r).clamp(-1.0, 1.0).asin();
+        let th_b = ((next - cz) / r).clamp(-1.0, 1.0).asin();
+        let half_th = 0.5 * (th_b - th_a);
+        let mid_th = 0.5 * (th_a + th_b);
         let mut sub_vol = 0.0;
-        for (&node, &weight) in GL8_NODES.iter().zip(GL8_WEIGHTS.iter()) {
-            let z = mid + half_len * node;
-            let r_slice = (r2 - (z - cz) * (z - cz)).max(0.0).sqrt();
-            let (area, _, _) = circle_rect_moments(cx, cy, r_slice, x0, x1, y0, y1);
-            sub_vol += weight * area;
+        let mut sub_mx = 0.0;
+        let mut sub_my = 0.0;
+        let mut sub_mz = 0.0;
+        for (&node, &weight) in GL16_NODES.iter().zip(GL16_WEIGHTS.iter()) {
+            let th = mid_th + half_th * node;
+            let (st, ct) = th.sin_cos();
+            let dz = r * st;
+            let jac_th = r * ct;
+            let r_slice = (r * ct).max(0.0);
+            let (area, mx, my) = circle_rect_moments(cx, cy, r_slice, x0, x1, y0, y1);
+            let w = weight * jac_th;
+            sub_vol += w * area;
+            sub_mx += w * mx;
+            sub_my += w * my;
+            sub_mz += w * area * dz;
         }
-        vol += half_len * sub_vol;
+        vol += half_th * sub_vol;
+        mom_x += half_th * sub_mx;
+        mom_y += half_th * sub_my;
+        mom_z += half_th * sub_mz;
         prev = next;
     }
 
-    vol.clamp(0.0, cell_vol)
+    let clamped_vol = vol.clamp(0.0, cell_vol);
+    if clamped_vol <= 1e-18 * cell_vol {
+        (0.0, cell_centre)
+    } else {
+        (clamped_vol, Vec3::new(cx + mom_x / clamped_vol, cy + mom_y / clamped_vol, cz + mom_z / clamped_vol))
+    }
 }
