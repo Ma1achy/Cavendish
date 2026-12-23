@@ -1811,7 +1811,7 @@ impl OctreeFluidState {
         if !max_c.is_finite() || max_c >= super::MAX_DIRECTIONAL_COURANT {
             return Err(FluidError::CflExceeded { courant: max_c, limit: super::MAX_DIRECTIONAL_COURANT });
         }
-        let diff_max = self.params.nu.max(self.params.kappa);
+        let diff_max = nan_max(self.params.nu, self.params.kappa);
         if diff_max > 0.0 {
             let h_min = self.op.grid.dims.finest_pitch();
             let diff_num = dt * diff_max / (h_min * h_min);
@@ -2283,10 +2283,16 @@ impl OctreeFluidState {
             let a_f = self.op.mask.open_frac[f_idx];
             match face.kind {
                 FaceKind::BoundaryMin | FaceKind::BoundaryMax => {
-                    if nu > 0.0 && self.params.no_slip && a_f <= 0.0 {
+                    let wf = wall_face_from_axis(face.axis.index(), face.kind == FaceKind::BoundaryMax);
+                    if nu > 0.0 && a_f <= 0.0 && self.params.wall_slip.is_no_slip(wf, self.params.no_slip) {
                         let adj = face.left_leaf.or(face.right_leaf).expect("boundary adj");
                         if self.op.fluid[adj] != 0 {
-                            let drag = u_cell[adj] * (nu * face.area / (0.5 * leaves[adj].pitch(dims)));
+                            let mut drag = u_cell[adj] * (nu * face.area / (0.5 * leaves[adj].pitch(dims)));
+                            match face.axis {
+                                FaceAxis::X => drag.x = 0.0,
+                                FaceAxis::Y => drag.y = 0.0,
+                                FaceAxis::Z => drag.z = 0.0,
+                            }
                             net_mom[adj] = net_mom[adj] + drag;
                         }
                     }

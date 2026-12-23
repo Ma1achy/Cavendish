@@ -29,6 +29,10 @@ fn nonlinear_stratification(z: f64) -> f64 {
     2.0 + 1.5 * ((z - 4.0) / 1.2).tanh() + 0.12 * z * z
 }
 
+fn quadratic_stratification(z: f64) -> f64 {
+    0.8 - 0.5 * z + 0.18 * z * z
+}
+
 fn build_multi_level_graded_grid(max_level: u8) -> OctreeGrid {
     let dims = OctreeDims::new(Vec3::ZERO, 8.0, max_level).unwrap();
     let regions = vec![
@@ -231,7 +235,7 @@ fn pr1_multi_step_uniform_mac_parity_full_physics_and_controls() {
         OctreeProjectionControl::None,
     )
     .unwrap();
-    let err_c = measure_uniform_parity_steps(&mut mac_c, &mut oct_c, None, None, 0.05, 12);
+    let err_c = measure_uniform_parity_steps(&mut mac_c, &mut oct_c, None, None, 0.05, 15);
     assert!(err_c.u_inf <= 1e-12, "Case C u_inf={:.3e}", err_c.u_inf);
     assert!(err_c.theta_inf <= 1e-12, "Case C theta_inf={:.3e}", err_c.theta_inf);
     assert!(err_c.p_inf <= 1e-12, "Case C p_inf={:.3e}", err_c.p_inf);
@@ -251,9 +255,10 @@ fn pr1_multi_step_uniform_mac_parity_full_physics_and_controls() {
     .unwrap();
     let err_omit = measure_uniform_parity_steps(&mut mac_ref, &mut oct_omit, None, None, 0.05, 18);
     assert!(
-        err_omit.u_inf > 1e-3,
-        "OmitMomentumTermsControl must break multi-step parity > 1e-3, got {:.3e}",
-        err_omit.u_inf
+        err_omit.u_inf > 1e-3 && err_omit.theta_inf > 1e-3,
+        "OmitMomentumTermsControl must break multi-step parity > 1e-3 (u={:.3e}, th={:.3e})",
+        err_omit.u_inf,
+        err_omit.theta_inf
     );
 
     // 2. SkipProjectionControl omits pressure projection.
@@ -266,14 +271,17 @@ fn pr1_multi_step_uniform_mac_parity_full_physics_and_controls() {
         OctreeProjectionControl::SkipProjectionControl,
     )
     .unwrap();
-    let err_skip = measure_uniform_parity_steps(&mut mac_ref2, &mut oct_skip, None, None, 0.05, 5);
+    let err_skip = measure_uniform_parity_steps(&mut mac_ref2, &mut oct_skip, None, None, 0.05, 15);
     assert!(
-        err_skip.u_inf > 1e-3 && err_skip.oct_div > 1e-3,
-        "SkipProjectionControl must break parity and divergence > 1e-3"
+        err_skip.u_inf > 1e-3 && err_skip.theta_inf > 1e-3 && err_skip.oct_div > 1e-3,
+        "SkipProjectionControl must break parity and divergence > 1e-3 (u={:.3e}, th={:.3e}, div={:.3e})",
+        err_skip.u_inf,
+        err_skip.theta_inf,
+        err_skip.oct_div
     );
 
     eprintln!(
-        "PR1: caseA=(u={:.3e}, th={:.3e}, p={:.3e}), caseB=(u={:.3e}, th={:.3e}, p={:.3e}), caseC=(u={:.3e}, th={:.3e}, p={:.3e}), omit_u={:.3e}, skip_u={:.3e}",
+        "PR1: caseA=(u={:.3e}, th={:.3e}, p={:.3e}), caseB=(u={:.3e}, th={:.3e}, p={:.3e}), caseC=(u={:.3e}, th={:.3e}, p={:.3e}), omit=(u={:.3e}, th={:.3e}), skip=(u={:.3e}, th={:.3e})",
         err_a.u_inf,
         err_a.theta_inf,
         err_a.p_inf,
@@ -284,7 +292,9 @@ fn pr1_multi_step_uniform_mac_parity_full_physics_and_controls() {
         err_c.theta_inf,
         err_c.p_inf,
         err_omit.u_inf,
-        err_skip.u_inf
+        err_omit.theta_inf,
+        err_skip.u_inf,
+        err_skip.theta_inf
     );
 }
 
@@ -426,13 +436,19 @@ fn pr3_graded_octree_hydrostatic_rest_obstacles_and_zero_gravity_drift() {
     let dims = grid.dims;
 
     type StratCase<'a> = (&'a str, f64, HydrostaticReference, fn(f64) -> f64);
-    let cases: [StratCase<'_>; 4] = [
+    let cases: [StratCase<'_>; 5] = [
         ("linear_none_ref", 0.0, HydrostaticReference::None, |z| 1.5 + 0.75 * z),
         (
             "linear_with_ref",
             0.0,
             HydrostaticReference::Linear { theta0: 1.5, dtheta_dz: 0.75, z0: 0.0 },
             |z| 1.5 + 0.75 * z,
+        ),
+        (
+            "quadratic_with_ref",
+            0.0,
+            HydrostaticReference::Quadratic { c0: 0.8, c1: -0.5, c2: 0.18, z0: 0.0 },
+            quadratic_stratification,
         ),
         (
             "nonlinear_profile",
@@ -650,7 +666,21 @@ fn pr4_multi_fluid_air_and_water_parity_and_graded_rest() {
         assert!(err.u_inf <= 1e-12, "{} parity u_inf={:.3e}", mat.name, err.u_inf);
         assert!(err.theta_inf <= 1e-12, "{} parity theta_inf={:.3e}", mat.name, err.theta_inf);
         assert!(err.p_inf <= 1e-12, "{} parity p_inf={:.3e}", mat.name, err.p_inf);
-        assert!(err.phi_rel <= 1e-12, "{} parity phi_rel={:.3e}", mat.name, err.phi_rel);
+        assert!(
+            err.div_diff <= 1e-12 && err.oct_div <= 1e-12,
+            "{} parity div_diff={:.3e}, oct_div={:.3e}",
+            mat.name,
+            err.div_diff,
+            err.oct_div
+        );
+        assert!(err.mass_rel <= 1e-13, "{} parity mass_rel={:.3e}", mat.name, err.mass_rel);
+        assert!(
+            err.phi_rel <= 1e-12 && err.phi_abs <= 1e-15,
+            "{} parity phi_rel={:.3e}, phi_abs={:.3e}",
+            mat.name,
+            err.phi_rel,
+            err.phi_abs
+        );
 
         // Paired failing control: OmitMomentumTermsControl breaks uniform parity > 1e-3.
         let mut mac_bad = FluidGridF64::new(udims, fparams, uniform_obstacle_mask(udims)).unwrap();
@@ -670,7 +700,8 @@ fn pr4_multi_fluid_air_and_water_parity_and_graded_rest() {
             bad_par.u_inf
         );
 
-        // 2. 30-step graded 2:1 octree hydrostatic rest with physical nu and zero gravity drift.
+        // 2. 30-step graded 2:1 octree hydrostatic rest with physical nu and zero gravity drift
+        // (both zero-anomaly Profile and non-zero-signal Linear/None reference).
         let oparams = OctreeFluidParams {
             nu: mat.nu_phys,
             kappa: 0.0,
@@ -704,6 +735,34 @@ fn pr4_multi_fluid_air_and_water_parity_and_graded_rest() {
         assert!(max_div <= 1e-12, "{} graded rest div={max_div:.3e}", mat.name);
         assert!(mass_err <= 1e-13, "{} graded rest mass={mass_err:.3e}", mat.name);
         assert!(max_drift <= 1e-12, "{} graded rest drift={max_drift:.3e}", mat.name);
+
+        // Non-zero-signal linear stratification (HydrostaticReference::None) over 30 steps.
+        let lin_params = OctreeFluidParams { hydrostatic_ref: HydrostaticReference::None, ..oparams };
+        let mut lin_rest =
+            OctreeFluidState::new(graded.clone(), Some(graded_mask.clone()), lin_params).unwrap();
+        for (i, &leaf) in lin_rest.op.grid.leaves().iter().enumerate() {
+            if lin_rest.op.fluid[i] != 0 {
+                lin_rest.theta[i] = 1.2 + 0.6 * leaf.centre(&graded.dims).z;
+            }
+        }
+        let lin_mass0 = lin_rest.scalar_mass();
+        let lin_phi0 = graded_resp.contribute_fluid_state(&lin_rest).unwrap().total_phase_rad;
+        assert!(lin_phi0.abs() > 1e-9, "{} linear rest must have non-zero baseline signal", mat.name);
+        let mut lin_max_u = 0.0_f64;
+        let mut lin_max_div = 0.0_f64;
+        let mut lin_max_drift = 0.0_f64;
+        for _ in 0..30 {
+            let rep = lin_rest.step(0.05).unwrap();
+            lin_max_u = lin_max_u.max(lin_rest.max_speed());
+            lin_max_div = lin_max_div.max(rep.max_div_after);
+            let phi_t = graded_resp.contribute_fluid_state(&lin_rest).unwrap().total_phase_rad;
+            lin_max_drift = lin_max_drift.max((phi_t - lin_phi0).abs());
+        }
+        let lin_mass_err = rel_err(lin_rest.scalar_mass(), lin_mass0);
+        assert!(lin_max_u <= 1e-12, "{} lin rest ||u||_inf={lin_max_u:.3e}", mat.name);
+        assert!(lin_max_div <= 1e-12, "{} lin rest div={lin_max_div:.3e}", mat.name);
+        assert!(lin_mass_err <= 1e-13, "{} lin rest mass={lin_mass_err:.3e}", mat.name);
+        assert!(lin_max_drift <= 1e-12, "{} lin rest drift={lin_max_drift:.3e}", mat.name);
 
         // Paired failing control: NonWellBalancedBuoyancyControl on the same graded grid & material.
         let mut bad_rest = OctreeFluidState::new(
@@ -743,7 +802,7 @@ fn pr4_multi_fluid_air_and_water_parity_and_graded_rest() {
         assert!(diff_rest.max_speed() <= 1e-12);
 
         eprintln!(
-            "PR4 ({}): parity=(u={:.3e}, th={:.3e}, p={:.3e}, phi={:.3e}, bad_u={:.3e}), rest=(u={max_u:.3e}, div={max_div:.3e}, drift={max_drift:.3e}, bad_u={bad_u:.3e})",
+            "PR4 ({}): parity=(u={:.3e}, th={:.3e}, p={:.3e}, phi={:.3e}, bad_u={:.3e}), rest_nl=(u={max_u:.3e}, div={max_div:.3e}, drift={max_drift:.3e}), rest_lin=(u={lin_max_u:.3e}, div={lin_max_div:.3e}, drift={lin_max_drift:.3e}), bad_u={bad_u:.3e}",
             mat.name, err.u_inf, err.theta_inf, err.p_inf, err.phi_rel, bad_par.u_inf,
         );
     }
@@ -798,8 +857,16 @@ cav_validate::case! {
             )
             .unwrap();
             let oct_resp = OctreeResponseMap::build_readout(&oct.op.grid, spec).unwrap();
-            let err = measure_uniform_parity_steps(&mut mac, &mut oct, Some(&mac_resp), Some(&oct_resp), 0.05, 10);
-            worst = worst.max(err.u_inf).max(err.theta_inf).max(err.p_inf).max(err.phi_rel);
+            let err = measure_uniform_parity_steps(&mut mac, &mut oct, Some(&mac_resp), Some(&oct_resp), 0.05, 15);
+            assert!(err.mass_rel <= 1e-13);
+            worst = worst
+                .max(err.u_inf)
+                .max(err.theta_inf)
+                .max(err.p_inf)
+                .max(err.div_diff)
+                .max(err.oct_div)
+                .max(err.phi_rel)
+                .max(err.phi_abs);
         }
 
         let graded = build_multi_level_graded_grid(4);
@@ -823,13 +890,18 @@ cav_validate::case! {
                     rest.theta[i] = 1.2 + 0.6 * leaf.centre(&graded.dims).z;
                 }
             }
+            let mass0 = rest.scalar_mass();
             let phi0 = g_resp.contribute_fluid_state(&rest).unwrap().total_phase_rad;
             for _ in 0..20 {
                 let rep = rest.step(0.05).unwrap();
-                worst = worst.max(rest.max_speed()).max(rep.max_div_after);
+                let phi_t = g_resp.contribute_fluid_state(&rest).unwrap().total_phase_rad;
+                worst = worst
+                    .max(rest.max_speed())
+                    .max(rep.max_div_after)
+                    .max((phi_t - phi0).abs());
             }
-            let phi_t = g_resp.contribute_fluid_state(&rest).unwrap().total_phase_rad;
-            worst = worst.max((phi_t - phi0).abs());
+            let mass_err = rel_err(rest.scalar_mass(), mass0);
+            assert!(mass_err <= 1e-13);
 
             let mut bad = OctreeFluidState::new(
                 graded.clone(),
@@ -840,9 +912,17 @@ cav_validate::case! {
                 },
             )
             .unwrap();
-            bad.theta = rest.theta.clone();
-            let _ = bad.step(0.05).unwrap();
-            assert!(bad.max_speed() > 1e-4);
+            for (i, &leaf) in bad.op.grid.leaves().iter().enumerate() {
+                if bad.op.fluid[i] != 0 {
+                    bad.theta[i] = 1.2 + 0.6 * leaf.centre(&graded.dims).z;
+                }
+            }
+            let bad_phi0 = g_resp.contribute_fluid_state(&bad).unwrap().total_phase_rad;
+            for _ in 0..20 {
+                let _ = bad.step(0.05).unwrap();
+            }
+            let bad_phi_t = g_resp.contribute_fluid_state(&bad).unwrap().total_phase_rad;
+            assert!(bad.max_speed() > 1e-4 && (bad_phi_t - bad_phi0).abs() > 1e-9);
         }
 
         cav_validate::Measured::Error(worst)

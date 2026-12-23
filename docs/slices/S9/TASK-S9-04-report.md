@@ -63,29 +63,30 @@ Let $(\mathcal{T}, \mathcal{F})$ be a 2:1 balanced octree (`OctreeGrid`, `Octree
 
 ## 3. Verification Results
 
-### Measured results (`cav-core::fluid::octree_parity_tests`, `0.348 s` across 5 tests)
-- **PR1 (`pr1_multi_step_uniform_mac_parity_full_physics_and_controls`, `0.183 s`):**
+### Measured results (`cav-core::fluid::octree_parity_tests`, `0.520 s` across 5 tests)
+- **PR1 (`pr1_multi_step_uniform_mac_parity_full_physics_and_controls`, `0.296 s`):**
   - Case A (`ForwardEuler`, `TvdVanLeer`, empty box, $\nu=3.0\times 10^{-3}$, $\kappa=4.0\times 10^{-3}$, 18 steps): `u_inf = 5.169e-15`, `theta_inf = 1.119e-13`, `p_inf = 2.968e-14`.
   - Case B (`SspRk2`, `Central`, interior obstacle, Dirichlet thermal BCs, `DomainWallSlip::slab_y_free_slip()`, 15 steps): `u_inf = 1.882e-15`, `theta_inf = 3.908e-14`, `p_inf = 7.077e-15`.
-  - Case C (`SspRk3`, `UpwindFirstOrder`, free-slip, 12 steps): `u_inf = 2.280e-15`, `theta_inf = 2.309e-14`, `p_inf = 1.801e-14`.
-  - Paired failing controls: `OmitMomentumTermsControl` `u_inf = 6.678e-3` (`> 1e-3`); `SkipProjectionControl` `u_inf = 2.057e-2` (`> 1e-3`).
-- **PR2 (`pr2_uniform_gravity_interferometer_readout_parity_and_controls`, `0.207 s`):**
+  - Case C (`SspRk3`, `UpwindFirstOrder`, free-slip, 15 steps): `u_inf = 2.280e-15`, `theta_inf = 2.309e-14`, `p_inf = 3.542e-14`.
+  - Paired failing controls: `OmitMomentumTermsControl` (`u_inf = 6.678e-3`, `theta_inf = 1.850e-2`, both `> 1e-3`); `SkipProjectionControl` (`u_inf = 5.817e-2`, `theta_inf = 3.814e-1`, both `> 1e-3`).
+- **PR2 (`pr2_uniform_gravity_interferometer_readout_parity_and_controls`, `0.281 s`):**
   - Empty box & solid obstacle over 16 steps (`AION-10` gradiometer): `worst_phi_rel = 2.745e-15` (`<= 1e-12`), `worst_phi_abs = 3.903e-18` rad (`<= 1e-12`), per-cell phase contribution `cell_err = 5.034e-13` (`<= 1e-12`).
   - Paired failing controls: `OmitGeometryWeightControl` `omit_geom_rel = 1.073e3` (`> 1e-2`); `SkipProjectionControl` `skip_phi_rel = 2.305e-2` (`> 1e-2`).
-- **PR3 (`pr3_graded_octree_hydrostatic_rest_obstacles_and_zero_gravity_drift`, `0.160 s`):**
+- **PR3 (`pr3_graded_octree_hydrostatic_rest_obstacles_and_zero_gravity_drift`, `0.280 s`):**
   - Multi-level graded 2:1 octree (`max_level = 4`, levels `{0, 1, 2, 3}`, T-junctions on all 3 axes `X, Y, Z`, two interior solid blocks/cavities) over 40 steps ($\Delta t = 0.05$ s, $\nu = 1.5\times 10^{-5}$):
-    - `linear_none_ref` (`HydrostaticReference::None`): `||u||_inf = 1.210e-14` m/s, `max |div u| = 5.534e-14`, `mass_err = 0.000e0`, `drift = 1.388e-17` rad; `NonWellBalancedBuoyancyControl`: `bad_u = 6.736e-2` m/s, `bad_drift = 3.252e-6` rad.
+    - `linear_none_ref` (`HydrostaticReference::None`): `||u||_inf = 1.210e-14` m/s, `max |div u| = 5.533e-14`, `mass_err = 0.000e0`, `drift = 1.388e-17` rad; `NonWellBalancedBuoyancyControl`: `bad_u = 6.736e-2` m/s, `bad_drift = 3.252e-6` rad.
     - `linear_with_ref` (`HydrostaticReference::Linear`): `||u||_inf = 0.000e0` m/s, `max |div u| = 0.000e0`, `mass_err = 0.000e0`, `drift = 0.000e0` rad; `NonWellBalancedBuoyancyControl`: `bad_u = 6.736e-2` m/s, `bad_drift = 3.252e-6` rad.
+    - `quadratic_with_ref` (`HydrostaticReference::Quadratic`): `||u||_inf = 2.962e-17` m/s, `max |div u| = 4.937e-17`, `mass_err = 0.000e0`, `drift = 0.000e0` rad; `NonWellBalancedBuoyancyControl`: `bad_u = 6.266e-2` m/s, `bad_drift = 4.326e-6` rad.
     - `nonlinear_profile` (`HydrostaticReference::Profile`): `||u||_inf = 0.000e0` m/s, `max |div u| = 0.000e0`, `mass_err = 0.000e0`, `drift = 0.000e0` rad; `NonWellBalancedBuoyancyControl`: `bad_u = 9.439e-2` m/s, `bad_drift = 7.286e-6` rad.
     - `constant_diffusive` ($\kappa = 2.1\times 10^{-5}$, adiabatic): `||u||_inf = 7.707e-15` m/s, `max |div u| = 3.255e-14`, `mass_err = 0.000e0`, `drift = 6.939e-18` rad.
   - `UnbalancedTJunctionFluxControl` broke operator symmetry (`> 1e-2`), and `SkipBalanceControl` failed `check_balanced()` and was rejected by `OctreePoissonOperator::build`.
-- **PR4 (`pr4_multi_fluid_air_and_water_parity_and_graded_rest`, `0.279 s`):**
-  - **Air** ($\rho_0 = 1.225\ \text{kg/m}^3$, $\beta = 3.4\times 10^{-3}\ \text{K}^{-1}$): uniform parity `(u=4.462e-15, theta=1.172e-13, p=2.528e-14, phi=1.233e-15, bad_u=6.764e-3)`, 30-step graded rest `(u=0.000e0, div=0.000e0, drift=0.000e0, bad_u=4.760e-3)`.
-  - **Water** ($\rho_0 = 1000.0\ \text{kg/m}^3$, $\beta = 2.1\times 10^{-4}\ \text{K}^{-1}$): uniform parity `(u=3.246e-15, theta=9.237e-13, p=1.502e-14, phi=2.075e-15, bad_u=5.489e-3)`, 30-step graded rest `(u=0.000e0, div=0.000e0, drift=0.000e0, bad_u=2.940e-4)`.
-- **PR5 (`validation_octree_uniform_parity_and_graded_rest` / `fluid.octree_uniform_parity_and_graded_rest`, `0.176 s`):**
-  - Passed (`<= 1e-12` across air & water uniform parity + interferometer readout + graded hydrostatic rest; `NonWellBalancedBuoyancyControl` fails `> 1e-4` m/s).
+- **PR4 (`pr4_multi_fluid_air_and_water_parity_and_graded_rest`, `0.395 s`):**
+  - **Air** ($\rho_0 = 1.225\ \text{kg/m}^3$, $\beta = 3.4\times 10^{-3}\ \text{K}^{-1}$): uniform parity `(u=4.462e-15, theta=1.172e-13, p=2.528e-14, phi=1.233e-15, bad_u=6.764e-3)`, 30-step graded rest nonlinear `(u=0.000e0, div=0.000e0, drift=0.000e0)`, 30-step graded rest linear non-zero-signal `(u=1.579e-16, div=1.110e-15, drift=0.000e0)`, `bad_u=4.760e-3`.
+  - **Water** ($\rho_0 = 1000.0\ \text{kg/m}^3$, $\beta = 2.1\times 10^{-4}\ \text{K}^{-1}$): uniform parity `(u=3.246e-15, theta=9.237e-13, p=1.502e-14, phi=2.075e-15, bad_u=5.489e-3)`, 30-step graded rest nonlinear `(u=0.000e0, div=0.000e0, drift=0.000e0)`, 30-step graded rest linear non-zero-signal `(u=4.067e-16, div=2.734e-15, drift=0.000e0)`, `bad_u=2.940e-4`.
+- **PR5 (`validation_octree_uniform_parity_and_graded_rest` / `fluid.octree_uniform_parity_and_graded_rest`, `0.227 s`):**
+  - Passed (`<= 1e-12` across air & water uniform parity + interferometer readout + step-by-step graded hydrostatic rest; `NonWellBalancedBuoyancyControl` fails `> 1e-4` m/s and gravity drift `> 1e-9` rad).
 
 ### Verification ledger (via `cargo-s25.ps1`)
 - **Formatting:** `cargo fmt --check` — passed (exit `0`).
 - **Clippy:** `cargo clippy -p cav-core --tests -- -D warnings` — passed (exit `0`).
-- **`cav-core` fluid quick suite (`cargo test -p cav-core --lib fluid -- --skip slow_ --skip gpu_`):** `51 passed; 0 failed; 0 ignored` (`533` filtered out) in `8.74 s` (`+5` quick tests in `fluid::octree_parity_tests`, `0.348 s` via `nextest`).
+- **`cav-core` fluid quick suite (`cargo test -p cav-core --lib fluid -- --skip slow_ --skip gpu_`):** `51 passed; 0 failed; 0 ignored` (`533` filtered out) in `10.26 s` (`+5` quick tests in `fluid::octree_parity_tests`, `0.520 s` via `nextest`).
