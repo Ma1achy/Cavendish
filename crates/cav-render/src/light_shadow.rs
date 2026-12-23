@@ -106,6 +106,10 @@ pub const SLOTS: usize = 4;
 /// The solid voxels (indices from the grid's origin) in a box of voxels `lo..hi`, half-open.
 pub type VoxelSource = Box<dyn Fn([i64; 3], [i64; 3]) -> Vec<[i64; 3]> + Send + Sync>;
 
+/// Directly marks solid blocks inside `block_box` (at `block_shift` resolution) into `grid`
+/// without allocating an intermediate `Vec<[i64; 3]>` voxel list.
+pub type DirectVoxelSource = Box<dyn Fn(u32, Box3, &mut BlockGrid) + Send + Sync>;
+
 /// The blocks a window holds for a level whose clipmap box is `cells` (cells of 2 blocks).
 #[must_use]
 pub fn window_of(cells: &Box3) -> Box3 {
@@ -122,6 +126,7 @@ pub struct ShadowWindows {
     /// `resident[level]` was reset to `None`.
     full_dirty: [bool; LEVELS],
     source: Option<VoxelSource>,
+    direct_source: Option<DirectVoxelSource>,
     /// Blocks asked of the source since the last [`Self::take_asked`], for a counter.
     asked: u64,
 }
@@ -148,6 +153,7 @@ impl ShadowWindows {
             dirty: [false; LEVELS],
             full_dirty: [false; LEVELS],
             source: None,
+            direct_source: None,
             asked: 0,
         }
     }
@@ -169,25 +175,35 @@ impl ShadowWindows {
     /// Whether shadows are on (there is a source).
     #[must_use]
     pub fn on(&self) -> bool {
-        self.source.is_some()
+        self.source.is_some() || self.direct_source.is_some()
     }
 
     /// Sets the world the rays see (or `None`: shadows off) and forgets every window.
     pub fn set_source(&mut self, source: Option<VoxelSource>) {
         self.source = source;
+        self.direct_source = None;
         self.invalidate();
     }
 
-    /// Forgets every cached occupancy window while keeping the current [`VoxelSource`].
+    /// Sets a direct [`BlockGrid`] filler for the world the rays see (or `None`: shadows off) and
+    /// forgets every window, avoiding intermediate `Vec<[i64; 3]>` allocations.
+    pub fn set_direct_source(&mut self, source: Option<DirectVoxelSource>) {
+        self.direct_source = source;
+        self.source = None;
+        self.invalidate();
+    }
+
+    /// Forgets every cached occupancy window while keeping the current voxel source.
     pub fn invalidate(&mut self) {
+        let on = self.on();
         self.resident = [None; LEVELS];
         for g in &mut self.grids {
             *g = BlockGrid::new(g.level());
-            if self.source.is_some() {
+            if on {
                 g.mark_all_z_dirty();
             }
         }
-        self.dirty = [self.source.is_some(); LEVELS];
+        self.dirty = [on; LEVELS];
         self.full_dirty = [true; LEVELS];
     }
 
@@ -253,7 +269,9 @@ impl ShadowWindows {
     /// # Panics
     /// When the box (with the range) is wider than the window.
     pub fn sync(&mut self, level: usize, cells: &Box3) -> bool {
-        let Some(source) = &self.source else { return false };
+        if self.source.is_none() && self.direct_source.is_none() {
+            return false;
+        }
         let want = window_of(cells);
         assert!(
             (0..3).all(|a| want.hi[a] - want.lo[a] <= i64::from(WINDOW)),
@@ -282,8 +300,12 @@ impl ShadowWindows {
                 grid.clear_box(e.lo, e.hi);
             }
             self.asked += e.cells();
-            for v in source(e.lo.map(|b| b << block_shift), e.hi.map(|b| b << block_shift)) {
-                grid.mark_voxel(v);
+            if let Some(direct) = &self.direct_source {
+                direct(block_shift, e, grid);
+            } else if let Some(source) = &self.source {
+                for v in source(e.lo.map(|b| b << block_shift), e.hi.map(|b| b << block_shift)) {
+                    grid.mark_voxel(v);
+                }
             }
         }
         self.resident[level] = Some(want);

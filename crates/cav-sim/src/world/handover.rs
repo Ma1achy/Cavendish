@@ -37,7 +37,7 @@
 //!
 //! Allowed dependencies: `std`, `cav-core`, [`crate::world::cut`], [`crate::world::clipmap`].
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 use cav_core::voxel::world::ChunkKey;
 
@@ -118,8 +118,8 @@ impl Default for Handover {
 }
 
 /// Every strict ancestor of a node of `nodes`, up to `top`.
-fn strict_ancestors(nodes: &BTreeSet<NodeKey>, top: u8) -> BTreeSet<NodeKey> {
-    let mut out = BTreeSet::new();
+fn strict_ancestors(nodes: &HashSet<NodeKey>, top: u8) -> HashSet<NodeKey> {
+    let mut out = HashSet::with_capacity(nodes.len().saturating_mul(2));
     for &(mut level, mut key) in nodes {
         while level < top {
             key = key.parent();
@@ -133,7 +133,7 @@ fn strict_ancestors(nodes: &BTreeSet<NodeKey>, top: u8) -> BTreeSet<NodeKey> {
 }
 
 /// Whether some strict ancestor of `node` is in `set`.
-fn under(set: &BTreeSet<NodeKey>, node: NodeKey, top: u8) -> bool {
+fn under(set: &HashSet<NodeKey>, node: NodeKey, top: u8) -> bool {
     (node.0 + 1..=top).any(|m| set.contains(&(m, ancestor(node.0, node.1, m))))
 }
 
@@ -279,6 +279,12 @@ impl Handover {
         self.drawn.iter().copied()
     }
 
+    /// Read-only reference to the drawn node set.
+    #[must_use]
+    pub const fn drawn_set(&self) -> &BTreeSet<NodeKey> {
+        &self.drawn
+    }
+
     /// The number of steps taken.
     #[must_use]
     pub fn frames(&self) -> u64 {
@@ -324,7 +330,10 @@ impl Handover {
         let mut drawn_changed = self.drawn.len() != before_retain_len;
 
         // The roots, as each becomes ready.
-        let covered: BTreeSet<ChunkKey> = self.drawn.iter().map(|&(l, k)| ancestor(l, k, top)).collect();
+        let mut covered: HashSet<ChunkKey> = HashSet::with_capacity(source.roots().len().max(16));
+        for &(l, k) in &self.drawn {
+            covered.insert(ancestor(l, k, top));
+        }
         for key in source.roots() {
             let node = (top, key);
             if covered.contains(&key) || source.info(top, key).empty {
@@ -337,9 +346,10 @@ impl Handover {
             }
         }
 
-        let wanted: BTreeSet<NodeKey> = wanted.iter().copied().collect();
-        let above = strict_ancestors(&wanted, top);
-        let worth = strict_ancestors(&needed.iter().copied().collect(), top);
+        let wanted_set: HashSet<NodeKey> = wanted.iter().copied().collect();
+        let above = strict_ancestors(&wanted_set, top);
+        let needed_set: HashSet<NodeKey> = needed.iter().copied().collect();
+        let worth = strict_ancestors(&needed_set, top);
         let mut passes = 0;
         loop {
             if passes >= Self::pass_cap(top) {
@@ -393,7 +403,7 @@ impl Handover {
             let parents: BTreeSet<NodeKey> = self
                 .drawn
                 .iter()
-                .filter(|&&n| n.0 < top && under(&wanted, n, top))
+                .filter(|&&n| n.0 < top && under(&wanted_set, n, top))
                 .map(|&(l, k)| (l + 1, k.parent()))
                 .collect();
             for parent in parents {
@@ -430,7 +440,7 @@ impl Handover {
         // What was held at the end of the last pass and has moved since is not held.
         step.held = held
             .iter()
-            .filter(|n| self.drawn.contains(n) || above.contains(n) || under(&wanted, **n, top))
+            .filter(|n| self.drawn.contains(n) || above.contains(n) || under(&wanted_set, **n, top))
             .count() as u32;
         // What is waited for and became unneeded (its parent moved on) is not waited for.
         step.waiting = waiting.into_iter().filter(|n| !self.drawn.contains(n)).collect();
@@ -476,7 +486,7 @@ impl Coverage {
     /// walks every level-0 brick each call.
     pub fn defects(&mut self, source: &dyn CutSource, drawn: &[NodeKey]) -> (u64, u64) {
         let top = source.top_level();
-        let set: BTreeSet<NodeKey> = drawn.iter().copied().collect();
+        let set: HashSet<NodeKey> = drawn.iter().copied().collect();
         let mut overlaps = 0;
         let mut covered = 0;
         for &node in &set {
