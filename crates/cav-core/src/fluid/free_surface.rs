@@ -91,11 +91,16 @@ pub struct FreeSurfaceParams {
     pub rho_water: f64,
     /// Liquid kinematic viscosity `nu`, `m^2/s` (default `1.0e-6`).
     pub nu: f64,
-    /// Gravitational acceleration magnitude `g`, `m/s^2` acting in `-z` (default `9.81`).
+    /// Gravitational acceleration magnitude `g`, `m/s^2` (default `9.81`).
     pub gravity: f64,
+    /// Unit (or non-zero) gravity direction vector (default `-Z`, `(0, 0, -1)`).
+    pub gravity_dir: Vec3,
     /// Hydrostatic reference surface height `z_ref`, metres, defining
-    /// `p_ref(z) = rho_water * gravity * (z_ref - z)` (default `0.0`).
+    /// `p_ref(z) = rho_water * gravity * (z_ref - z)` when `ref_point` is `None` (default `0.0`).
     pub z_ref: f64,
+    /// Optional 3D reference free-surface point `x_ref` for tilted-gravity hydrostatic subtraction
+    /// `p_ref(x) = rho_water * g_vec · (x - x_ref)` (when `None`, defaults to `(0, 0, z_ref)`).
+    pub ref_point: Option<Vec3>,
     /// PCG stopping tolerance on liquid divergence / scaled residual (default `1e-12`).
     pub pressure_tol: f64,
     /// Maximum PCG iterations per pressure projection (default `500`).
@@ -118,7 +123,9 @@ impl Default for FreeSurfaceParams {
             rho_water: 1000.0,
             nu: 1.0e-6,
             gravity: crate::constants::LOCAL_GRAVITY,
+            gravity_dir: Vec3::new(0.0, 0.0, -1.0),
             z_ref: 0.0,
+            ref_point: None,
             pressure_tol: 1e-12,
             pressure_max_iters: 500,
             theta_min: 1e-3,
@@ -149,6 +156,18 @@ impl FreeSurfaceParams {
                 return Err(FluidError::InvalidParams(format!("{name} must be finite, got {val}")));
             }
         }
+        if !self.gravity_dir.x.is_finite()
+            || !self.gravity_dir.y.is_finite()
+            || !self.gravity_dir.z.is_finite()
+            || self.gravity_dir.length() <= 1e-15
+        {
+            return Err(FluidError::InvalidParams("gravity_dir must be finite and non-zero".into()));
+        }
+        if let Some(rp) = self.ref_point
+            && (!rp.x.is_finite() || !rp.y.is_finite() || !rp.z.is_finite())
+        {
+            return Err(FluidError::InvalidParams("ref_point must be finite".into()));
+        }
         if self.rho_water <= 0.0 {
             return Err(FluidError::InvalidParams("rho_water must be > 0".into()));
         }
@@ -167,6 +186,18 @@ impl FreeSurfaceParams {
             return Err(FluidError::InvalidParams("level_set_band_cells must be >= 1".into()));
         }
         Ok(())
+    }
+
+    /// Returns the effective 3D gravity vector `g * gravity_dir.normalised()`, `m/s^2`.
+    #[must_use]
+    pub fn effective_gravity_vec(&self) -> Vec3 {
+        self.gravity_dir.normalised() * self.gravity
+    }
+
+    /// Returns the effective 3D hydrostatic reference point `x_ref`, metres.
+    #[must_use]
+    pub fn effective_ref_point(&self) -> Vec3 {
+        self.ref_point.unwrap_or_else(|| Vec3::new(0.0, 0.0, self.z_ref))
     }
 }
 
@@ -279,23 +310,20 @@ fn volume_sorted_half(m1: f64, m2: f64, m3: f64, alpha: f64) -> f64 {
     if alpha <= m2 {
         return (3.0 * alpha * alpha - 3.0 * m1 * alpha + m1 * m1) / (6.0 * m2 * m3);
     }
-    let alpha_mid = m3.min(m12);
-    if alpha <= alpha_mid {
-        let a3 = alpha * alpha * alpha;
-        let d1 = alpha - m1;
-        let d2 = alpha - m2;
-        return (a3 - d1 * d1 * d1 - d2 * d2 * d2) / (6.0 * m1 * m2 * m3);
-    }
-    if m3 >= 0.5 {
-        // Planar prism regime: linear in alpha.
+    if m3 >= 0.5 && alpha >= m12 {
+        // Planar prism regime: linear in alpha (checked before cubic branch so alpha == m12 is exact).
         return (2.0 * alpha - m12) / (2.0 * m3);
     }
-    // All three corners truncated (m3 < alpha <= 0.5).
-    let a3 = alpha * alpha * alpha;
-    let d1 = alpha - m1;
+    // Factor alpha^3 - (alpha - m1)^3 = m1 * (3*alpha^2 - 3*m1*alpha + m1^2) to avoid
+    // catastrophic cancellation when m1 << m2.
+    let base = (3.0 * alpha * alpha - 3.0 * m1 * alpha + m1 * m1) / (6.0 * m2 * m3);
     let d2 = alpha - m2;
+    let d2_term = (d2 * d2 * d2) / (6.0 * m1 * m2 * m3);
+    if alpha <= m3 {
+        return base - d2_term;
+    }
     let d3 = alpha - m3;
-    (a3 - d1 * d1 * d1 - d2 * d2 * d2 - d3 * d3 * d3) / (6.0 * m1 * m2 * m3)
+    base - d2_term - (d3 * d3 * d3) / (6.0 * m1 * m2 * m3)
 }
 
 /// Exact Scardovelli–Zaleski (2000) analytical inverse `alpha(fill)` in `[0, 1]` such that
@@ -399,13 +427,16 @@ fn volume_deriv_sorted_half(m1: f64, m2: f64, m3: f64, alpha: f64) -> f64 {
         return 0.0;
     }
     let a = alpha.min(0.5);
-    let p0 = a * a;
-    let p1 = if a > m1 { (a - m1) * (a - m1) } else { 0.0 };
+    if a <= m1 {
+        return (a * a) / (2.0 * m1 * m2 * m3);
+    }
+    // Factor a^2 - (a - m1)^2 = m1 * (2*a - m1) to eliminate cancellation when m1 << m2.
+    let base = (2.0 * a - m1) / (2.0 * m2 * m3);
     let p2 = if a > m2 { (a - m2) * (a - m2) } else { 0.0 };
     let p3 = if a > m3 { (a - m3) * (a - m3) } else { 0.0 };
     let m12 = m1 + m2;
     let n3 = if a > m12 { (a - m12) * (a - m12) } else { 0.0 };
-    (p0 - p1 - p2 - p3 + n3) / (2.0 * m1 * m2 * m3)
+    base - (p2 + p3 - n3) / (2.0 * m1 * m2 * m3)
 }
 
 /// Exact liquid volume inside an axis-aligned sub-box `[lo, hi] <= [0, 1]^3` for the PLIC
@@ -547,6 +578,7 @@ impl ClsvofGrid {
             return Err(FluidError::InvalidParams(format!("z_surf must be finite, got {z_surf}")));
         }
         self.params.z_ref = z_surf;
+        self.params.ref_point = Some(Vec3::new(0.0, 0.0, z_surf));
         let h = self.dims.h;
         for k in 0..self.dims.nz {
             let z_lo = self.dims.origin.z + (k as f64) * h;
@@ -555,6 +587,61 @@ impl ClsvofGrid {
                 for i in 0..self.dims.nx {
                     let c = self.dims.cell_idx(i, j, k);
                     self.fill[c] = if self.mask.solid[c] != 0 { 0.0 } else { frac };
+                }
+            }
+        }
+        self.reset_state_after_fill();
+        Ok(())
+    }
+
+    /// Initialises a tilted flat hydrostatic free surface passing through `plane_point` with
+    /// outward liquid-to-air normal `outward_normal` (liquid where
+    /// `outward_normal · (x - plane_point) <= 0`), aligns `params.gravity_dir = -normal`,
+    /// sets `params.ref_point = Some(plane_point)`, computes exact analytical cell fill fractions,
+    /// derives `phi_ls`, and resets [`MassLedger`].
+    ///
+    /// # Errors
+    /// Returns [`FluidError::InvalidParams`] if `plane_point` or `outward_normal` is non-finite or
+    /// `outward_normal` is zero.
+    pub fn set_hydrostatic_plane(
+        &mut self,
+        plane_point: Vec3,
+        outward_normal: Vec3,
+    ) -> Result<(), FluidError> {
+        if !plane_point.x.is_finite() || !plane_point.y.is_finite() || !plane_point.z.is_finite() {
+            return Err(FluidError::InvalidParams("plane_point must be finite".into()));
+        }
+        let norm_len = outward_normal.length();
+        if !norm_len.is_finite() || norm_len <= 1e-15 {
+            return Err(FluidError::InvalidParams("outward_normal must be finite and non-zero".into()));
+        }
+        let n = outward_normal * (1.0 / norm_len);
+        self.params.gravity_dir = -n;
+        self.params.ref_point = Some(plane_point);
+        self.params.z_ref = plane_point.z;
+
+        let h = self.dims.h;
+        let s1 = n.x.abs() + n.y.abs() + n.z.abs();
+        let neg_sum = if n.x < 0.0 { n.x } else { 0.0 }
+            + if n.y < 0.0 { n.y } else { 0.0 }
+            + if n.z < 0.0 { n.z } else { 0.0 };
+
+        for k in 0..self.dims.nz {
+            for j in 0..self.dims.ny {
+                for i in 0..self.dims.nx {
+                    let c = self.dims.cell_idx(i, j, k);
+                    if self.mask.solid[c] != 0 {
+                        self.fill[c] = 0.0;
+                        continue;
+                    }
+                    let cell_lo = Vec3::new(
+                        self.dims.origin.x + i as f64 * h,
+                        self.dims.origin.y + j as f64 * h,
+                        self.dims.origin.z + k as f64 * h,
+                    );
+                    let s_unit = n.dot(plane_point - cell_lo) / h;
+                    let alpha = (s_unit - neg_sum) / s1;
+                    self.fill[c] = plic_volume_unit(n, alpha);
                 }
             }
         }
@@ -1731,9 +1818,7 @@ impl ClsvofGrid {
         let pressure = self.project_ghost_fluid_pressure(dt)?;
 
         // 4. Extrapolate projected velocity into narrow air band for smooth free-surface advection.
-        if self.params.control != FreeSurfaceControl::FullPressureControl {
-            self.extrapolate_velocity_into_air(2);
-        }
+        self.extrapolate_velocity_into_air(2);
 
         // Compute discrete divergence on liquid cells (before VOF advection changes fill).
         let max_div_liquid = self.compute_liquid_divergence();
@@ -1875,15 +1960,62 @@ impl ClsvofGrid {
         m
     }
 
+    /// Maximum velocity magnitude across active liquid faces (`L-L` and `L-A`), `m/s`.
+    #[must_use]
+    pub fn max_liquid_speed(&self) -> f64 {
+        let (nx, ny, nz) = (self.dims.nx, self.dims.ny, self.dims.nz);
+        let mut m = 0.0_f64;
+        for k in 0..nz {
+            for j in 0..ny {
+                for i in 1..nx {
+                    let idx = self.dims.u_idx(i, j, k);
+                    if self.mask.ax[idx] > 0.0
+                        && (self.is_liquid(self.dims.cell_idx(i - 1, j, k))
+                            || self.is_liquid(self.dims.cell_idx(i, j, k)))
+                    {
+                        m = nan_max(m, self.u[idx].abs());
+                    }
+                }
+            }
+        }
+        for k in 0..nz {
+            for j in 1..ny {
+                for i in 0..nx {
+                    let idx = self.dims.v_idx(i, j, k);
+                    if self.mask.ay[idx] > 0.0
+                        && (self.is_liquid(self.dims.cell_idx(i, j - 1, k))
+                            || self.is_liquid(self.dims.cell_idx(i, j, k)))
+                    {
+                        m = nan_max(m, self.v[idx].abs());
+                    }
+                }
+            }
+        }
+        for k in 1..nz {
+            for j in 0..ny {
+                for i in 0..nx {
+                    let idx = self.dims.w_idx(i, j, k);
+                    if self.mask.az[idx] > 0.0
+                        && (self.is_liquid(self.dims.cell_idx(i, j, k - 1))
+                            || self.is_liquid(self.dims.cell_idx(i, j, k)))
+                    {
+                        m = nan_max(m, self.w[idx].abs());
+                    }
+                }
+            }
+        }
+        m
+    }
+
     /// Computes `(kinetic_energy_j, potential_energy_j)` over all liquid mass cells.
     #[must_use]
     pub fn kinetic_and_potential_energy(&self) -> (f64, f64) {
         let h = self.dims.h;
         let cell_mass_full = self.params.rho_water * h * h * h;
+        let g_vec = self.params.effective_gravity_vec();
         let mut ke = 0.0_f64;
         let mut pe = 0.0_f64;
         for k in 0..self.dims.nz {
-            let z_rel = (k as f64 + 0.5) * h;
             for j in 0..self.dims.ny {
                 for i in 0..self.dims.nx {
                     let c = self.dims.cell_idx(i, j, k);
@@ -1891,7 +2023,8 @@ impl ClsvofGrid {
                         continue;
                     }
                     let m = self.fill[c] * cell_mass_full;
-                    pe += m * self.params.gravity * z_rel;
+                    let rel = self.dims.cell_centre(i, j, k) - self.dims.origin;
+                    pe += m * (-g_vec.dot(rel));
                     let uc = 0.5 * (self.face_vel_x(i, j, k) + self.face_vel_x(i + 1, j, k));
                     let vc = 0.5 * (self.face_vel_y(i, j, k) + self.face_vel_y(i, j + 1, k));
                     let wc = 0.5 * (self.face_vel_z(i, j, k) + self.face_vel_z(i, j, k + 1));
@@ -1911,6 +2044,7 @@ impl ClsvofGrid {
         let no_slip = self.params.no_slip;
         let wall_slip = self.params.wall_slip;
         let full_pressure_ctrl = self.params.control == FreeSurfaceControl::FullPressureControl;
+        let g_vec = self.params.effective_gravity_vec();
         let band_limit = 2.5 * h;
 
         // X-faces.
@@ -1982,7 +2116,12 @@ impl ClsvofGrid {
                     let duz = if w_avg >= 0.0 { uc - u_zm } else { u_zp - uc };
                     let adv = (uc * dux + v_avg * duy + w_avg * duz) * inv_h;
                     let lap = (u_xm + u_xp + u_ym + u_yp + u_zm + u_zp - 6.0 * uc) * inv_h2;
-                    self.u_tmp[idx] = uc + dt * (nu * lap - adv);
+                    let body_x = if full_pressure_ctrl && (self.is_liquid(c_l) || self.is_liquid(c_r)) {
+                        g_vec.x
+                    } else {
+                        0.0
+                    };
+                    self.u_tmp[idx] = uc + dt * (nu * lap - adv + body_x);
                 }
             }
         }
@@ -2056,7 +2195,12 @@ impl ClsvofGrid {
                     let dvz = if w_avg >= 0.0 { vc - v_zm } else { v_zp - vc };
                     let adv = (u_avg * dvx + vc * dvy + w_avg * dvz) * inv_h;
                     let lap = (v_xm + v_xp + v_ym + v_yp + v_zm + v_zp - 6.0 * vc) * inv_h2;
-                    self.v_tmp[idx] = vc + dt * (nu * lap - adv);
+                    let body_y = if full_pressure_ctrl && (self.is_liquid(c_l) || self.is_liquid(c_r)) {
+                        g_vec.y
+                    } else {
+                        0.0
+                    };
+                    self.v_tmp[idx] = vc + dt * (nu * lap - adv + body_y);
                 }
             }
         }
@@ -2072,9 +2216,7 @@ impl ClsvofGrid {
                     }
                     let c_l = self.dims.cell_idx(i, j, k - 1);
                     let c_r = self.dims.cell_idx(i, j, k);
-                    let in_band = self.phi_ls[c_l] < band_limit || self.phi_ls[c_r] < band_limit;
-                    let has_liquid_occ = self.fill[c_l] > 0.0 || self.fill[c_r] > 0.0;
-                    if !in_band && !(full_pressure_ctrl && has_liquid_occ) {
+                    if self.phi_ls[c_l] >= band_limit && self.phi_ls[c_r] >= band_limit {
                         self.w_tmp[idx] = 0.0;
                         continue;
                     }
@@ -2132,8 +2274,11 @@ impl ClsvofGrid {
                     let dwz = if wc >= 0.0 { wc - w_zm } else { w_zp - wc };
                     let adv = (u_avg * dwx + v_avg * dwy + wc * dwz) * inv_h;
                     let lap = (w_xm + w_xp + w_ym + w_yp + w_zm + w_zp - 6.0 * wc) * inv_h2;
-                    let body_z =
-                        if full_pressure_ctrl && has_liquid_occ { -self.params.gravity } else { 0.0 };
+                    let body_z = if full_pressure_ctrl && (self.is_liquid(c_l) || self.is_liquid(c_r)) {
+                        g_vec.z
+                    } else {
+                        0.0
+                    };
                     self.w_tmp[idx] = wc + dt * (nu * lap - adv + body_z);
                 }
             }
@@ -2150,8 +2295,8 @@ impl ClsvofGrid {
         let (nx, ny, nz) = (self.dims.nx, self.dims.ny, self.dims.nz);
         let n_cells = self.dims.cell_count();
         let h = self.dims.h;
-        let g = self.params.gravity;
-        let z_ref = self.params.z_ref;
+        let g_vec = self.params.effective_gravity_vec();
+        let ref_point = self.params.effective_ref_point();
         let theta_min = self.params.theta_min;
         let full_pressure_ctrl = self.params.control == FreeSurfaceControl::FullPressureControl;
         let h2_over_dt = (h * h) / dt;
@@ -2175,14 +2320,14 @@ impl ClsvofGrid {
                     active_count += 1;
 
                     let phi_c = self.phi_ls[c];
-                    let z_c = self.dims.origin.z + (k as f64 + 0.5) * h;
+                    let x_c = self.dims.cell_centre(i, j, k);
                     let mut d_sum = 0.0_f64;
                     let mut dirichlet_rhs = 0.0_f64;
 
                     let check_nb = |cond: bool,
                                     open: f64,
                                     nb_idx: usize,
-                                    z_nb: f64,
+                                    x_nb: Vec3,
                                     d_sum: &mut f64,
                                     dirichlet_rhs: &mut f64,
                                     has_dir: &mut bool| {
@@ -2204,8 +2349,8 @@ impl ClsvofGrid {
                             *d_sum += w;
                             *has_dir = true;
                             if !full_pressure_ctrl {
-                                let z_gamma = z_c + theta * (z_nb - z_c);
-                                let p_gamma_kin = g * (z_gamma - z_ref);
+                                let x_gamma = x_c + (x_nb - x_c) * theta;
+                                let p_gamma_kin = -g_vec.dot(x_gamma - ref_point);
                                 *dirichlet_rhs += w * p_gamma_kin;
                             }
                         }
@@ -2217,7 +2362,7 @@ impl ClsvofGrid {
                             true,
                             self.mask.ax[self.dims.u_idx(i, j, k)],
                             nb,
-                            z_c,
+                            Vec3::new(x_c.x - h, x_c.y, x_c.z),
                             &mut d_sum,
                             &mut dirichlet_rhs,
                             &mut has_dirichlet[c],
@@ -2229,7 +2374,7 @@ impl ClsvofGrid {
                             true,
                             self.mask.ax[self.dims.u_idx(i + 1, j, k)],
                             nb,
-                            z_c,
+                            Vec3::new(x_c.x + h, x_c.y, x_c.z),
                             &mut d_sum,
                             &mut dirichlet_rhs,
                             &mut has_dirichlet[c],
@@ -2241,7 +2386,7 @@ impl ClsvofGrid {
                             true,
                             self.mask.ay[self.dims.v_idx(i, j, k)],
                             nb,
-                            z_c,
+                            Vec3::new(x_c.x, x_c.y - h, x_c.z),
                             &mut d_sum,
                             &mut dirichlet_rhs,
                             &mut has_dirichlet[c],
@@ -2253,7 +2398,7 @@ impl ClsvofGrid {
                             true,
                             self.mask.ay[self.dims.v_idx(i, j + 1, k)],
                             nb,
-                            z_c,
+                            Vec3::new(x_c.x, x_c.y + h, x_c.z),
                             &mut d_sum,
                             &mut dirichlet_rhs,
                             &mut has_dirichlet[c],
@@ -2265,7 +2410,7 @@ impl ClsvofGrid {
                             true,
                             self.mask.az[self.dims.w_idx(i, j, k)],
                             nb,
-                            z_c - h,
+                            Vec3::new(x_c.x, x_c.y, x_c.z - h),
                             &mut d_sum,
                             &mut dirichlet_rhs,
                             &mut has_dirichlet[c],
@@ -2277,7 +2422,7 @@ impl ClsvofGrid {
                             true,
                             self.mask.az[self.dims.w_idx(i, j, k + 1)],
                             nb,
-                            z_c + h,
+                            Vec3::new(x_c.x, x_c.y, x_c.z + h),
                             &mut d_sum,
                             &mut dirichlet_rhs,
                             &mut has_dirichlet[c],
@@ -2476,7 +2621,7 @@ impl ClsvofGrid {
 
         // Project active faces (L-L and L-A).
         let dt_over_h = dt / h;
-        let project_pair = |vel: f64, c_l: usize, c_r: usize, z_l: f64, z_r: f64| -> f64 {
+        let project_pair = |vel: f64, c_l: usize, c_r: usize, x_l: Vec3, x_r: Vec3| -> f64 {
             let act_l = active[c_l];
             let act_r = active[c_r];
             match (act_l, act_r) {
@@ -2492,8 +2637,8 @@ impl ClsvofGrid {
                     let p_gamma_kin = if full_pressure_ctrl {
                         0.0
                     } else {
-                        let z_gamma = z_l + theta * (z_r - z_l);
-                        g * (z_gamma - z_ref)
+                        let x_gamma = x_l + (x_r - x_l) * theta;
+                        -g_vec.dot(x_gamma - ref_point)
                     };
                     vel - (dt_over_h / theta) * (p_gamma_kin - self.p_prime[c_l])
                 }
@@ -2508,23 +2653,16 @@ impl ClsvofGrid {
                     let p_gamma_kin = if full_pressure_ctrl {
                         0.0
                     } else {
-                        let z_gamma = z_r + theta * (z_l - z_r);
-                        g * (z_gamma - z_ref)
+                        let x_gamma = x_r + (x_l - x_r) * theta;
+                        -g_vec.dot(x_gamma - ref_point)
                     };
                     vel - (dt_over_h / theta) * (self.p_prime[c_r] - p_gamma_kin)
                 }
-                (false, false) => {
-                    if full_pressure_ctrl {
-                        vel
-                    } else {
-                        0.0
-                    }
-                }
+                (false, false) => 0.0,
             }
         };
 
         for k in 0..nz {
-            let z_c = self.dims.origin.z + (k as f64 + 0.5) * h;
             for j in 0..ny {
                 for i in 1..nx {
                     let idx = self.dims.u_idx(i, j, k);
@@ -2536,14 +2674,13 @@ impl ClsvofGrid {
                         self.u[idx],
                         self.dims.cell_idx(i - 1, j, k),
                         self.dims.cell_idx(i, j, k),
-                        z_c,
-                        z_c,
+                        self.dims.cell_centre(i - 1, j, k),
+                        self.dims.cell_centre(i, j, k),
                     );
                 }
             }
         }
         for k in 0..nz {
-            let z_c = self.dims.origin.z + (k as f64 + 0.5) * h;
             for j in 1..ny {
                 for i in 0..nx {
                     let idx = self.dims.v_idx(i, j, k);
@@ -2555,15 +2692,13 @@ impl ClsvofGrid {
                         self.v[idx],
                         self.dims.cell_idx(i, j - 1, k),
                         self.dims.cell_idx(i, j, k),
-                        z_c,
-                        z_c,
+                        self.dims.cell_centre(i, j - 1, k),
+                        self.dims.cell_centre(i, j, k),
                     );
                 }
             }
         }
         for k in 1..nz {
-            let z_l = self.dims.origin.z + (k as f64 - 0.5) * h;
-            let z_r = z_l + h;
             for j in 0..ny {
                 for i in 0..nx {
                     let idx = self.dims.w_idx(i, j, k);
@@ -2575,8 +2710,8 @@ impl ClsvofGrid {
                         self.w[idx],
                         self.dims.cell_idx(i, j, k - 1),
                         self.dims.cell_idx(i, j, k),
-                        z_l,
-                        z_r,
+                        self.dims.cell_centre(i, j, k - 1),
+                        self.dims.cell_centre(i, j, k),
                     );
                 }
             }
@@ -2825,6 +2960,36 @@ impl ClsvofGrid {
             }
         }
         pts
+    }
+
+    /// Minimum Euclidean distance from world-space point `p` to the nearest reconstructed
+    /// clipped PLIC interface polygon within a `3x3x3` cell neighbourhood (returns `f64::INFINITY`
+    /// if no mixed cell lies nearby).
+    #[must_use]
+    pub fn nearest_plic_distance(&self, p: Vec3) -> f64 {
+        let h = self.dims.h;
+        let ci = ((p.x - self.dims.origin.x) / h).floor() as isize;
+        let cj = ((p.y - self.dims.origin.y) / h).floor() as isize;
+        let ck = ((p.z - self.dims.origin.z) / h).floor() as isize;
+        let i0 = (ci - 1).clamp(0, self.dims.nx as isize - 1) as usize;
+        let i1 = (ci + 1).clamp(0, self.dims.nx as isize - 1) as usize;
+        let j0 = (cj - 1).clamp(0, self.dims.ny as isize - 1) as usize;
+        let j1 = (cj + 1).clamp(0, self.dims.ny as isize - 1) as usize;
+        let k0 = (ck - 1).clamp(0, self.dims.nz as isize - 1) as usize;
+        let k1 = (ck + 1).clamp(0, self.dims.nz as isize - 1) as usize;
+        let mut best = f64::INFINITY;
+        for k in k0..=k1 {
+            for j in j0..=j1 {
+                for i in i0..=i1 {
+                    let c = self.dims.cell_idx(i, j, k);
+                    if let Some(plane) = self.planes[c] {
+                        let centre = self.dims.cell_centre(i, j, k);
+                        best = best.min(plic_polygon_distance(p, centre, h, &plane));
+                    }
+                }
+            }
+        }
+        best
     }
 
     /// Extracts the sub-cell `x` position of the advancing liquid surge front along the floor

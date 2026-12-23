@@ -86,21 +86,21 @@ fn set_divergence_free_3d_vortex(grid: &mut ClsvofGrid, amp_xy: f64, amp_yz: f64
 }
 
 fn run_fs1_plic_and_advection() -> (f64, f64, f64, f64, f64) {
-    // 1. Scardovelli-Zaleski round-trip across octants, axis-aligned, 2D, and 3D corner normals.
-    let normals = [
+    // 1. Scardovelli-Zaleski round-trip across all 8 sign octants, axis-aligned, 2D, and tiny-m1 corner normals.
+    let base_normals = [
         Vec3::new(1.0, 0.0, 0.0),
-        Vec3::new(0.0, -1.0, 0.0),
+        Vec3::new(0.0, 1.0, 0.0),
         Vec3::new(0.0, 0.0, 1.0),
         Vec3::new(1.0, 1.0, 0.0),
-        Vec3::new(-1.0, 0.0, 2.0),
-        Vec3::new(0.0, 3.0, -1.0),
+        Vec3::new(1.0, 0.0, 2.0),
+        Vec3::new(0.0, 3.0, 1.0),
         Vec3::new(1.0, 1.0, 1.0),
-        Vec3::new(-1.0, 1.0, -1.0),
-        Vec3::new(-2.0, -3.0, 4.0),
+        Vec3::new(2.0, 3.0, 4.0),
         Vec3::new(0.2, 0.3, 0.5),
         Vec3::new(0.3, 0.34, 0.36),
         Vec3::new(1e-7, 1e-3, 1.0),
         Vec3::new(1e-9, 0.4, 0.6),
+        Vec3::new(1e-14, 0.4, 0.6),
     ];
     let fills = [
         0.0,
@@ -123,18 +123,43 @@ fn run_fs1_plic_and_advection() -> (f64, f64, f64, f64, f64) {
     ];
     let mut max_roundtrip_err = 0.0_f64;
     let mut max_subbox_err = 0.0_f64;
-    for n in normals {
-        let nu = n.normalised();
-        for &f in &fills {
-            let alpha = plic_alpha_from_volume(nu, f);
-            let v = plic_volume_unit(nu, alpha);
-            max_roundtrip_err = max_roundtrip_err.max((v - f).abs());
+    for base in base_normals {
+        for &sx in &[-1.0_f64, 1.0] {
+            for &sy in &[-1.0_f64, 1.0] {
+                for &sz in &[-1.0_f64, 1.0] {
+                    let n = Vec3::new(sx * base.x, sy * base.y, sz * base.z);
+                    if n.length() <= 1e-15 {
+                        continue;
+                    }
+                    let nu = n.normalised();
+                    for &f in &fills {
+                        let alpha = plic_alpha_from_volume(nu, f);
+                        let v = plic_volume_unit(nu, alpha);
+                        max_roundtrip_err = max_roundtrip_err.max((v - f).abs());
 
-            let split = 0.31;
-            let v_left = plic_subbox_volume(nu, alpha, [0.0, 0.0, 0.0], [split, 1.0, 1.0]);
-            let v_right = plic_subbox_volume(nu, alpha, [split, 0.0, 0.0], [1.0, 1.0, 1.0]);
-            max_subbox_err = max_subbox_err.max(((v_left + v_right) - f).abs());
+                        let split = 0.31;
+                        let v_left = plic_subbox_volume(nu, alpha, [0.0, 0.0, 0.0], [split, 1.0, 1.0]);
+                        let v_right = plic_subbox_volume(nu, alpha, [split, 0.0, 0.0], [1.0, 1.0, 1.0]);
+                        max_subbox_err = max_subbox_err.max(((v_left + v_right) - f).abs());
+                    }
+                }
+            }
         }
+    }
+    // Explicit tiny-m1 cancellation stress test: m1 = 1e-14, m2 = 0.4, m3 = 0.6 at f = 0.5 * (v2 + v_mid).
+    {
+        let m1 = 1e-14_f64;
+        let m2 = 0.4_f64;
+        let m3 = 0.6_f64 - m1;
+        let n_tiny = Vec3::new(m1, m2, m3).normalised();
+        let v2 = (3.0 * m2 * m2 - 3.0 * m1 * m2 + m1 * m1) / (6.0 * m2 * m3);
+        let v_mid = (2.0 * (m1 + m2) - (m1 + m2)) / (2.0 * m3);
+        let f_mid = 0.5 * (v2 + v_mid);
+        let alpha_tiny = plic_alpha_from_volume(n_tiny, f_mid);
+        let v_tiny = plic_volume_unit(n_tiny, alpha_tiny);
+        let err_tiny = (v_tiny - f_mid).abs();
+        max_roundtrip_err = max_roundtrip_err.max(err_tiny);
+        assert!(err_tiny <= 1e-13, "tiny-m1 PLIC round-trip err {err_tiny:.3e} > 1e-13");
     }
     assert!(max_roundtrip_err <= 1e-13, "PLIC round-trip err {max_roundtrip_err:.3e} > 1e-13");
     assert!(max_subbox_err <= 1e-13, "PLIC subbox err {max_subbox_err:.3e} > 1e-13");
@@ -192,7 +217,22 @@ fn run_fs1_plic_and_advection() -> (f64, f64, f64, f64, f64) {
     grid.set_fill_from_sdf(|p| (p - drop_c).length() - drop_r, 8).unwrap();
     let fill_initial = grid.fill.clone();
 
-    // Verify rigid interior translation for 10 steps first.
+    // Verify rigid interior translation for 10 steps first (dx = 10 * 0.25 * 0.04 = 0.10 m = 2*h).
+    let centroid = |g: &ClsvofGrid| -> Vec3 {
+        let mut sum_f = 0.0_f64;
+        let mut sum_x = Vec3::ZERO;
+        for k in 0..g.dims.nz {
+            for j in 0..g.dims.ny {
+                for i in 0..g.dims.nx {
+                    let f = g.fill[g.dims.cell_idx(i, j, k)];
+                    sum_f += f;
+                    sum_x = sum_x + g.dims.cell_centre(i, j, k) * f;
+                }
+            }
+        }
+        sum_x * (1.0 / sum_f)
+    };
+    let com_before = centroid(&grid);
     for k in 0..dims.nz {
         for j in 0..dims.ny {
             for i in 1..dims.nx {
@@ -207,6 +247,22 @@ fn run_fs1_plic_and_advection() -> (f64, f64, f64, f64, f64) {
     }
     assert!(grid.ledger.relative_mass_error() <= 1e-13);
     assert!(grid.ledger.relative_remainder() <= 1e-14);
+    let com_after = centroid(&grid);
+    let com_err = (com_after - (com_before + Vec3::new(0.10, 0.0, 0.0))).length();
+    assert!(com_err <= 0.02 * dims.h, "rigid translation centroid error {com_err:.3e} > 0.02h");
+    let mut shifted_l1 = 0.0_f64;
+    let total_f0: f64 = fill_initial.iter().sum();
+    for k in 0..dims.nz {
+        for j in 0..dims.ny {
+            for i in 2..dims.nx {
+                let f_now = grid.fill[dims.cell_idx(i, j, k)];
+                let f_ref = fill_initial[dims.cell_idx(i - 2, j, k)];
+                shifted_l1 += (f_now - f_ref).abs();
+            }
+        }
+    }
+    let shifted_l1_rel = shifted_l1 / total_f0;
+    assert!(shifted_l1_rel <= 0.05, "rigid translation shifted L1 {shifted_l1_rel:.3e} > 0.05");
 
     // Now run 40-step 3D divergence-free shear/rotation (20 forward, 20 reversed).
     grid.set_fill(&fill_initial).unwrap();
@@ -346,12 +402,38 @@ fn run_fs2_still_water() -> (f64, f64, f64, f64, f64) {
         worst_phi_drift = worst_phi_drift.max(phi_drift);
     }
 
+    // Also verify tilted-gravity flat hydrostatic equilibrium (non-grid-aligned flat surface)
+    // stays at machine rest in production, while FullPressureControl generates genuine spurious
+    // liquid-face currents without any control-only A-A bypasses.
+    let tilt_point = Vec3::new(0.4, 0.2, 0.42);
+    let tilt_normal = Vec3::new(0.25, 0.0, (1.0_f64 - 0.25 * 0.25).sqrt());
+    {
+        let mut tilt_grid = ClsvofGrid::new(
+            dims,
+            mask.clone(),
+            FreeSurfaceParams { rho_water: 1000.0, gravity: 9.81, ..Default::default() },
+        )
+        .unwrap();
+        tilt_grid.set_hydrostatic_plane(tilt_point, tilt_normal).unwrap();
+        let phi0 = tilt_grid.phi_ls.clone();
+        for _ in 0..30 {
+            let rep = tilt_grid.step(dt).unwrap();
+            worst_u = worst_u.max(rep.max_speed);
+            worst_div = worst_div.max(rep.max_div_liquid);
+            worst_mass =
+                worst_mass.max(rep.ledger.relative_mass_error()).max(rep.ledger.relative_remainder());
+        }
+        let phi_drift: f64 =
+            tilt_grid.phi_ls.iter().zip(phi0.iter()).map(|(&a, &b)| (a - b).abs()).fold(0.0, f64::max);
+        worst_phi_drift = worst_phi_drift.max(phi_drift);
+    }
+
     assert!(worst_u <= 1e-12, "FS2 still water max_speed={worst_u:.3e} > 1e-12");
     assert!(worst_div <= 1e-12, "FS2 max_div={worst_div:.3e} > 1e-12");
     assert!(worst_mass <= 1e-13, "FS2 mass_err={worst_mass:.3e} > 1e-13");
     assert!(worst_phi_drift <= 1e-12, "FS2 phi_drift={worst_phi_drift:.3e} > 1e-12");
 
-    // Paired failing control: FullPressureControl on fractional surface z_surf = 3.37 * h.
+    // Paired failing control: FullPressureControl omits hydrostatic subtraction & sub-cell theta.
     let mut bad = ClsvofGrid::new(
         dims,
         mask,
@@ -363,15 +445,18 @@ fn run_fs2_still_water() -> (f64, f64, f64, f64, f64) {
         },
     )
     .unwrap();
-    bad.set_flat_surface(3.37 * dims.h).unwrap();
-    let mut bad_max_u = 0.0_f64;
+    bad.set_hydrostatic_plane(tilt_point, tilt_normal).unwrap();
+    let mut bad_max_liq_u = 0.0_f64;
     for _ in 0..10 {
-        let rep = bad.step(dt).unwrap();
-        bad_max_u = bad_max_u.max(rep.max_speed);
+        let _ = bad.step(dt).unwrap();
+        bad_max_liq_u = bad_max_liq_u.max(bad.max_liquid_speed());
     }
-    assert!(bad_max_u > 1e-4, "FullPressureControl expected ||u||_inf > 1e-4, got {bad_max_u:.3e}");
+    assert!(
+        bad_max_liq_u > 1e-4,
+        "FullPressureControl expected liquid ||u||_inf > 1e-4, got {bad_max_liq_u:.3e}"
+    );
 
-    (worst_u, worst_div, worst_mass, worst_phi_drift, bad_max_u)
+    (worst_u, worst_div, worst_mass, worst_phi_drift, bad_max_liq_u)
 }
 
 #[test]
@@ -459,20 +544,25 @@ fn run_fs3_level_set_accuracy() -> (f64, f64, f64, f64) {
     let rel_vol = (grid.liquid_mass_kg() - analytic_mass).abs() / analytic_mass;
     assert!(rel_vol < 1e-2, "FS3 sphere mass parity {rel_vol:.3e} >= 1e-2");
 
-    // Verify PLIC plane zero-distance matches phi_ls == 0 on every interior mixed cell.
-    let mut max_smooth_plic_gap = 0.0_f64;
-    for k in 2..(dims.nz - 2) {
-        for j in 2..(dims.ny - 2) {
-            for i in 2..(dims.nx - 2) {
-                let c = dims.cell_idx(i, j, k);
-                if let Some(plane) = grid.plic_planes()[c] {
-                    let gap = (plane.signed_dist_centre_m - grid.phi_ls[c]).abs();
-                    max_smooth_plic_gap = max_smooth_plic_gap.max(gap);
-                }
-            }
+    // Non-circular Smooth-vs-PLIC geometric parity: measure Euclidean distance from every
+    // interior zero-level-set crossing point to the nearest reconstructed clipped PLIC polygon.
+    let mut max_smooth_plic_dist = 0.0_f64;
+    for pt in &crossings_sphere {
+        if pt.x > 2.0 * h
+            && pt.x < 18.0 * h
+            && pt.y > 2.0 * h
+            && pt.y < 18.0 * h
+            && pt.z > 2.0 * h
+            && pt.z < 18.0 * h
+        {
+            max_smooth_plic_dist = max_smooth_plic_dist.max(grid.nearest_plic_distance(*pt));
         }
     }
-    assert!(max_smooth_plic_gap <= 1e-14 * h, "FS3 smooth-vs-PLIC mismatch {max_smooth_plic_gap:.3e}");
+    let smooth_plic_err_h = max_smooth_plic_dist / h;
+    assert!(
+        smooth_plic_err_h <= 0.05,
+        "FS3 smooth crossing-to-PLIC polygon dist {smooth_plic_err_h:.4}h > 0.05h"
+    );
 
     (plane_pos_err_h, plane_grad_err, sphere_pos_err_h, sphere_grad_err)
 }
@@ -522,6 +612,11 @@ fn run_fs4_dam_break() -> (f64, f64, f64, f64, f64, f64, f64) {
     assert!(front_adv > 3.0 * h, "dam break front barely moved: {front_adv:.4} <= {:.4}", 3.0 * h);
     assert!(ke_final > 0.0, "dam break kinetic energy must be > 0");
     assert!(pe_final < pe0, "dam break PE must decrease: {pe_final} >= {pe0}");
+    assert!(
+        ke_final <= pe0 - pe_final,
+        "dam break energy bound violated: KE={ke_final:.3e} > dPE={:.3e}",
+        pe0 - pe_final
+    );
 
     let rel_mass = grid.ledger.relative_mass_error();
     let rel_rem = grid.ledger.relative_remainder();
