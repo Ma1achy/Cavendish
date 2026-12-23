@@ -531,8 +531,7 @@ impl Clipmap {
                     }
                 } else {
                     // Less than a layer left of the budget (a ray cap can make it so): whole rows
-                    // of one z-slice, or under a row a run of at least four cells of its
-                    // first row (a workgroup's side).
+                    // of one z-slice, or under a row a run of cells of its first row.
                     let z_slice = if finest_first { center_z.clamp(b.lo[2], b.hi[2] - 1) } else { b.lo[2] };
                     now.lo[2] = z_slice;
                     now.hi[2] = z_slice + 1;
@@ -1139,6 +1138,9 @@ pub struct LightVolume {
     /// backpressure so Chrome's GPU queue cannot stack multiple blind or over-budget `cs_fill`
     /// dispatches (default `false` so headless/sync callers never stall).
     interactive_backpressure: bool,
+    /// True when the most recent [`Self::update`] / [`Self::update_lazy`] skipped planning
+    /// because [`Self::should_wait_for_readback`] returned `true`.
+    last_update_waited: bool,
     /// Analytic near-field emitter cores extracted from the active [`FlatLight`] scene (`TASK-S21-23`).
     haze_cores: Vec<crate::haze::HazeCore>,
     /// Upper cap on the outermost level's voxel shift (default [`MAX_OUTER_SHIFT`]).
@@ -1251,6 +1253,7 @@ impl LightVolume {
             strata: 4,
             fast_partial_vis: false,
             interactive_backpressure: false,
+            last_update_waited: false,
             haze_cores: Vec::new(),
             max_outer_shift: MAX_OUTER_SHIFT,
             max_r_cut: 0.0,
@@ -1695,6 +1698,13 @@ impl LightVolume {
             && self.cap.should_wait_for_readback(self.stats.in_flight())
     }
 
+    /// Whether the most recent [`Self::update`] / [`Self::update_lazy`] skipped planning to wait
+    /// for an in-flight GPU stats read-back.
+    #[must_use]
+    pub const fn last_update_waited(&self) -> bool {
+        self.last_update_waited
+    }
+
     /// Configures whether [`Self::update`] fills finest-to-coarsest levels and slices nearest the
     /// target's `z` plane first.
     pub fn set_finest_first(&mut self, on: bool) {
@@ -1743,8 +1753,9 @@ impl LightVolume {
         self.cap.set_time_cap(ms);
     }
 
-    /// How many occupancy windows have been uploaded (each 2 MiB: a level's box moved, or it was
-    /// first filled), for tests and tools that look for what a slow frame did besides the fill.
+    /// How many occupancy windows have been uploaded (`2 MiB` fine + `32 KiB` macro per level:
+    /// a level's box moved, or it was first filled), for tests and tools that look for what a slow
+    /// frame did besides the fill.
     #[must_use]
     pub fn window_uploads(&self) -> u64 {
         self.uploads
@@ -1842,8 +1853,10 @@ impl LightVolume {
     ) -> Vec<Fill> {
         self.harvest(gpu);
         if self.should_wait_for_readback() {
+            self.last_update_waited = true;
             return Vec::new();
         }
+        self.last_update_waited = false;
         let allowed =
             if self.windows.on() { self.cap.cells_allowed(budget) } else { budget.min(UNSHADOWED_CELLS) };
         let fills = self.clipmap.plan(eye, allowed);
@@ -1863,8 +1876,10 @@ impl LightVolume {
     ) -> Vec<Fill> {
         self.harvest(gpu);
         if self.should_wait_for_readback() {
+            self.last_update_waited = true;
             return Vec::new();
         }
+        self.last_update_waited = false;
         let allowed =
             if self.windows.on() { self.cap.cells_allowed(budget) } else { budget.min(UNSHADOWED_CELLS) };
         let fills = self.clipmap.plan(eye, allowed);
@@ -2282,7 +2297,8 @@ impl LightVolume {
         tex_bytes + buf_bytes
     }
 
-    /// The level-`level` toroidal shadow-occupancy buffer (`256³` bits = `2 MiB`) used by `TopKGpu`.
+    /// The level-`level` toroidal shadow-occupancy buffer (`256³` fine bits + `64³` macro bits =
+    /// `2 MiB + 32 KiB`; `TopKGpu` reads the first `2 MiB`).
     #[must_use]
     pub(crate) fn occ_buffer(&self, level: usize) -> &wgpu::Buffer {
         self.occ[level].raw()

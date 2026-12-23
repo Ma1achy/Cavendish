@@ -572,7 +572,12 @@ impl RayCap {
             }
             _ => u64::MAX,
         };
-        let allowed = requested.min(by_cap).min(by_ceiling).min(by_ramp).min(by_time);
+        let mut allowed = requested.min(by_cap).min(by_ceiling).min(by_ramp).min(by_time);
+        // While uncalibrated on solid-only slices (`history.is_empty()`), keep probing at
+        // `PROBE_CELLS` (4) instead of crawling 1 solid cell per async readback roundtrip.
+        if self.ramp && self.history.is_empty() && self.ceiling > 0 && self.cap != Some(0) {
+            allowed = allowed.max(requested.min(PROBE_CELLS));
+        }
         self.limited = allowed < requested;
         allowed
     }
@@ -823,11 +828,6 @@ impl StatsReadback {
     #[must_use]
     pub fn in_flight(&self) -> usize {
         self.signals.iter().filter(|s| s.load(Ordering::Acquire) == 1).count()
-    }
-
-    /// Non-blocking poll to drive pending `map_async` callbacks.
-    pub fn poll(&self, gpu: &Gpu) {
-        let _ = gpu.device.poll(wgpu::PollType::Poll);
     }
 
     /// The counts that have arrived, oldest slot first; never waits (a non-blocking poll).

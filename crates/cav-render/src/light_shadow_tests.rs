@@ -538,3 +538,26 @@ fn interactive_backpressure_gates_until_readback_lands_and_caps_in_flight() {
     assert!(cap.should_wait_for_readback(1));
     assert!(!cap.should_wait_for_readback(0));
 }
+
+#[test]
+fn interactive_probe_starts_at_probe_cells_and_solid_only_keeps_probe_pace() {
+    let mut cap = RayCap::new(Some(8_000));
+    cap.set_ceiling(600_000);
+    cap.set_prior_rays_per_cell(512.0);
+    cap.set_time_cap(Some(3.0));
+    cap.set_ramp(true);
+
+    // Frame 0 probe matches PROBE_CELLS = 4 (by_ceiling = floor(600_000 / (3 * 512 * 96)) = 4,
+    // by_cap = floor(8_000 / 512) = 15).
+    assert_eq!(cap.cells_allowed(64), PROBE_CELLS);
+
+    // 100%-solid batches (`cells == 0`) keep probing at PROBE_CELLS = 4 rather than 1-cell crawls.
+    for _ in 0..8 {
+        cap.observe(&Measured { rays: 0, steps: 0, clipped: 0, cells: 0, ms: 0.05 });
+        assert_eq!(cap.cells_allowed(64), PROBE_CELLS);
+    }
+
+    // As soon as the first air-cell batch calibrates, growth/time caps take over cleanly.
+    cap.observe(&Measured { rays: 2_048, steps: 10_240, clipped: 0, cells: 4, ms: 0.25 });
+    assert!(cap.cells_allowed(64) >= PROBE_CELLS);
+}

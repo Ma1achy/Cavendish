@@ -753,7 +753,7 @@ fn light_volume_wgsl_validates_in_core_web_and_storage_limit() {
 
 #[test]
 fn packed_ray_cache_tag_and_hash_parity() {
-    let pack = |dx: i32, dy: i32, dz: i32, hit: bool| -> Option<(u32, usize)> {
+    let pack = |dx: i32, dy: i32, dz: i32, clear: bool| -> Option<(u32, usize)> {
         if !(-512..512).contains(&dx) || !(-512..512).contains(&dy) || !(-512..512).contains(&dz) {
             return None;
         }
@@ -763,20 +763,20 @@ fn packed_ray_cache_tag_and_hash_parity() {
         let hy = (dy as u32).wrapping_mul(19_349_663);
         let hz = (dz as u32).wrapping_mul(83_492_791);
         let slot = ((hx ^ hy ^ hz) & 15) as usize;
-        Some((tag | (u32::from(hit) << 31), slot))
+        Some((tag | (u32::from(clear) << 31), slot))
     };
 
     let mut seen_tags = std::collections::HashSet::new();
     for &dx in &[-512, -1, 0, 1, 511] {
         for &dy in &[-512, -1, 0, 1, 511] {
             for &dz in &[-512, -1, 0, 1, 511] {
-                for hit in [false, true] {
-                    let (entry, slot) = pack(dx, dy, dz, hit).expect("in [-512, 511]");
+                for clear in [false, true] {
+                    let (entry, slot) = pack(dx, dy, dz, clear).expect("in [-512, 511]");
                     assert!(slot < 16);
                     let tag = entry & 0x7FFF_FFFF;
                     assert_ne!(tag, 0, "valid bit prevents collision with empty slot 0");
-                    assert_eq!((entry >> 31) != 0, hit);
-                    if !hit {
+                    assert_eq!((entry >> 31) != 0, clear);
+                    if !clear {
                         assert!(seen_tags.insert(tag), "duplicate tag for ({dx}, {dy}, {dz})");
                     }
                 }

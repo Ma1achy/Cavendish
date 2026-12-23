@@ -100,8 +100,9 @@ const MAX_HANDOVER_STREAMS: usize = 16;
 /// Smooth 60 FPS interactive `AutoLightVolume` budget (`OPT-8I`). `complete == true` lifts caps.
 const INTERACTIVE_LIGHT_CELLS_BUDGET: u64 = 64;
 const INTERACTIVE_LIGHT_RAY_CAP: u64 = 8_000;
-const INTERACTIVE_LIGHT_CEILING: u64 = 400_000;
-const INTERACTIVE_LIGHT_TIME_CAP_MS: f64 = 2.0;
+const INTERACTIVE_LIGHT_CEILING: u64 = 600_000;
+const INTERACTIVE_LIGHT_TIME_CAP_MS: f64 = 3.0;
+const INTERACTIVE_LIGHT_PRIOR_RAYS_PER_CELL: f64 = 512.0;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct ReadyReportKey {
@@ -4691,6 +4692,23 @@ struct AutoLightVolume {
     last_fade_tick: Option<web_time::Instant>,
 }
 
+/// Applies post-update `last_target` tracking and computes `auto_light_pending`. When
+/// `waited == true` (backpressure skipped `clipmap.plan`), preserves `last_target` and keeps
+/// `auto_light_pending == true` so settled camera moves are never dropped and `harvest()` keeps
+/// polling until the in-flight readback lands.
+fn finish_auto_light_target(
+    last_target: &mut Option<[f64; 3]>,
+    target_rel: [f64; 3],
+    waited: bool,
+    has_pending: bool,
+    fade_active: bool,
+) -> bool {
+    if !waited {
+        *last_target = Some(target_rel);
+    }
+    fade_active || waited || has_pending
+}
+
 #[cfg(test)]
 fn diff_chunk_keys(prev: &ChunkMap, next: &ChunkMap) -> Vec<ChunkKey> {
     let mut keys = Vec::new();
@@ -7278,7 +7296,7 @@ impl WorldGpu {
             vol.set_fast_partial_vis(true);
             vol.set_finest_first(true);
             vol.set_ramp(true);
-            vol.set_prior_rays_per_cell(2048.0);
+            vol.set_prior_rays_per_cell(INTERACTIVE_LIGHT_PRIOR_RAYS_PER_CELL);
             vol.set_ray_cap(Some(INTERACTIVE_LIGHT_RAY_CAP));
             vol.set_ceiling(INTERACTIVE_LIGHT_CEILING);
             vol.set_time_cap(Some(INTERACTIVE_LIGHT_TIME_CAP_MS));
@@ -7400,7 +7418,7 @@ impl WorldGpu {
                 });
                 active.volume.set_guards(true);
                 active.volume.set_ramp(true);
-                active.volume.set_prior_rays_per_cell(2048.0);
+                active.volume.set_prior_rays_per_cell(INTERACTIVE_LIGHT_PRIOR_RAYS_PER_CELL);
                 active.volume.set_ray_cap(Some(INTERACTIVE_LIGHT_RAY_CAP));
                 active.volume.set_ceiling(INTERACTIVE_LIGHT_CEILING);
                 active.volume.set_time_cap(Some(INTERACTIVE_LIGHT_TIME_CAP_MS));
@@ -7410,15 +7428,27 @@ impl WorldGpu {
                     active.volume.update_lazy(gpu, target_rel, INTERACTIVE_LIGHT_CELLS_BUDGET, &solid);
                 });
             }
-            if target_moved || any_pending || outcome.any_invalidated {
+            let waited = active.volume.last_update_waited();
+            if !waited && (target_moved || any_pending || outcome.any_invalidated) {
                 active.volume.set_fetch(gpu, &active.volume.fetch_for(target_rel));
             }
-            active.last_target = Some(target_rel);
+            let has_pending =
+                (0..crate::light_volume::LEVELS).any(|k| active.volume.clipmap().pending(k) > 0);
+            self.auto_light_pending = finish_auto_light_target(
+                &mut active.last_target,
+                target_rel,
+                waited,
+                has_pending,
+                outcome.begin_fade
+                    || outcome.step_fade_dt.is_some()
+                    || active.volume.relight_fade().is_active(),
+            );
+        } else {
+            self.auto_light_pending = outcome.begin_fade
+                || outcome.step_fade_dt.is_some()
+                || active.volume.relight_fade().is_active()
+                || (0..crate::light_volume::LEVELS).any(|k| active.volume.clipmap().pending(k) > 0);
         }
-        self.auto_light_pending = outcome.begin_fade
-            || outcome.step_fade_dt.is_some()
-            || active.volume.relight_fade().is_active()
-            || (0..crate::light_volume::LEVELS).any(|k| active.volume.clipmap().pending(k) > 0);
         self.light_notes = active.volume.notes();
         self.light = Some(active.volume.fetch_group().clone());
         self.haze_cores = active.volume.haze_cores().to_vec();
@@ -7440,6 +7470,8 @@ impl WorldGpu {
             return;
         }
         let mut submitted_fills = false;
+        let mut waited_for_readback = false;
+        let mut updated_target = None;
         let _ = gpu.checked(|| {
             if pending.begin_fade {
                 active.volume.begin_fade(gpu, encoder);
@@ -7469,13 +7501,26 @@ impl WorldGpu {
                 let fills =
                     active.volume.update(gpu, encoder, *target_rel, INTERACTIVE_LIGHT_CELLS_BUDGET, &solid);
                 submitted_fills = !fills.is_empty();
-                active.volume.set_fetch(gpu, &active.volume.fetch_for(*target_rel));
-                active.last_target = Some(*target_rel);
+                waited_for_readback = active.volume.last_update_waited();
+                if !waited_for_readback {
+                    active.volume.set_fetch(gpu, &active.volume.fetch_for(*target_rel));
+                }
+                updated_target = Some(*target_rel);
             }
         });
         self.auto_light_needs_submit = submitted_fills;
-        self.auto_light_pending = active.volume.relight_fade().is_active()
-            || (0..crate::light_volume::LEVELS).any(|k| active.volume.clipmap().pending(k) > 0);
+        let has_pending = (0..crate::light_volume::LEVELS).any(|k| active.volume.clipmap().pending(k) > 0);
+        self.auto_light_pending = if let Some(target_rel) = updated_target {
+            finish_auto_light_target(
+                &mut active.last_target,
+                target_rel,
+                waited_for_readback,
+                has_pending,
+                active.volume.relight_fade().is_active(),
+            )
+        } else {
+            active.volume.relight_fade().is_active() || has_pending
+        };
         self.light_notes = active.volume.notes();
         self.light = Some(active.volume.fetch_group().clone());
     }
@@ -15533,6 +15578,33 @@ mod tests {
     }
 
     #[test]
+    fn auto_light_backpressure_preserves_settled_camera_move_until_readback_lands() {
+        let mut clip = crate::light_volume::Clipmap::with_side(0.5, 8);
+        let eye_a = [0.0, 0.0, 0.0];
+        while !clip.plan(eye_a, 1 << 20).is_empty() {}
+        assert_eq!((0..crate::light_volume::LEVELS).map(|k| clip.pending(k)).sum::<u64>(), 0);
+        let mut last_target = Some(eye_a);
+
+        // Settled volume receives a camera move while an earlier stats readback is still in flight.
+        // Backpressure skips `clipmap.plan`, so `finish_auto_light_target` must preserve `last_target`
+        // and keep `auto_light_pending == true` even though `clipmap.pending == 0`.
+        let eye_b = [12.0, 0.0, 0.0];
+        let pending_while_waited = finish_auto_light_target(&mut last_target, eye_b, true, false, false);
+        assert!(pending_while_waited, "must stay pending while backpressure waits for readback");
+        assert_eq!(last_target, Some(eye_a), "must not overwrite last_target when planning was skipped");
+        assert_ne!(last_target, Some(eye_b), "camera move must remain detectable on the next frame");
+
+        // Next frame: readback lands (`waited == false`), `target_moved` is still true, and `plan`
+        // generates the cells for `eye_b` before updating `last_target`.
+        let fills = clip.plan(eye_b, 4);
+        assert!(!fills.is_empty(), "camera move to eye_b must be planned once readback lands");
+        let has_pending = (0..crate::light_volume::LEVELS).any(|k| clip.pending(k) > 0);
+        let pending_after = finish_auto_light_target(&mut last_target, eye_b, false, has_pending, false);
+        assert!(pending_after, "remaining cells keep auto_light pending");
+        assert_eq!(last_target, Some(eye_b));
+    }
+
+    #[test]
     #[ignore = "paired Wave 6 release CPU microbenchmark"]
     fn opt_wave6_bench_auto_light_frame0() {
         for scene_name in ["alpine-valley", "aegean-village"] {
@@ -15625,7 +15697,7 @@ mod tests {
             ..Default::default()
         };
         let mut world_gpu = WorldGpu::default();
-        // Interactive frame with chunks not yet streamed: stays pending and advances > 4 cells.
+        // Interactive frame 0 probes `PROBE_CELLS` (4) cells; subsequent frames after readback ramp past it.
         world_gpu.prepare_auto_light(
             &gpu,
             &scene,
@@ -15635,16 +15707,39 @@ mod tests {
             false,
         );
         assert!(world_gpu.has_pending_auto_light());
+        let total = 3 * (crate::light_volume::SIDE as u64).pow(3);
+        let pending_after_one: u64 = {
+            let Some((_, AutoLightState::Active(active))) = &world_gpu.auto_light else {
+                panic!("expected active auto_light volume");
+            };
+            (0..crate::light_volume::LEVELS).map(|k| active.volume.clipmap().pending(k)).sum()
+        };
+        assert_eq!(
+            total - pending_after_one,
+            crate::light_shadow::PROBE_CELLS,
+            "interactive frame 1 probe must start at PROBE_CELLS (filled {})",
+            total - pending_after_one
+        );
+        for _ in 0..4 {
+            let _ = gpu.wait_idle();
+            world_gpu.prepare_auto_light(
+                &gpu,
+                &scene,
+                &frame,
+                &camera,
+                cav_sim::look::EmissiveQuality::LightVolume,
+                false,
+            );
+        }
         let Some((_, AutoLightState::Active(active))) = &world_gpu.auto_light else {
             panic!("expected active auto_light volume");
         };
-        let total = 3 * (crate::light_volume::SIDE as u64).pow(3);
-        let pending_after_one: u64 =
+        let pending_after_ramp: u64 =
             (0..crate::light_volume::LEVELS).map(|k| active.volume.clipmap().pending(k)).sum();
         assert!(
-            total - pending_after_one > crate::light_shadow::PROBE_CELLS,
-            "interactive fill must advance well beyond PROBE_CELLS on frame 1 (filled {})",
-            total - pending_after_one
+            total - pending_after_ramp > crate::light_shadow::PROBE_CELLS,
+            "interactive fill must ramp beyond PROBE_CELLS once readback lands (filled {})",
+            total - pending_after_ramp
         );
 
         // Drain via complete mode, then simulate a newly streamed chunk arriving (`occ_changed`).

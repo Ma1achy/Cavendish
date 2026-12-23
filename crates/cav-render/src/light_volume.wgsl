@@ -455,9 +455,9 @@ fn clear_face(face: u32) -> bool {
             if (entry & 0x7fffffffu) == tag {
                 return (entry >> 31u) != 0u;
             }
-            let hit = shadow_ray(cur_ph, front * 2 + vec3<i32>(1), cur_level);
-            ray_cache[slot] = tag | (u32(hit) << 31u);
-            return hit;
+            let clear = shadow_ray(cur_ph, front * 2 + vec3<i32>(1), cur_level);
+            ray_cache[slot] = tag | (u32(clear) << 31u);
+            return clear;
         }
     }
     return shadow_ray(cur_ph, front * 2 + vec3<i32>(1), cur_level);
