@@ -97,10 +97,15 @@ static NEXT_WORLD_GPU_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::Atom
 /// Maximum simultaneous live per-pane handover streams tracked on one [`WorldGpu`].
 const MAX_HANDOVER_STREAMS: usize = 16;
 
+/// Smooth 60 FPS interactive `AutoLightVolume` budget (`OPT-8F`). `complete == true` lifts caps.
+const INTERACTIVE_LIGHT_CELLS_BUDGET: u64 = 512;
+const INTERACTIVE_LIGHT_RAY_CAP: u64 = 24_000;
+const INTERACTIVE_LIGHT_CEILING: u64 = 1_200_000;
+const INTERACTIVE_LIGHT_TIME_CAP_MS: f64 = 4.0;
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct ReadyReportKey {
     epoch: u64,
-    empty_fp: u64,
     per_chunk: bool,
 }
 
@@ -4284,10 +4289,12 @@ fn empty_l0_keys(empty: &std::collections::HashSet<(u8, ChunkKey)>) -> std::coll
 struct AutoLightCpu {
     occ: ShadowOccupancyLock,
     occ_print: u64,
+    last_occ_ptrs: Option<(usize, usize)>,
     glow_print: u64,
     spec_key: u64,
     last_spec: Option<Box<cav_sim::world::WorldSpec>>,
     known_empty_l0: std::collections::HashSet<ChunkKey>,
+    empty_l0_journal_state: Option<(u64, u64, usize)>,
     full_world_tree: bool,
     last_frame_rev: Option<(u64, u64)>,
     sim_world: Option<Arc<cav_sim::world::World>>,
@@ -4310,13 +4317,46 @@ enum AutoLightOccStep {
 }
 
 impl AutoLightCpu {
+    fn sync_known_empty_l0(&mut self, frame: &WorldFrame, changed_keys: &[ChunkKey]) {
+        let j = &frame.empty_l0_journal;
+        if frame.revision != 0 && j.tracked_rev == frame.revision && j.tracked_len == frame.empty.len() {
+            if let Some((w, epoch, cursor)) = self.empty_l0_journal_state
+                && w == frame.world
+                && epoch == j.epoch
+                && cursor <= j.entries.len()
+            {
+                self.known_empty_l0.extend(j.entries[cursor..].iter().copied());
+                for k in changed_keys {
+                    if frame.chunks.contains_key(k) {
+                        self.known_empty_l0.remove(k);
+                    }
+                }
+                self.empty_l0_journal_state = Some((frame.world, j.epoch, j.entries.len()));
+                return;
+            }
+            self.known_empty_l0.clear();
+            self.known_empty_l0.extend(j.entries.iter().copied());
+            self.empty_l0_journal_state = Some((frame.world, j.epoch, j.entries.len()));
+            return;
+        }
+        self.known_empty_l0.clear();
+        self.known_empty_l0.extend(frame.empty.iter().filter_map(|&(lvl, key)| (lvl == 0).then_some(key)));
+        self.empty_l0_journal_state = None;
+    }
+
     fn check_frame_changes(&mut self, frame: &WorldFrame) -> (bool, bool, u64, u64) {
+        let occ_ptrs = (Arc::as_ptr(&frame.chunks) as usize, Arc::as_ptr(&frame.bricks) as usize);
         let res = if frame.revision != 0 && self.last_frame_rev == Some((frame.world, frame.revision)) {
             (false, false, self.occ_print, self.glow_print)
         } else {
-            let now_print = occupancy_fingerprint(&frame.chunks, &frame.bricks);
+            let (occ_changed, now_print) = if self.last_occ_ptrs == Some(occ_ptrs) {
+                (false, self.occ_print)
+            } else {
+                let p = occupancy_fingerprint(&frame.chunks, &frame.bricks);
+                (self.occ_print != p, p)
+            };
             let glow_print = glow_fingerprint(&frame.glow);
-            (self.occ_print != now_print, self.glow_print != glow_print, now_print, glow_print)
+            (occ_changed, self.glow_print != glow_print, now_print, glow_print)
         };
         self.last_frame_rev = (frame.revision != 0).then_some((frame.world, frame.revision));
         res
@@ -4344,7 +4384,7 @@ impl AutoLightCpu {
         self.glow_print = glow_print;
         self.spec_key = world_spec.full_spec_hash();
         self.last_spec = Some(Box::new(world_spec.clone()));
-        self.known_empty_l0 = empty_l0_keys(&frame.empty);
+        self.sync_known_empty_l0(frame, &[]);
         // Always rebuild `World` on glow/material changes (`WorldSpec::hash` omits appearance).
         let sim_world = Arc::new(cav_sim::world::World::new(world_spec));
         self.sim_world = Some(Arc::clone(&sim_world));
@@ -4371,7 +4411,8 @@ impl AutoLightCpu {
         max_block_shift: u8,
     ) -> AutoLightOccStep {
         let prev_snapshot = Arc::clone(&self.occ.read().unwrap_or_else(std::sync::PoisonError::into_inner));
-        let changed_boxes = diff_occupancy_voxel_boxes(&prev_snapshot, &frame.chunks, &frame.bricks, 64);
+        let (changed_boxes, diff_keys) =
+            diff_occupancy_voxel_boxes_with_keys(&prev_snapshot, &frame.chunks, &frame.bricks, 64);
         let next_spec_key = self.spec_hash_if_changed(world_spec);
         let spec_changed = next_spec_key.is_some();
         if let Some(cur_spec_key) = next_spec_key {
@@ -4385,9 +4426,8 @@ impl AutoLightCpu {
                 || (self.known_empty_l0.contains(k) && frame.chunks.contains_key(k))
         };
         let (changed_keys, has_chunk_edit) = if matches!(&changed_boxes, Some(b) if !b.is_empty()) {
-            let keys = diff_chunk_keys(&prev_snapshot.chunks, &frame.chunks);
-            let has_edit = keys.iter().any(is_chunk_edit);
-            (keys, has_edit)
+            let has_edit = diff_keys.iter().any(is_chunk_edit);
+            (diff_keys, has_edit)
         } else {
             (Vec::new(), false)
         };
@@ -4399,6 +4439,8 @@ impl AutoLightCpu {
             *guard = Arc::clone(&next_snapshot);
         }
         self.occ_print = now_print;
+        self.last_occ_ptrs = Some((Arc::as_ptr(&frame.chunks) as usize, Arc::as_ptr(&frame.bricks) as usize));
+        let mut sync_changed_keys: Vec<ChunkKey> = Vec::new();
         let step = match changed_boxes {
             Some(boxes) if boxes.is_empty() => AutoLightOccStep::NoBoxes,
             None => AutoLightOccStep::Overflow,
@@ -4424,7 +4466,7 @@ impl AutoLightCpu {
                     let filter_to_edits =
                         self.full_world_tree && !spec_changed && !self.emitter_tree.is_empty();
                     let mut emitter_dirty_chunks = Vec::new();
-                    for k in changed_keys {
+                    for &k in &changed_keys {
                         if filter_to_edits && !is_chunk_edit(&k) {
                             continue;
                         }
@@ -4505,6 +4547,7 @@ impl AutoLightCpu {
                         }
                     }
                 }
+                sync_changed_keys = changed_keys;
                 let has_interactive_chunk_edit = has_chunk_edit || (spec_changed && emitter_updated);
                 AutoLightOccStep::Boxes {
                     boxes,
@@ -4516,7 +4559,7 @@ impl AutoLightCpu {
                 }
             }
         };
-        self.known_empty_l0 = empty_l0_keys(&frame.empty);
+        self.sync_known_empty_l0(frame, &sync_changed_keys);
         step
     }
 }
@@ -4528,6 +4571,7 @@ struct AutoLightVolume {
     last_fade_tick: Option<web_time::Instant>,
 }
 
+#[cfg(test)]
 fn diff_chunk_keys(prev: &ChunkMap, next: &ChunkMap) -> Vec<ChunkKey> {
     let mut keys = Vec::new();
     let mut it_a = prev.iter().peekable();
@@ -4738,8 +4782,10 @@ enum AutoLightState {
 struct AutoLightLaunch {
     occ: ShadowOccupancyLock,
     occ_print: u64,
+    occ_ptrs: (usize, usize),
     glow_print: u64,
     known_empty_l0: std::collections::HashSet<ChunkKey>,
+    empty_l0_journal_state: Option<(u64, u64, usize)>,
     last_frame_rev: Option<(u64, u64)>,
 }
 
@@ -4749,11 +4795,20 @@ impl AutoLightLaunch {
             chunks: Arc::clone(&frame.chunks),
             bricks: Arc::clone(&frame.bricks),
         })));
+        let j = &frame.empty_l0_journal;
+        let (known_empty_l0, empty_l0_journal_state) =
+            if frame.revision != 0 && j.tracked_rev == frame.revision && j.tracked_len == frame.empty.len() {
+                (j.entries.iter().copied().collect(), Some((frame.world, j.epoch, j.entries.len())))
+            } else {
+                (empty_l0_keys(&frame.empty), None)
+            };
         Self {
             occ,
             occ_print: occupancy_fingerprint(&frame.chunks, &frame.bricks),
+            occ_ptrs: (Arc::as_ptr(&frame.chunks) as usize, Arc::as_ptr(&frame.bricks) as usize),
             glow_print: glow_fingerprint(&frame.glow),
-            known_empty_l0: empty_l0_keys(&frame.empty),
+            known_empty_l0,
+            empty_l0_journal_state,
             last_frame_rev: (frame.revision != 0).then_some((frame.world, frame.revision)),
         }
     }
@@ -4793,6 +4848,9 @@ pub struct WorldGpu {
     manual_light: bool,
     /// Lazily compiled & streamed scene [`crate::light_volume::LightVolume`] keyed by `frame.world`.
     auto_light: Option<(u64, AutoLightState)>,
+    /// Precompiled [`crate::light_volume::LightVolumePipelines`] cached across scene loads so
+    /// switching worlds never recompiles `light_volume.wgsl` / `light_fade.wgsl`.
+    light_volume_pipelines: Option<Arc<crate::light_volume::LightVolumePipelines>>,
     /// In-flight off-thread `(World::new + build_flat_light_and_tree)` build for frame 0.
     auto_light_job: Option<auto_light_worker::AutoLightJob>,
     /// Launch-time occupancy/glow snapshot paired with [`Self::auto_light_job`].
@@ -5043,11 +5101,9 @@ pub struct WorldGpu {
     seal_cache: Option<SealCache>,
     /// Incremented whenever any L0 mesh, coarse surface, or coarse brick state changes.
     seal_cache_epoch: u64,
-    /// Cached `GpuReady` readiness set key `(seal_cache_epoch, empty_fp, per_chunk)` and set.
+    /// Cached `GpuReady` readiness set key `(seal_cache_epoch, per_chunk)` and set.
     ready_report_key: Option<ReadyReportKey>,
-    ready_report_cache: std::collections::BTreeSet<(u8, ChunkKey)>,
-    /// Cached `empty_xor` fingerprint for `(frame.world, frame.revision)` when `frame.revision != 0`.
-    last_empty_fp: Option<(u64, u64, u64)>,
+    ready_report_cache: Arc<std::collections::BTreeSet<(u8, ChunkKey)>>,
     /// Last `(frame.world, frame.revision)` processed by `prepare_handover_with_hiz` eviction.
     last_evict_rev: Option<(u64, u64)>,
     /// True when a handover stream was removed/evicted since the last eviction sweep.
@@ -5272,7 +5328,10 @@ fn chunk_cells_contains(cells: &ChunkCells, key: u32) -> bool {
     cells.leaves.get(at).is_some_and(|leaf| leaf.key <= key)
 }
 
+#[cfg(test)]
 const MAX_SHADOW_VOXELS: usize = 2_000_000;
+
+type VoxelBoxList = Vec<([i64; 3], [i64; 3])>;
 
 /// Fingerprints `frame.chunks` and `frame.bricks` by key + `Arc` pointer without allocating so we
 /// avoid re-cloning on idle frames.
@@ -5312,14 +5371,16 @@ fn any_nonempty_brick_covers(bricks: &BrickMap, key: ChunkKey) -> bool {
 }
 
 /// Collects finest-voxel `[lo, hi)` boxes whose shadow/solid occupancy changed between `prev` and
-/// `next` snapshots. Returns `None` if more than `max_boxes` distinct boxes changed.
-fn diff_occupancy_voxel_boxes(
+/// `next` snapshots, along with differing `L0` chunk keys in a single lockstep merge scan.
+/// Returns `(None, Vec::new())` if more than `max_boxes` distinct boxes changed.
+fn diff_occupancy_voxel_boxes_with_keys(
     prev: &ShadowOccupancy,
     next_chunks: &ChunkMap,
     next_bricks: &BrickMap,
     max_boxes: usize,
-) -> Option<Vec<([i64; 3], [i64; 3])>> {
+) -> (Option<VoxelBoxList>, Vec<ChunkKey>) {
     let mut boxes = Vec::new();
+    let mut diff_keys = Vec::new();
     let mut push_box = |lo: [i64; 3], hi: [i64; 3]| -> bool {
         if boxes.len() >= max_boxes {
             return false;
@@ -5335,59 +5396,66 @@ fn diff_occupancy_voxel_boxes(
         match (it_a.peek(), it_b.peek()) {
             (None, None) => break,
             (Some(&(ka, ca)), None) => {
+                diff_keys.push(*ka);
                 let empty_uncovered = ca.leaves.is_empty()
                     && !any_nonempty_brick_covers(&prev.bricks, *ka)
                     && !any_nonempty_brick_covers(next_bricks, *ka);
                 if !empty_uncovered {
                     let vlo = [ka.x * 32, ka.y * 32, ka.z * 32];
                     if !push_box(vlo, [vlo[0] + 32, vlo[1] + 32, vlo[2] + 32]) {
-                        return None;
+                        return (None, Vec::new());
                     }
                 }
                 it_a.next();
             }
             (None, Some(&(kb, cb))) => {
+                diff_keys.push(*kb);
                 let empty_uncovered = cb.leaves.is_empty()
                     && !any_nonempty_brick_covers(&prev.bricks, *kb)
                     && !any_nonempty_brick_covers(next_bricks, *kb);
                 if !empty_uncovered {
                     let vlo = [kb.x * 32, kb.y * 32, kb.z * 32];
                     if !push_box(vlo, [vlo[0] + 32, vlo[1] + 32, vlo[2] + 32]) {
-                        return None;
+                        return (None, Vec::new());
                     }
                 }
                 it_b.next();
             }
             (Some(&(ka, ca)), Some(&(kb, cb))) => match ka.cmp(kb) {
                 std::cmp::Ordering::Less => {
+                    diff_keys.push(*ka);
                     let empty_uncovered = ca.leaves.is_empty()
                         && !any_nonempty_brick_covers(&prev.bricks, *ka)
                         && !any_nonempty_brick_covers(next_bricks, *ka);
                     if !empty_uncovered {
                         let vlo = [ka.x * 32, ka.y * 32, ka.z * 32];
                         if !push_box(vlo, [vlo[0] + 32, vlo[1] + 32, vlo[2] + 32]) {
-                            return None;
+                            return (None, Vec::new());
                         }
                     }
                     it_a.next();
                 }
                 std::cmp::Ordering::Greater => {
+                    diff_keys.push(*kb);
                     let empty_uncovered = cb.leaves.is_empty()
                         && !any_nonempty_brick_covers(&prev.bricks, *kb)
                         && !any_nonempty_brick_covers(next_bricks, *kb);
                     if !empty_uncovered {
                         let vlo = [kb.x * 32, kb.y * 32, kb.z * 32];
                         if !push_box(vlo, [vlo[0] + 32, vlo[1] + 32, vlo[2] + 32]) {
-                            return None;
+                            return (None, Vec::new());
                         }
                     }
                     it_b.next();
                 }
                 std::cmp::Ordering::Equal => {
-                    if !Arc::ptr_eq(ca, cb) && !(ca.leaves.is_empty() && cb.leaves.is_empty()) {
-                        let vlo = [ka.x * 32, ka.y * 32, ka.z * 32];
-                        if !push_box(vlo, [vlo[0] + 32, vlo[1] + 32, vlo[2] + 32]) {
-                            return None;
+                    if !Arc::ptr_eq(ca, cb) {
+                        diff_keys.push(*ka);
+                        if !(ca.leaves.is_empty() && cb.leaves.is_empty()) {
+                            let vlo = [ka.x * 32, ka.y * 32, ka.z * 32];
+                            if !push_box(vlo, [vlo[0] + 32, vlo[1] + 32, vlo[2] + 32]) {
+                                return (None, Vec::new());
+                            }
                         }
                     }
                     it_a.next();
@@ -5408,7 +5476,7 @@ fn diff_occupancy_voxel_boxes(
                     let span = 32i64 << ka.0;
                     let vlo = [ka.1.x * span, ka.1.y * span, ka.1.z * span];
                     if !push_box(vlo, [vlo[0] + span, vlo[1] + span, vlo[2] + span]) {
-                        return None;
+                        return (None, Vec::new());
                     }
                 }
                 ba.next();
@@ -5418,7 +5486,7 @@ fn diff_occupancy_voxel_boxes(
                     let span = 32i64 << kb.0;
                     let vlo = [kb.1.x * span, kb.1.y * span, kb.1.z * span];
                     if !push_box(vlo, [vlo[0] + span, vlo[1] + span, vlo[2] + span]) {
-                        return None;
+                        return (None, Vec::new());
                     }
                 }
                 bb.next();
@@ -5429,7 +5497,7 @@ fn diff_occupancy_voxel_boxes(
                         let span = 32i64 << ka.0;
                         let vlo = [ka.1.x * span, ka.1.y * span, ka.1.z * span];
                         if !push_box(vlo, [vlo[0] + span, vlo[1] + span, vlo[2] + span]) {
-                            return None;
+                            return (None, Vec::new());
                         }
                     }
                     ba.next();
@@ -5439,7 +5507,7 @@ fn diff_occupancy_voxel_boxes(
                         let span = 32i64 << kb.0;
                         let vlo = [kb.1.x * span, kb.1.y * span, kb.1.z * span];
                         if !push_box(vlo, [vlo[0] + span, vlo[1] + span, vlo[2] + span]) {
-                            return None;
+                            return (None, Vec::new());
                         }
                     }
                     bb.next();
@@ -5449,7 +5517,7 @@ fn diff_occupancy_voxel_boxes(
                         let span = 32i64 << ka.0;
                         let vlo = [ka.1.x * span, ka.1.y * span, ka.1.z * span];
                         if !push_box(vlo, [vlo[0] + span, vlo[1] + span, vlo[2] + span]) {
-                            return None;
+                            return (None, Vec::new());
                         }
                     }
                     ba.next();
@@ -5459,7 +5527,16 @@ fn diff_occupancy_voxel_boxes(
         }
     }
 
-    Some(boxes)
+    (Some(boxes), diff_keys)
+}
+
+fn diff_occupancy_voxel_boxes(
+    prev: &ShadowOccupancy,
+    next_chunks: &ChunkMap,
+    next_bricks: &BrickMap,
+    max_boxes: usize,
+) -> Option<Vec<([i64; 3], [i64; 3])>> {
+    diff_occupancy_voxel_boxes_with_keys(prev, next_chunks, next_bricks, max_boxes).0
 }
 
 /// Checks whether any brick in `bricks` covers finest voxel `p` (`L1..=L6`, finest first).
@@ -5652,6 +5729,7 @@ fn fill_shadow_block_grid_from_maps(
 /// Enumerates occupied representative voxel coordinates in half-open box `lo..hi` strictly from
 /// the already-resident `L0` chunks and coarse `Brick` bitgrids (`step` matches the `256³` block
 /// granularity `1, 2, 4` for levels `0, 1, 2`).
+#[cfg(test)]
 fn collect_solid_voxels_from_maps(
     chunks: &ChunkMap,
     bricks: &BrickMap,
@@ -6542,6 +6620,7 @@ impl WorldGpu {
             haze_grid_origin: if keep_manual { self.haze_grid_origin } else { cav_core::Vec3::ZERO },
             haze_cell0_m: if keep_manual { self.haze_cell0_m } else { None },
             auto_light: None,
+            light_volume_pipelines: self.light_volume_pipelines.take(),
             auto_light_job: None,
             auto_light_launch: None,
             background_auto_light: self.background_auto_light,
@@ -7069,15 +7148,20 @@ impl WorldGpu {
                     return;
                 }
             };
-            let mut vol = crate::light_volume::LightVolume::new(gpu, grid.pitch);
+            let light_pipelines = self
+                .light_volume_pipelines
+                .get_or_insert_with(|| Arc::new(crate::light_volume::LightVolumePipelines::new(gpu)))
+                .clone();
+            let mut vol =
+                crate::light_volume::LightVolume::new_with_pipelines(gpu, grid.pitch, light_pipelines);
             vol.set_strata(1);
             vol.set_fast_partial_vis(true);
             vol.set_finest_first(true);
             vol.set_ramp(false);
             vol.set_prior_rays_per_cell(256.0);
-            vol.set_ray_cap(Some(80_000));
-            vol.set_ceiling(3_000_000);
-            vol.set_time_cap(Some(16.0));
+            vol.set_ray_cap(Some(INTERACTIVE_LIGHT_RAY_CAP));
+            vol.set_ceiling(INTERACTIVE_LIGHT_CEILING);
+            vol.set_time_cap(Some(INTERACTIVE_LIGHT_TIME_CAP_MS));
             if vol.set_scene(gpu, &flat).is_err() {
                 self.auto_light = Some((frame.world, AutoLightState::Empty));
                 self.auto_light_pending = false;
@@ -7085,11 +7169,19 @@ impl WorldGpu {
                 return;
             }
             let source_occ = Arc::clone(&launch.occ);
-            let voxel_source: crate::light_shadow::VoxelSource = Box::new(move |lo, hi| {
-                let snap = Arc::clone(&source_occ.read().unwrap_or_else(std::sync::PoisonError::into_inner));
-                collect_solid_voxels_from_maps(&snap.chunks, &snap.bricks, lo, hi)
-            });
-            vol.set_shadows(Some(voxel_source));
+            let direct_source: crate::light_shadow::DirectVoxelSource =
+                Box::new(move |block_shift, block_box, grid| {
+                    let snap =
+                        Arc::clone(&source_occ.read().unwrap_or_else(std::sync::PoisonError::into_inner));
+                    fill_shadow_block_grid_from_maps(
+                        &snap.chunks,
+                        &snap.bricks,
+                        block_shift,
+                        block_box,
+                        grid,
+                    );
+                });
+            vol.set_shadows_direct(Some(direct_source));
             self.auto_light = Some((
                 frame.world,
                 AutoLightState::Active(Box::new(AutoLightVolume {
@@ -7097,10 +7189,12 @@ impl WorldGpu {
                     cpu: AutoLightCpu {
                         occ: launch.occ,
                         occ_print: launch.occ_print,
+                        last_occ_ptrs: Some(launch.occ_ptrs),
                         glow_print: launch.glow_print,
                         spec_key: world_spec.full_spec_hash(),
                         last_spec: Some(Box::new(world_spec.clone())),
                         known_empty_l0: launch.known_empty_l0,
+                        empty_l0_journal_state: launch.empty_l0_journal_state,
                         full_world_tree: !resident_only,
                         last_frame_rev: launch.last_frame_rev,
                         sim_world,
@@ -7185,12 +7279,12 @@ impl WorldGpu {
                 active.volume.set_guards(true);
                 active.volume.set_ramp(false);
                 active.volume.set_prior_rays_per_cell(256.0);
-                active.volume.set_ray_cap(Some(80_000));
-                active.volume.set_ceiling(3_000_000);
-                active.volume.set_time_cap(Some(16.0));
+                active.volume.set_ray_cap(Some(INTERACTIVE_LIGHT_RAY_CAP));
+                active.volume.set_ceiling(INTERACTIVE_LIGHT_CEILING);
+                active.volume.set_time_cap(Some(INTERACTIVE_LIGHT_TIME_CAP_MS));
             } else {
                 let _ = gpu.checked(|| {
-                    active.volume.update_lazy(gpu, target_rel, 2_048, &solid);
+                    active.volume.update_lazy(gpu, target_rel, INTERACTIVE_LIGHT_CELLS_BUDGET, &solid);
                 });
             }
             if target_moved || any_pending || outcome.any_invalidated {
@@ -7249,7 +7343,8 @@ impl WorldGpu {
                         cell,
                     )
                 };
-                let fills = active.volume.update(gpu, encoder, *target_rel, 2_048, &solid);
+                let fills =
+                    active.volume.update(gpu, encoder, *target_rel, INTERACTIVE_LIGHT_CELLS_BUDGET, &solid);
                 submitted_fills = !fills.is_empty();
                 active.volume.set_fetch(gpu, &active.volume.fetch_for(*target_rel));
                 active.last_target = Some(*target_rel);
@@ -7726,10 +7821,19 @@ impl WorldGpu {
         }
         let mut near: Vec<(ChunkKey, &Arc<ChunkCells>)> = Vec::with_capacity(scratch.candidate_l0.len());
         scratch.near_keys.clear();
-        for (k, c) in frame.chunks.iter() {
-            if scratch.candidate_l0.contains(k) {
-                near.push((*k, c));
-                scratch.near_keys.insert(*k);
+        if scratch.candidate_l0.len().saturating_mul(8) < frame.chunks.len() {
+            for &k in &scratch.candidate_l0 {
+                if let Some(c) = frame.chunks.get(&k) {
+                    near.push((k, c));
+                    scratch.near_keys.insert(k);
+                }
+            }
+        } else {
+            for (k, c) in frame.chunks.iter() {
+                if scratch.candidate_l0.contains(k) {
+                    near.push((*k, c));
+                    scratch.near_keys.insert(*k);
+                }
             }
         }
 
@@ -8511,29 +8615,8 @@ impl WorldGpu {
         }
 
         {
-            use std::hash::{Hash, Hasher};
             let gpu_id = self.gpu_id();
-            let empty_fp = if frame.revision != 0
-                && let Some((w, rev, fp)) = self.last_empty_fp
-                && w == frame.world
-                && rev == frame.revision
-            {
-                fp
-            } else {
-                let mut empty_xor = 0u64;
-                for &(l, k) in &frame.empty {
-                    let mut eh = KeyHasher::default();
-                    l.hash(&mut eh);
-                    k.hash(&mut eh);
-                    empty_xor ^= eh.finish();
-                }
-                let fp = empty_xor ^ (frame.empty.len() as u64).rotate_left(17);
-                if frame.revision != 0 {
-                    self.last_empty_fp = Some((frame.world, frame.revision, fp));
-                }
-                fp
-            };
-            let ready_key = ReadyReportKey { epoch: self.seal_cache_epoch, empty_fp, per_chunk };
+            let ready_key = ReadyReportKey { epoch: self.seal_cache_epoch, per_chunk };
             let already_reported = self.handovers.get(&stream_id).is_some_and(|p| {
                 p.last_reported
                     .as_ref()
@@ -8541,14 +8624,15 @@ impl WorldGpu {
             }) && handover_in.gpu_ready.is_claimed_by(gpu_id);
             if !already_reported {
                 if self.ready_report_key != Some(ready_key) {
-                    self.ready_report_cache.clear();
+                    let cache = Arc::make_mut(&mut self.ready_report_cache);
+                    cache.clear();
                     for (&k, m) in &self.meshes {
                         if if per_chunk { m.buffers.is_some() } else { m.block.is_some() } {
-                            self.ready_report_cache.insert((0, k));
+                            cache.insert((0, k));
                         }
                     }
                     for &k in self.empty.keys() {
-                        self.ready_report_cache.insert((0, k));
+                        cache.insert((0, k));
                     }
                     for (&item, gs) in &self.surfaces {
                         if gs.count != u32::MAX
@@ -8559,7 +8643,7 @@ impl WorldGpu {
                                     gs.vert_block.is_some() && gs.idx_block.is_some()
                                 })
                         {
-                            self.ready_report_cache.insert(item);
+                            cache.insert(item);
                         }
                     }
                     for (&item, gb) in &self.bricks {
@@ -8567,19 +8651,12 @@ impl WorldGpu {
                             && (gb.quads == 0
                                 || if per_chunk { gb.buffers.is_some() } else { gb.block.is_some() })
                         {
-                            self.ready_report_cache.insert(item);
+                            cache.insert(item);
                         }
-                    }
-                    for &item in &frame.empty {
-                        self.ready_report_cache.insert(item);
                     }
                     self.ready_report_key = Some(ready_key);
                 }
-                handover_in.gpu_ready.report(
-                    gpu_id,
-                    self.ready_report_cache.clone(),
-                    scratch.drawn_tmp.clone(),
-                );
+                handover_in.gpu_ready.report_shared(gpu_id, &self.ready_report_cache, &scratch.drawn_tmp);
                 if handover_in.gpu_ready.is_claimed_by(gpu_id)
                     && let Some(p) = self.handovers.get_mut(&stream_id)
                 {
@@ -16561,10 +16638,12 @@ mod tests {
         let mut cpu = AutoLightCpu {
             occ: Arc::new(std::sync::RwLock::new(Arc::new(ShadowOccupancy::default()))),
             occ_print: occupancy_fingerprint(&frame0.chunks, &frame0.bricks),
+            last_occ_ptrs: None,
             glow_print: glow_fingerprint(&frame0.glow),
             spec_key: world_spec.full_spec_hash(),
             last_spec: Some(Box::new(world_spec.clone())),
             known_empty_l0: empty_l0_keys(&frame0.empty),
+            empty_l0_journal_state: None,
             full_world_tree: true,
             last_frame_rev: Some((frame0.world, frame0.revision)),
             sim_world: None,
@@ -16800,10 +16879,12 @@ mod tests {
         let mut resident_cpu = AutoLightCpu {
             occ: Arc::new(std::sync::RwLock::new(Arc::new(ShadowOccupancy::default()))),
             occ_print: occupancy_fingerprint(&frame0.chunks, &frame0.bricks),
+            last_occ_ptrs: None,
             glow_print: glow_fingerprint(&frame0.glow),
             spec_key: spec_stone_only.full_spec_hash(),
             last_spec: Some(Box::new(spec_stone_only.clone())),
             known_empty_l0: empty_l0_keys(&frame0.empty),
+            empty_l0_journal_state: None,
             full_world_tree: false,
             last_frame_rev: Some((frame0.world, frame0.revision)),
             sim_world: None,
@@ -16904,10 +16985,12 @@ mod tests {
                         bricks: Arc::clone(&base_frame.bricks),
                     }))),
                     occ_print: occupancy_fingerprint(&base_frame.chunks, &base_frame.bricks),
+                    last_occ_ptrs: None,
                     glow_print: glow_fingerprint(&base_frame.glow),
                     spec_key: world_spec.full_spec_hash(),
                     last_spec: Some(Box::new(world_spec.clone())),
                     known_empty_l0: empty_l0_keys(&base_frame.empty),
+                    empty_l0_journal_state: None,
                     full_world_tree: false, // simulates pre-fix unconditional emitter update
                     last_frame_rev: Some((base_frame.world, base_frame.revision)),
                     sim_world: None,
@@ -16933,10 +17016,12 @@ mod tests {
                         bricks: Arc::clone(&base_frame.bricks),
                     }))),
                     occ_print: occupancy_fingerprint(&base_frame.chunks, &base_frame.bricks),
+                    last_occ_ptrs: None,
                     glow_print: glow_fingerprint(&base_frame.glow),
                     spec_key: world_spec.full_spec_hash(),
                     last_spec: Some(Box::new(world_spec.clone())),
                     known_empty_l0: empty_l0_keys(&base_frame.empty),
+                    empty_l0_journal_state: None,
                     full_world_tree: true,
                     last_frame_rev: Some((base_frame.world, base_frame.revision)),
                     sim_world: None,
@@ -17147,6 +17232,389 @@ mod tests {
                 win_ref.dirty_z(k),
                 "toroidal wrapped direct ShadowWindows dirty_z must match at level {k}"
             );
+        }
+    }
+
+    #[test]
+    #[ignore = "paired Wave 8F release CPU microbenchmark"]
+    fn opt_wave8f_bench_render_prep_and_shadow() {
+        let spec = cav_sim::load("alpine-valley").expect("alpine-valley");
+        let world_spec = spec.world.as_ref().expect("world");
+        let sim_world = Arc::new(cav_sim::world::World::new(world_spec));
+        let mut params = cav_sim::world::light::LightParams::new(world_spec.pitch, world_spec.origin);
+        params.epsilon = 0.5;
+        params.max_nodes = 256;
+        params.strata = 1;
+
+        let mut base_chunks = ChunkMap::new();
+        for kz in -1..=1 {
+            for ky in -3..=3 {
+                for kx in -3..=3 {
+                    let key = ChunkKey::new(kx, ky, kz);
+                    if let Ok(Some(c)) = sim_world.chunk(key) {
+                        base_chunks.insert(key, Arc::new(ChunkCells::of(&c)));
+                    }
+                }
+            }
+        }
+        let mut bricks = BrickMap::new();
+        for lvl in 1u8..=4 {
+            for kz in -1..=0 {
+                for ky in -1..=0 {
+                    for kx in -1..=0 {
+                        let key = ChunkKey::new(kx, ky, kz);
+                        if let Some(b) = sim_world.brick(lvl, key) {
+                            bricks.insert((lvl, key), Arc::new(b));
+                        }
+                    }
+                }
+            }
+        }
+
+        // Populate 20,000 `frame.empty` keys (alpine-valley streaming scale) with EmptyL0Journal.
+        let mut empty_set = std::collections::HashSet::with_capacity(20_050);
+        let mut journal_entries = Vec::new();
+        for i in 0..20_000i64 {
+            let lvl = (i % 4) as u8;
+            let k = ChunkKey::new(100 + (i % 50), (i / 50) % 50, i / 2500);
+            empty_set.insert((lvl, k));
+            if lvl == 0 {
+                journal_entries.push(k);
+            }
+        }
+        let (full_tree, _) =
+            sim_world.build_flat_light_and_tree(params, Some(&base_chunks)).unwrap().unwrap();
+        let mut arrival_key = ChunkKey::new(9, 0, 0);
+        let mut arrival_cells = None;
+        for kx in -4..=4 {
+            let cand = ChunkKey::new(kx, 0, 0);
+            if !base_chunks.contains_key(&cand)
+                && let Ok(Some(c)) = sim_world.chunk(cand)
+            {
+                arrival_key = cand;
+                arrival_cells = Some(Arc::new(ChunkCells::of(&c)));
+                break;
+            }
+        }
+        let arrival_cells = arrival_cells.unwrap_or_else(|| {
+            let first = *base_chunks.keys().next().unwrap();
+            let c = base_chunks.remove(&first).unwrap();
+            arrival_key = first;
+            c
+        });
+
+        let mut base_frame = WorldFrame {
+            grid: Some(sim_world.grid),
+            colours: sim_world.colours.clone(),
+            glow: sim_world.glow.clone(),
+            world: world_spec.hash(),
+            chunks: Arc::new(base_chunks),
+            bricks: Arc::new(bricks),
+            empty: empty_set,
+            revision: 1,
+            ..Default::default()
+        };
+        base_frame.empty_l0_journal = cav_sim::world::clipmap::EmptyL0Journal {
+            tracked_rev: 1,
+            tracked_len: base_frame.empty.len(),
+            epoch: 0,
+            entries: Arc::new(journal_entries),
+        };
+
+        // Pre-build 20 monotonically-streaming arrival frames (each adding 1 empty L0 + toggling 1 chunk).
+        let empty_iters = 20usize;
+        let mut stream_frames = Vec::with_capacity(empty_iters);
+        let mut running = base_frame.clone();
+        for i in 0..empty_iters {
+            let mut f = running.clone();
+            if i % 2 == 0 {
+                f.chunks_mut().insert(arrival_key, Arc::clone(&arrival_cells));
+            } else {
+                f.chunks_mut().remove(&arrival_key);
+            }
+            let ek = ChunkKey::new(999, i as i64, 0);
+            f.empty.insert((0, ek));
+            Arc::make_mut(&mut f.empty_l0_journal.entries).push(ek);
+            f.revision = (i as u64) + 2;
+            f.empty_l0_journal.tracked_rev = f.revision;
+            f.empty_l0_journal.tracked_len = f.empty.len();
+            running = f.clone();
+            stream_frames.push(f);
+        }
+
+        // 1. Measure `AutoLightCpu::update_occupancy` incremental journal `known_empty_l0` update on arrival.
+        let mut cpu = AutoLightCpu {
+            occ: Arc::new(std::sync::RwLock::new(Arc::new(ShadowOccupancy {
+                chunks: Arc::clone(&base_frame.chunks),
+                bricks: Arc::clone(&base_frame.bricks),
+            }))),
+            occ_print: occupancy_fingerprint(&base_frame.chunks, &base_frame.bricks),
+            last_occ_ptrs: Some((
+                Arc::as_ptr(&base_frame.chunks) as usize,
+                Arc::as_ptr(&base_frame.bricks) as usize,
+            )),
+            glow_print: glow_fingerprint(&base_frame.glow),
+            spec_key: world_spec.full_spec_hash(),
+            last_spec: Some(Box::new(world_spec.clone())),
+            known_empty_l0: empty_l0_keys(&base_frame.empty),
+            empty_l0_journal_state: Some((
+                base_frame.world,
+                base_frame.empty_l0_journal.epoch,
+                base_frame.empty_l0_journal.entries.len(),
+            )),
+            full_world_tree: true,
+            last_frame_rev: Some((base_frame.world, base_frame.revision)),
+            sim_world: None,
+            emitter_tree: full_tree,
+            light_params: params,
+        };
+        let t_empty = std::time::Instant::now();
+        let mut empty_sink = 0usize;
+        for f in &stream_frames {
+            let (occ_changed, glow_changed, now_print, _) = cpu.check_frame_changes(f);
+            assert!(occ_changed && !glow_changed);
+            let _ = cpu.update_occupancy(world_spec, f, now_print, glow_changed, 4);
+            empty_sink ^= cpu.known_empty_l0.len();
+        }
+        let empty_us = t_empty.elapsed().as_nanos() as f64 / 1e3 / empty_iters as f64;
+
+        // 2. Measure `ShadowWindows::sync` initial fill + 3-cell camera scroll (`DirectVoxelSource`).
+        let box0 = crate::light_volume::Box3 { lo: [-16, -16, -16], hi: [16, 16, 16] };
+        let box1 = crate::light_volume::Box3 { lo: [-13, -16, -16], hi: [19, 16, 16] };
+        let chunks_arc = Arc::clone(&base_frame.chunks);
+        let bricks_arc = Arc::clone(&base_frame.bricks);
+        let scroll_iters = 20usize;
+        let t_scroll = std::time::Instant::now();
+        let mut scroll_sink = 0u32;
+        for _ in 0..scroll_iters {
+            let mut win = crate::light_shadow::ShadowWindows::with_levels([0, 1, 4]);
+            let c_arc = Arc::clone(&chunks_arc);
+            let b_arc = Arc::clone(&bricks_arc);
+            win.set_direct_source(Some(Box::new(move |block_shift, block_box, grid| {
+                fill_shadow_block_grid_from_maps(&c_arc, &b_arc, block_shift, block_box, grid);
+            })));
+            for lvl in 0..crate::light_volume::LEVELS {
+                win.sync(lvl, &box0);
+                win.sync(lvl, &box1);
+                scroll_sink ^= win.words(lvl)[0];
+            }
+        }
+        let scroll_ms = t_scroll.elapsed().as_secs_f64() * 1e3 / scroll_iters as f64;
+
+        eprintln!(
+            "OPT_WAVE8F_RENDER_BENCH alpine-valley empty={} chunks={} bricks={} | \
+             empty_l0_update={empty_us:.2}us | shadow_init_plus_scroll={scroll_ms:.2}ms \
+             sinks=({empty_sink},{scroll_sink})",
+            base_frame.empty.len(),
+            base_frame.chunks.len(),
+            base_frame.bricks.len(),
+        );
+    }
+
+    #[test]
+    fn incremental_known_empty_l0_handles_large_empty_and_carve_place_back() {
+        let mut stone = cav_sim::world::MaterialSpec::plain("stone", 2400.0, "#888888");
+        stone.glow = None;
+        let mut lamp = cav_sim::world::MaterialSpec::plain("lamp", 1800.0, "#ffb84d");
+        lamp.glow = Some(cav_sim::GlowSpec {
+            colour: "#ffb84d".into(),
+            radiance: 20.0,
+            mode: cav_sim::GlowMode::Surface,
+        });
+        let world_spec = cav_sim::world::WorldSpec {
+            pitch: 0.5,
+            supersample: 1,
+            origin: [0.0; 3],
+            hills_frame: [0.0; 2],
+            materials: vec![stone, lamp],
+            pieces: vec![cav_sim::world::PieceSpec {
+                label: "lamp".into(),
+                material: 1,
+                kind: cav_sim::world::PieceKind::Box { centre: [15.0, 2.0, 2.0], size: [1.0, 1.0, 1.0] },
+            }],
+            stream: Default::default(),
+            read: Default::default(),
+            lod: Default::default(),
+            base: Default::default(),
+            recipe: None,
+            prefabs: Default::default(),
+            instances: Vec::new(),
+        };
+        let sim_world = cav_sim::world::World::new(&world_spec);
+        let mut params = cav_sim::world::light::LightParams::new(world_spec.pitch, world_spec.origin);
+        params.epsilon = 0.5;
+        params.max_nodes = 256;
+        params.strata = 1;
+
+        let mut empty = std::collections::HashSet::with_capacity(5_000);
+        let mut journal = Vec::new();
+        for i in 0..5_000i64 {
+            let lvl = (i % 4) as u8;
+            let k = ChunkKey::new(200 + (i % 40), (i / 40) % 40, i / 1600);
+            empty.insert((lvl, k));
+            if lvl == 0 {
+                journal.push(k);
+            }
+        }
+        let mut frame0 = WorldFrame {
+            grid: Some(sim_world.grid),
+            colours: sim_world.colours.clone(),
+            glow: sim_world.glow.clone(),
+            world: world_spec.hash(),
+            empty,
+            revision: 1,
+            ..Default::default()
+        };
+        frame0.empty_l0_journal = cav_sim::world::clipmap::EmptyL0Journal {
+            tracked_rev: 1,
+            tracked_len: frame0.empty.len(),
+            epoch: 0,
+            entries: Arc::new(journal),
+        };
+        let (full_tree, _) =
+            sim_world.build_flat_light_and_tree(params, Some(&frame0.chunks)).unwrap().unwrap();
+        let launch = AutoLightLaunch::from_frame(&frame0);
+        let mut cpu = AutoLightCpu {
+            occ: launch.occ,
+            occ_print: launch.occ_print,
+            last_occ_ptrs: Some(launch.occ_ptrs),
+            glow_print: launch.glow_print,
+            spec_key: world_spec.full_spec_hash(),
+            last_spec: Some(Box::new(world_spec.clone())),
+            known_empty_l0: launch.known_empty_l0,
+            empty_l0_journal_state: launch.empty_l0_journal_state,
+            full_world_tree: true,
+            last_frame_rev: launch.last_frame_rev,
+            sim_world: None,
+            emitter_tree: full_tree,
+            light_params: params,
+        };
+        assert_eq!(cpu.known_empty_l0, empty_l0_keys(&frame0.empty));
+
+        // 1. Journal-tracked streaming arrival of empty L0 + occupied L0 chunk.
+        let k_lamp = ChunkKey::new(0, 0, 0);
+        let k_stream_empty = ChunkKey::new(99, 99, 0);
+        let mut frame1 = frame0.clone();
+        frame1
+            .chunks_mut()
+            .insert(k_lamp, Arc::new(ChunkCells::of(&sim_world.chunk(k_lamp).unwrap().unwrap())));
+        frame1.empty.insert((0, k_stream_empty));
+        Arc::make_mut(&mut frame1.empty_l0_journal.entries).push(k_stream_empty);
+        frame1.empty_l0_journal.tracked_len = frame1.empty.len();
+        frame1.empty_l0_journal.tracked_rev = 2;
+        frame1.revision = 2;
+        let (occ_changed, glow_changed, now_print, _) = cpu.check_frame_changes(&frame1);
+        assert!(occ_changed && !glow_changed);
+        let _ = cpu.update_occupancy(&world_spec, &frame1, now_print, glow_changed, 4);
+        assert_eq!(cpu.known_empty_l0, empty_l0_keys(&frame1.empty));
+
+        // 2. Carve-to-empty followed by place-back (untracked test mutation) must fall back seamlessly.
+        let mut frame2 = frame1.clone();
+        frame2.chunks_mut().remove(&k_lamp);
+        frame2.empty.insert((0, k_lamp));
+        frame2.revision = 3;
+        let (occ_changed, glow_changed, now_print, _) = cpu.check_frame_changes(&frame2);
+        assert!(occ_changed);
+        let _ = cpu.update_occupancy(&world_spec, &frame2, now_print, glow_changed, 4);
+        assert!(cpu.known_empty_l0.contains(&k_lamp));
+
+        let mut frame3 = frame2.clone();
+        frame3.empty.remove(&(0, k_lamp));
+        frame3
+            .chunks_mut()
+            .insert(k_lamp, Arc::new(ChunkCells::of(&sim_world.chunk(k_lamp).unwrap().unwrap())));
+        frame3.revision = 4;
+        let (occ_changed, glow_changed, now_print, _) = cpu.check_frame_changes(&frame3);
+        assert!(occ_changed);
+        match cpu.update_occupancy(&world_spec, &frame3, now_print, glow_changed, 4) {
+            AutoLightOccStep::Boxes { has_interactive_chunk_edit, .. } => {
+                assert!(has_interactive_chunk_edit, "place-back into carved empty chunk must be edit");
+            }
+            _ => panic!("expected Boxes"),
+        }
+        assert!(!cpu.known_empty_l0.contains(&k_lamp));
+        assert_eq!(cpu.known_empty_l0, empty_l0_keys(&frame3.empty));
+
+        // 3. Unpinned Arc with identical fingerprint must NOT update `last_occ_ptrs`: an in-place
+        // `Arc::make_mut` mutation on the following frame must still report `occ_changed == true`.
+        let mut unpinned = frame3.clone();
+        *unpinned.chunks_mut() = (*frame3.chunks).clone();
+        unpinned.revision = 5;
+        let (occ_changed, _, _, _) = cpu.check_frame_changes(&unpinned);
+        assert!(!occ_changed);
+        let k_extra = ChunkKey::new(1, 0, 0);
+        let lamp_cells = Arc::clone(unpinned.chunks.get(&k_lamp).expect("k_lamp resident"));
+        let ptr_before = Arc::as_ptr(&unpinned.chunks);
+        unpinned.chunks_mut().insert(k_extra, lamp_cells);
+        assert_eq!(
+            Arc::as_ptr(&unpinned.chunks),
+            ptr_before,
+            "unpinned ChunkMap must mutate in place at the same Arc address"
+        );
+        unpinned.revision = 6;
+        let (occ_changed_after, _, _, _) = cpu.check_frame_changes(&unpinned);
+        assert!(occ_changed_after, "in-place mutation of previously unpinned Arc must still be detected");
+    }
+
+    #[test]
+    fn shadow_windows_direct_source_matches_voxel_source_on_initial_and_scroll() {
+        let spec = cav_sim::load("alpine-valley").expect("alpine-valley");
+        let world_spec = spec.world.as_ref().expect("world");
+        let sim_world = cav_sim::world::World::new(world_spec);
+        let mut chunks = ChunkMap::new();
+        for key in [ChunkKey::new(0, 0, 0), ChunkKey::new(-1, 0, 0)] {
+            if let Ok(Some(c)) = sim_world.chunk(key) {
+                chunks.insert(key, Arc::new(ChunkCells::of(&c)));
+            }
+        }
+        let mut bricks = BrickMap::new();
+        for key in [ChunkKey::new(-1, -1, 0), ChunkKey::new(0, 0, 0)] {
+            if let Some(b) = sim_world.brick(1, key) {
+                bricks.insert((1, key), Arc::new(b));
+            }
+        }
+        let chunks = Arc::new(chunks);
+        let bricks = Arc::new(bricks);
+
+        let shifts = [0u32, 1, 3];
+        let mut win_voxels = crate::light_shadow::ShadowWindows::with_levels(shifts);
+        let mut win_direct = crate::light_shadow::ShadowWindows::with_levels(shifts);
+        {
+            let c = Arc::clone(&chunks);
+            let b = Arc::clone(&bricks);
+            win_voxels.set_source(Some(Box::new(move |lo, hi| {
+                let voxels = collect_solid_voxels_from_maps(&c, &b, lo, hi);
+                assert!(voxels.len() < MAX_SHADOW_VOXELS, "test fixture must stay below MAX_SHADOW_VOXELS");
+                voxels
+            })));
+        }
+        {
+            let c = Arc::clone(&chunks);
+            let b = Arc::clone(&bricks);
+            win_direct.set_direct_source(Some(Box::new(move |block_shift, block_box, grid| {
+                fill_shadow_block_grid_from_maps(&c, &b, block_shift, block_box, grid);
+            })));
+        }
+
+        let box0 = crate::light_volume::Box3 { lo: [-12, -12, -12], hi: [12, 12, 12] };
+        let box1 = crate::light_volume::Box3 { lo: [-9, -10, -11], hi: [15, 14, 13] };
+        for step_box in [box0, box1] {
+            for lvl in 0..crate::light_volume::LEVELS {
+                assert!(win_voxels.sync(lvl, &step_box));
+                assert!(win_direct.sync(lvl, &step_box));
+                assert_eq!(
+                    win_direct.words(lvl),
+                    win_voxels.words(lvl),
+                    "direct ShadowWindows::sync must match VoxelSource bit-for-bit at level {lvl}"
+                );
+                assert_eq!(
+                    win_direct.dirty_z(lvl),
+                    win_voxels.dirty_z(lvl),
+                    "direct ShadowWindows::sync dirty_z must match at level {lvl}"
+                );
+                win_voxels.clean(lvl);
+                win_direct.clean(lvl);
+            }
         }
     }
 }

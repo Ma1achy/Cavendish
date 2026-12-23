@@ -2164,7 +2164,7 @@ impl Engine {
         // A cut that learnt a node's error wants other chunks and bricks (and draws other nodes).
         let cut_dirty = self.world.take_cut_dirty();
         if cut_dirty {
-            self.refresh_world_cuts();
+            self.sync_lods_cuts();
             self.generation += 1;
         }
         let arrived = self.forward.poll();
@@ -2252,7 +2252,7 @@ impl Engine {
             }
             // The cut was completed by the step: the cameras want what it draws.
             if self.world.take_cut_dirty() {
-                self.refresh_world_cuts();
+                self.sync_lods_cuts();
                 self.generation += 1;
             }
         }
@@ -2357,6 +2357,16 @@ impl Engine {
         self.refresh_world_cuts();
     }
 
+    /// Syncs `self.world`'s current per-pane `cut_list` and `cut_handover` stamps into `self.lods`
+    /// without re-running `self.world.refresh_with_rev` (used after `world.step` advances cuts).
+    fn sync_lods_cuts(&mut self) {
+        let world = &self.world;
+        self.lods.set_cuts_stamped(
+            |pane| world.cut_stamp(pane),
+            |pane| (world.cut_list(pane).map(<[_]>::to_vec), world.cut_handover(pane)),
+        );
+    }
+
     /// Refreshes streaming camera cuts and attaches their `(cut, handover)` payloads onto the
     /// existing per-pane `LodFrame`s without rebuilding tower `ReadView` overlays (`lod.cuts`).
     fn refresh_world_cuts(&mut self) {
@@ -2370,11 +2380,7 @@ impl Engine {
             &lists,
         );
         // The cut and handover each camera draws, for the renderer.
-        let world = &self.world;
-        self.lods.set_cuts_stamped(
-            |pane| world.cut_stamp(pane),
-            |pane| (world.cut_list(pane).map(<[_]>::to_vec), world.cut_handover(pane)),
-        );
+        self.sync_lods_cuts();
         // `self.lods` now holds the refreshed cut/handover; clear `cut_dirty` so a subsequent
         // `poll()` only re-refreshes cuts when `world.step` itself advances them.
         let _ = self.world.take_cut_dirty();
@@ -3821,5 +3827,83 @@ mod tests {
         let _ = std::fs::remove_file(&tmp);
         assert!(engine.baseline_rev() > base_rev0);
         assert!(Arc::ptr_eq(&s1, &engine.baseline_arc()));
+    }
+
+    #[test]
+    #[ignore = "paired Wave 8F release CPU microbenchmark"]
+    fn opt_wave8f_bench_streaming_engine() {
+        let spec = cav_sim::load("alpine-valley").expect("alpine-valley");
+        let mut engine = Engine::new();
+        engine.set_forward_enabled(false);
+        engine.set_background_streaming(false);
+        engine.apply(Command::load(spec)).unwrap();
+        assert!(engine.settle_world(std::time::Duration::from_secs(120)), "alpine-valley settled");
+        let (chunks, bricks, surfaces) = {
+            let f = engine.world.frame().expect("frame");
+            (f.chunks.len(), f.bricks.len(), f.surfaces.len())
+        };
+        let (_, world_arc) = engine.world.world().expect("world");
+        let world_arc = Arc::clone(world_arc);
+
+        // 1. Measure `sync_cut_wants_inner` (4 calls per step simulation or per-call cost).
+        let sync_iters = 200usize;
+        let t_sync = std::time::Instant::now();
+        let mut queue_sink = 0usize;
+        for _ in 0..sync_iters {
+            queue_sink ^= engine.world.bench_sync_cut_wants_once(&world_arc);
+        }
+        let sync_us = t_sync.elapsed().as_nanos() as f64 / 1e3 / sync_iters as f64;
+
+        // 2. Measure `Engine::poll()` when `cut_dirty` triggers (steady settled world, cut_dirty=true).
+        let poll_iters = 200usize;
+        let t_poll = std::time::Instant::now();
+        let mut gen_sink = 0u64;
+        for _ in 0..poll_iters {
+            engine.world.bench_mark_cut_dirty();
+            let _ = engine.poll();
+            gen_sink ^= engine.generation;
+        }
+        let poll_us = t_poll.elapsed().as_nanos() as f64 / 1e3 / poll_iters as f64;
+
+        // 3. Measure `resident_world_bytes_estimate()`.
+        let bytes_iters = 20_000usize;
+        let t_bytes = std::time::Instant::now();
+        let mut bytes_sink = 0usize;
+        for _ in 0..bytes_iters {
+            bytes_sink ^= engine.world.resident_world_bytes_estimate();
+        }
+        let bytes_ns = t_bytes.elapsed().as_nanos() as f64 / bytes_iters as f64;
+
+        eprintln!(
+            "OPT_WAVE8F_ENGINE_BENCH alpine-valley chunks={chunks} bricks={bricks} surfaces={surfaces} \
+             sync_cut_wants={sync_us:.2}us poll_cut_dirty={poll_us:.2}us resident_bytes={bytes_ns:.1}ns \
+             sinks=({queue_sink},{gen_sink},{bytes_sink})"
+        );
+    }
+
+    #[test]
+    fn poll_cut_dirty_syncs_lods_without_rerunning_refresh() {
+        let mut engine = cut_engine(true);
+        engine.set_background_streaming(false);
+        let before_made = engine.streaming().made;
+        // Advance streaming until a cut update sets `cut_dirty` and poll syncs it to `lods`.
+        let mut saw_poll_true = false;
+        for _ in 0..64 {
+            if engine.poll() {
+                saw_poll_true = true;
+            }
+            let drawn = engine.frame(0).unwrap().lod.and_then(|l| l.cut.clone());
+            let held = engine.streaming().cut_list(0).map(<[_]>::to_vec);
+            assert_eq!(drawn, held, "lods cut must stay synced with streaming cut_list after poll");
+            if engine.streaming().pending() == 0 {
+                break;
+            }
+        }
+        assert!(saw_poll_true);
+        assert!(engine.streaming().made >= before_made);
+        assert_eq!(
+            engine.streaming().resident_world_bytes_estimate(),
+            engine.streaming().resident_world_bytes_estimate_slow()
+        );
     }
 }
