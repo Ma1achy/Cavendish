@@ -31,6 +31,8 @@ pub mod octree;
 mod octree_parity_tests;
 pub mod octree_projection;
 pub mod octree_refine;
+#[cfg(test)]
+mod octree_regrid_continuity_tests;
 mod pressure;
 pub mod response;
 pub mod stamp;
@@ -62,9 +64,9 @@ pub use octree_projection::{
 };
 pub use octree_refine::{
     GoalIndicatorBreakdown, GoalRefinementConfig, GoalRefinementControl, GoalRefinementReport,
-    MultiTowerResponseMap, OctreeContributionMap, OctreeResponseMap, ResponseCombineMode,
+    MultiTowerResponseMap, OctreeContributionMap, OctreeResponseMap, RegridEvent, ResponseCombineMode,
     build_goal_oriented_grid_for_field, compute_goal_indicators, compute_goal_indicators_with_solid,
-    regrid_fluid_state_by_response,
+    regrid_fluid_state_by_response, regrid_fluid_state_with_ledger,
 };
 pub use pressure::{MultigridLevel, PressureStats};
 pub use response::{
