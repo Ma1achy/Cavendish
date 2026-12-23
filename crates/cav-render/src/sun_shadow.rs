@@ -414,6 +414,7 @@ impl SunShadowWindows {
                 stamp_boxes(block_grid, entering, frame, omit_coarse_bricks, lkp, stamp_cache);
             });
             if occ_changed && !reset {
+                let max_prev_brick_lvl = self.prev_bricks.keys().map(|&(lvl, _)| lvl).max().unwrap_or(0);
                 let mut restamp_boxes: Vec<Box3> = Vec::new();
                 for &ck in &removed_chunks {
                     if let Some(clipped) = chunk_clipped_box(ck, shift, want) {
@@ -428,7 +429,8 @@ impl SunShadowWindows {
                 for &(ck, cells) in &new_chunks {
                     let Some(clipped) = chunk_clipped_box(ck, shift, want) else { continue };
                     let needs_clear = removed_chunks.contains(&ck)
-                        || (1..=4u8).any(|lvl| self.prev_bricks.contains_key(&(lvl, ancestor(0, ck, lvl))));
+                        || (1..=max_prev_brick_lvl)
+                            .any(|lvl| self.prev_bricks.contains_key(&(lvl, ancestor(0, ck, lvl))));
                     if needs_clear {
                         restamp_boxes.push(clipped);
                     } else {
@@ -442,10 +444,12 @@ impl SunShadowWindows {
                     let lkp =
                         cached_lookup.get_or_insert_with(|| StampLookup::build(frame, omit_coarse_bricks));
                     for &(lvl, bk, brick) in &new_bricks {
-                        if removed_bricks.contains(&(lvl, bk)) {
-                            continue;
-                        }
-                        if let Some(clipped) = brick_clipped_box(lvl, bk, shift, want) {
+                        let Some(clipped) = brick_clipped_box(lvl, bk, shift, want) else { continue };
+                        let has_coarser_ancestor = ((lvl + 1)..=max_prev_brick_lvl)
+                            .any(|lvl2| self.prev_bricks.contains_key(&(lvl2, ancestor(lvl, bk, lvl2))));
+                        if removed_bricks.contains(&(lvl, bk)) || has_coarser_ancestor {
+                            restamp_boxes.push(clipped);
+                        } else {
                             let grid = windows.grid_mut_dirty(k);
                             stamp_brick(grid, want, lvl, bk, brick, lkp, stamp_cache);
                             self.entering_boxes[k].push(clipped);
@@ -3957,19 +3961,74 @@ mod tests {
             }
         }
 
-        let mut fresh = SunShadowWindows::new();
-        fresh.sync_world_frame(&frame, target, view_dist, false);
+        let assert_parity = |inc_win: &SunShadowWindows, f: &WorldFrame, tgt: [f64; 3], label: &str| {
+            let mut fresh_win = SunShadowWindows::new();
+            fresh_win.sync_world_frame(f, tgt, view_dist, false);
+            for k in 0..SUN_SHADOW_LEVELS {
+                assert_eq!(
+                    inc_win.windows().words(k),
+                    fresh_win.windows().words(k),
+                    "{label} level {k}: incremental sun-shadow fine words must match fresh rebuild"
+                );
+                assert_eq!(
+                    inc_win.macro_words(k),
+                    fresh_win.macro_words(k),
+                    "{label} level {k}: incremental sun-shadow macro_occ must match fresh rebuild"
+                );
+            }
+        };
+        assert_parity(&inc, &frame, target, "step4-scroll-stream");
+
+        // Step 5: Finer L1 brick arriving under an existing coarser L2 brick whose solid cells
+        // become air in L1 must clear ghost solid bits via `restamp_boxes`.
+        let mut l2_solid = Brick::empty(2, ChunkKey::new(0, 0, 0));
+        l2_solid.set([12, 0, 0]);
+        l2_solid.set([13, 0, 0]);
+        Arc::make_mut(&mut frame.bricks).insert((2, ChunkKey::new(0, 0, 0)), Arc::new(l2_solid));
+        frame.revision += 1;
+        inc.sync_world_frame(&frame, target, view_dist, false);
         for k in 0..SUN_SHADOW_LEVELS {
-            assert_eq!(
-                inc.windows().words(k),
-                fresh.windows().words(k),
-                "level {k}: incremental sun-shadow fine words must match fresh rebuild"
-            );
-            assert_eq!(
-                inc.macro_words(k),
-                fresh.macro_words(k),
-                "level {k}: incremental sun-shadow macro_occ must match fresh rebuild"
-            );
+            inc.windows.clean(k);
         }
+        let mut l1_mostly_air = Brick::empty(1, ChunkKey::new(1, 0, 0));
+        // Only `[15, 0, 0]` is solid; L2 cells `[12,0,0]` / `[13,0,0]` become air and must clear.
+        l1_mostly_air.set([15, 0, 0]);
+        Arc::make_mut(&mut frame.bricks).insert((1, ChunkKey::new(1, 0, 0)), Arc::new(l1_mostly_air));
+        frame.revision += 1;
+        inc.sync_world_frame(&frame, target, view_dist, false);
+        assert_parity(&inc, &frame, target, "step5-l1-under-l2");
+        for k in 0..SUN_SHADOW_LEVELS {
+            inc.windows.clean(k);
+        }
+
+        // Step 6: L0 chunk arriving under a level-5 coarse brick with solid cells that are air in L0
+        // must clear ghost solid bits via `max_prev_brick_lvl`.
+        let mut l5_solid = Brick::empty(5, ChunkKey::new(0, 0, 0));
+        l5_solid.set([0, 3, 0]);
+        Arc::make_mut(&mut frame.bricks).insert((5, ChunkKey::new(0, 0, 0)), Arc::new(l5_solid));
+        frame.revision += 1;
+        inc.sync_world_frame(&frame, target, view_dist, false);
+        for k in 0..SUN_SHADOW_LEVELS {
+            inc.windows.clean(k);
+        }
+        let l0_key = ChunkKey::new(0, 3, 0);
+        let l0_air_except_one = ChunkCells {
+            key: l0_key,
+            leaves: vec![Leaf { key: morton::encode([15, 15, 15]), level: 0, count: 1, material: 0 }],
+            palette: vec![1],
+        };
+        Arc::make_mut(&mut frame.chunks).insert(l0_key, Arc::new(l0_air_except_one));
+        frame.revision += 1;
+        inc.sync_world_frame(&frame, target, view_dist, false);
+        assert_parity(&inc, &frame, target, "step6-l0-under-l5");
+        for k in 0..SUN_SHADOW_LEVELS {
+            inc.windows.clean(k);
+        }
+
+        // Step 7: Evicting the L0 chunk exposes the underlying L5 coarse brick (`restamp_boxes`).
+        Arc::make_mut(&mut frame.chunks).remove(&l0_key);
+        frame.revision += 1;
+        inc.sync_world_frame(&frame, target, view_dist, false);
+        assert_parity(&inc, &frame, target, "step7-evict-l0-expose-l5");
     }
 }

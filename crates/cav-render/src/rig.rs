@@ -1085,9 +1085,6 @@ struct CachedBodyPoseKey {
     appears_bits: Option<u64>,
     vanishes_bits: Option<u64>,
     rig: Option<Box<RigSpec>>,
-    rig_ptr: usize,
-    rig_bones_ptr: usize,
-    rig_bones_len: usize,
     rig_hashes: Option<(u128, u128)>,
     rig_min_pitch: f64,
     live_extra: Option<LiveBodyPoseExtra>,
@@ -1096,9 +1093,6 @@ struct CachedBodyPoseKey {
 impl CachedBodyPoseKey {
     fn from_body(body: &cav_sim::BodySpec, any_live: bool) -> Self {
         let rig_hashes = body.rig.as_deref().map(hash_rig_bones_and_gait);
-        let rig_ptr = body.rig.as_deref().map_or(0, |r| std::ptr::from_ref(r) as usize);
-        let (rig_bones_ptr, rig_bones_len) =
-            body.rig.as_deref().map_or((0, 0), |r| (r.bones.as_ptr() as usize, r.bones.len()));
         let rig_min_pitch = body.rig.as_deref().map_or(f64::INFINITY, |rig| {
             rig.bones
                 .iter()
@@ -1113,9 +1107,6 @@ impl CachedBodyPoseKey {
             appears_bits: body.appears.map(f64::to_bits),
             vanishes_bits: body.vanishes.map(f64::to_bits),
             rig: body.rig.clone(),
-            rig_ptr,
-            rig_bones_ptr,
-            rig_bones_len,
             rig_hashes,
             rig_min_pitch,
             live_extra: any_live.then(|| LiveBodyPoseExtra {
@@ -1134,17 +1125,8 @@ impl CachedBodyPoseKey {
             || self.orientation != body.orientation
             || self.appears_bits != body.appears.map(f64::to_bits)
             || self.vanishes_bits != body.vanishes.map(f64::to_bits)
+            || self.rig != body.rig
         {
-            return false;
-        }
-        let body_rig_ptr = body.rig.as_deref().map_or(0, |r| std::ptr::from_ref(r) as usize);
-        let (body_bones_ptr, body_bones_len) =
-            body.rig.as_deref().map_or((0, 0), |r| (r.bones.as_ptr() as usize, r.bones.len()));
-        let rig_fast_match = self.rig_ptr == body_rig_ptr
-            && self.rig_bones_ptr == body_bones_ptr
-            && self.rig_bones_len == body_bones_len
-            && self.rig.as_ref().map(|r| &r.gait) == body.rig.as_ref().map(|r| &r.gait);
-        if !rig_fast_match && self.rig != body.rig {
             return false;
         }
         if !any_live {
@@ -1165,8 +1147,6 @@ impl CachedBodyPoseKey {
 struct CachedPoses {
     gravity_bits: u64,
     materials: Vec<MaterialSpec>,
-    materials_ptr: usize,
-    materials_len: usize,
     materials_hash: u128,
     bodies: Vec<CachedBodyPoseKey>,
     poses: Poses,
@@ -1177,8 +1157,6 @@ impl CachedPoses {
         Self {
             gravity_bits: scene.array.instrument.gravity.to_bits(),
             materials: scene.materials.clone(),
-            materials_ptr: scene.materials.as_ptr() as usize,
-            materials_len: scene.materials.len(),
             materials_hash,
             bodies: scene.bodies.iter().map(|b| CachedBodyPoseKey::from_body(b, any_live)).collect(),
             poses: Poses::new(scene),
@@ -1955,17 +1933,11 @@ impl RigGpu {
 
         let (materials_hash, cached_poses, scene_matched) = match self.cached_poses.take() {
             Some(mut c) => {
-                let mats_ptr = scene.materials.as_ptr() as usize;
-                let mats_len = scene.materials.len();
-                let mat_hash = if (c.materials_ptr == mats_ptr && c.materials_len == mats_len)
-                    || c.materials == scene.materials
-                {
+                let mat_hash = if c.materials == scene.materials {
                     c.materials_hash
                 } else {
                     let h = hash_materials(&scene.materials);
                     c.materials = scene.materials.clone();
-                    c.materials_ptr = mats_ptr;
-                    c.materials_len = mats_len;
                     c.materials_hash = h;
                     h
                 };
@@ -3512,9 +3484,9 @@ mod tests {
 
         assert_eq!(fast_settled.total_quads_drawn, ref_settled.total_quads_drawn);
         assert_eq!(fast_settled.instances.len(), ref_settled.instances.len());
-        assert_eq!(fast_rig.scratch_quad_refs.len(), ref_rig.scratch_quad_refs.len());
+        assert_eq!(fast_rig.scratch_quad_refs, ref_rig.scratch_quad_refs);
 
-        // Steady second frame must hit fast scene pointer check + cached min_pitch + zero quad_refs rebuild.
+        // Steady second frame must hit `cached_frame` + cached `rig_min_pitch` + zero `quad_refs` rebuild.
         let again = fast_rig
             .prepare_cpu_with_budget(&scene, t, Vec3::ZERO, None, DrawStyle::Shaded, &[], lod_view, None)
             .unwrap()
@@ -3525,22 +3497,54 @@ mod tests {
         );
         assert_eq!(again.instances, fast_settled.instances);
 
-        // Mutating scene materials (new Vec allocation) and gait must invalidate fast path immediately.
+        // Mutating `scene.materials[0]` and `body.rig.bones[0]` + `gait` IN PLACE (preserving exact
+        // `Vec` allocations) must invalidate both caches and match a fresh `RigGpu` bit-for-bit.
         let first_rig_idx = scene.bodies.iter().position(|b| b.rig.is_some()).expect("rigged body");
-        let mut edited = scene.clone();
-        edited.bodies[first_rig_idx].rig.as_mut().unwrap().gait = cav_sim::Gait::Still;
-        edited.materials.push(MaterialSpec::plain("wave8j_extra", 1200.0, "#abcdef"));
+        scene.materials[0].colour = "#abcdef".to_string();
+        let edited_rig = scene.bodies[first_rig_idx].rig.as_mut().unwrap();
+        edited_rig.gait = cav_sim::Gait::Still;
+        if let Some(bone) = edited_rig.bones.first_mut() {
+            bone.mass += 1.0;
+        }
         let edited_frame = fast_rig
-            .prepare_cpu_with_budget(&edited, t, Vec3::ZERO, None, DrawStyle::Shaded, &[], lod_view, None)
+            .prepare_cpu_with_budget(&scene, t, Vec3::ZERO, None, DrawStyle::Shaded, &[], lod_view, None)
             .unwrap()
             .expect("edited frame");
+        let _ = fast_rig.build_quad_refs_dirty_range(edited_frame.total_quads_drawn as u32);
         let mut fresh_edited = RigGpu::new();
         let fresh_frame = fresh_edited
-            .prepare_cpu_with_budget(&edited, t, Vec3::ZERO, None, DrawStyle::Shaded, &[], lod_view, None)
+            .prepare_cpu_with_budget(&scene, t, Vec3::ZERO, None, DrawStyle::Shaded, &[], lod_view, None)
             .unwrap()
             .expect("fresh edited");
+        let _ = fresh_edited.build_quad_refs_dirty_range(fresh_frame.total_quads_drawn as u32);
         assert_eq!(edited_frame.total_quads_drawn, fresh_frame.total_quads_drawn);
-        assert_eq!(edited_frame.instances, fresh_frame.instances);
-        let _ = &mut scene;
+        assert_eq!(edited_frame.instances.len(), fresh_frame.instances.len());
+        assert_ne!(
+            edited_frame.instances, fast_settled.instances,
+            "in-place scene/rig edits must invalidate cached rig poses and meshes"
+        );
+        let canonical = |rig: &RigGpu, instances: &[RigInstance]| {
+            let mut rows: Vec<_> = instances
+                .iter()
+                .map(|inst| {
+                    let mesh_id = (inst.mesh_and_flags & 0xFFFF) as usize;
+                    let slot = rig.slots[mesh_id].as_ref().expect("active mesh slot");
+                    (
+                        inst.pos.map(f32::to_bits),
+                        inst.rot.map(f32::to_bits),
+                        inst.mesh_and_flags >> 16,
+                        slot.key,
+                        slot.quad_count,
+                    )
+                })
+                .collect();
+            rows.sort_unstable();
+            rows
+        };
+        assert_eq!(
+            canonical(&fast_rig, &edited_frame.instances),
+            canonical(&fresh_edited, &fresh_frame.instances),
+            "in-place edited instances and bone meshes must match fresh RigGpu rebuild"
+        );
     }
 }

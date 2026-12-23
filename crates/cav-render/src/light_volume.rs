@@ -657,8 +657,6 @@ fn update_shadow_windows_boxes_impl(
         if coalesce {
             level_boxes = coalesce_overlapping_boxes(std::mem::take(&mut level_boxes));
         }
-        let grid = windows.grid(k);
-        let _ = grid;
         for &b in &level_boxes {
             let grid = windows.grid_mut_dirty_box(k, b);
             grid.clear_box(b.lo, b.hi);

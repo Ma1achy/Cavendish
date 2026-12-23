@@ -14,13 +14,13 @@ All Wave 8J optimisations are **100% lossless** (bit-identical `BlockGrid` fine 
 2. **Incremental `SunShadowWindows` Spatial Stamp Index, Macro Lanes, & Streaming Bounds ([sun_shadow.rs](../../crates/cav-render/src/sun_shadow.rs))**:
    - **`StampLookup` `(x, y)` spatial column buckets**: `StampLookup::build` now indexes chunk keys and brick keys per `(x, y)` column, so `stamp_boxes` on thin X/Y scroll strips visits only chunks/bricks intersecting each stamped `Box3`.
    - **Lane-granular `dirty_macro_wx` (`[[u8; 1024]; SUN_SHADOW_LEVELS]`)**: `rebuild_dirty_macro_slabs` recomputes only the dirty `(mz, my, wx)` macro lanes touched by `entering_boxes` or `clear_box` instead of scanning all `524,288` fine words on every 1-block X shift.
-   - **Incremental `occ_changed` streaming bounds**: When `occ_changed && !reset` in `sync_world_frame`, modified chunks/bricks are clipped into `entering_boxes[k]` and `dirty_macro_wx[k]` while keeping `pure_entering_only[k] = true`, preserving the sparse `delta_patch` upload path during streaming bursts.
+   - **Incremental `occ_changed` streaming bounds**: When `occ_changed && !reset` in `sync_world_frame`, modified chunks/bricks are clipped into `entering_boxes[k]` and `dirty_macro_wx[k]`, routing removed/replaced items and finer arrivals under any `prev_bricks` ancestor (`1..=max_prev_brick_lvl`, including level `5+`) through `clear_box` + `stamp_boxes` while keeping `pure_entering_only[k] = true`, preserving the sparse `delta_patch` upload path without ghost solid bits.
 
 ### Tier 2 — Eliminate `render_prep` CPU Churn
 
 3. **`RigGpu` Zero-Churn Fast Path ([rig.rs](../../crates/cav-render/src/rig.rs))**:
    - Switched `rig.rs` hash maps to `FastHashMap`.
-   - Cached `rig_min_pitch` inside `CachedBodyPoseKey`, and gated deep `materials ==` & `self.rig != body.rig` structural equality checks behind `(materials_ptr, materials_len)` and `(rig_ptr, rig_bones_ptr, rig_bones_len)` identity checks (still checking dynamic `body.rig.gait`).
+   - Cached `rig_min_pitch` inside `CachedBodyPoseKey` with exact structural `==` checks (`c.materials == scene.materials`, `self.rig != body.rig`) so neither in-place mutations nor allocator ABA can serve stale data.
    - Added bounded `rig_palette_cache` keyed by `(rig_slot, materials_hash)` sharing `(palette, sway_palette, bone_key_base)` across streaming `ensure_bone_mesh_budgeted` calls.
    - Replaced full-buffer `rig_quad_refs` rebuild/upload per bone completion with `build_quad_refs_dirty_range`, rebuilding and uploading only `[prefix_quads..]` at `prefix_quads * 8` bytes.
 
@@ -36,7 +36,7 @@ All Wave 8J optimisations are **100% lossless** (bit-identical `BlockGrid` fine 
 
 ## Verification & Parity Results
 
-### New Quick CPU Tests Added (6 total, `xtask/floors.txt` `2606 -> 2612`)
+### New Quick CPU Tests Added (6 total, `xtask/floors.txt` `2612 -> 2618`)
 
 1. `cav-sim::world::light::shadow::tests::incremental_sync_macro_matches_full_recompute_across_xy_scrolls_and_edits`
 2. `cav-render::light_shadow::tests::occ_patch_shader_validates_in_core_web_and_shadow_windows_tracks_touched_boxes`

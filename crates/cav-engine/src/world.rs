@@ -4533,11 +4533,11 @@ pub(crate) mod tests {
         // Zero-budget deadline must process at least 1 provisional pane and report `completed_all == false`
         // when multiple panes are provisional, then finish cleanly on the follow-up call.
         let past_deadline = Some(web_time::Instant::now() - web_time::Duration::from_millis(1));
-        if s.cuts.provisional() > 0 {
-            let (_, done_all) = s.cuts.refresh_known_until(past_deadline);
-            let _ = done_all;
-            let _ = s.cuts.refresh_known_until(None);
-        }
+        assert!(s.cuts.provisional() >= 2, "expected multiple provisional panes across views");
+        let (_, done_all) = s.cuts.refresh_known_until(past_deadline);
+        assert!(!done_all, "expired deadline across multiple provisional panes must yield early");
+        let (_, done_rest) = s.cuts.refresh_known_until(None);
+        assert!(done_rest, "unbounded follow-up refresh must complete all provisional panes");
         while s.pending() > 0 {
             s.step(MAX_BUILDS_PER_POLL, 3.0);
             sync_both(&s, &mut lods_in_place, &mut lods_ref);
