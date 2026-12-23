@@ -89,7 +89,7 @@ pub const MAX_BUILDS_PER_POLL: usize = 256;
 /// The longest one step means to spend making chunks and bricks, milliseconds: it starts no
 /// batch once they have gone, nor one that the longest batch so far says would pass them (at
 /// least one batch a step, so a batch longer than this still passes it).
-pub const STEP_MILLISECONDS: f64 = 6.0;
+pub const STEP_MILLISECONDS: f64 = 3.0;
 /// The most keys known to be empty that are remembered (past it they are forgotten and made
 /// again if wanted).
 pub const MAX_KNOWN_EMPTY: usize = 1 << 20;

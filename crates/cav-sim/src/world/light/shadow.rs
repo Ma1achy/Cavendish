@@ -50,6 +50,15 @@ pub const RANGE: i32 = 63;
 /// Words in a window's bits: `WINDOW³ / 32`.
 pub const WINDOW_WORDS: usize = (WINDOW as usize).pow(3) / 32;
 
+/// Macro-blocks a side of the `4³`-block hierarchical occupancy grid (`WINDOW / 4`).
+pub const MACRO_WINDOW: i32 = WINDOW / 4;
+
+/// Words in a level's `64³`-bit macro-occupancy grid (`MACRO_WINDOW³ / 32` = `8,192` `u32` = `32 KiB`).
+pub const MACRO_WORDS: usize = (MACRO_WINDOW as usize).pow(3) / 32;
+
+/// Total `u32` words per level occupancy buffer (fine `256³` + macro `64³`).
+pub const OCC_TOTAL_WORDS: usize = WINDOW_WORDS + MACRO_WORDS;
+
 /// The longest ray vector, half-voxels along an axis, the integer march accepts (2²⁰: 262 km of
 /// 0.25 m voxels). A longer one is clipped: the products of the march stay under `2^31`.
 pub const LONGEST: i32 = 1 << 20;
@@ -65,14 +74,32 @@ pub struct Ray {
     pub steps: u32,
 }
 
+/// Collapses 8 consecutive 4-bit nibbles in `v` into an 8-bit macro-occupancy mask.
+#[inline]
+const fn collapse_4_bits_to_byte(mut v: u32) -> u8 {
+    v |= v >> 1;
+    v |= v >> 2;
+    v &= 0x1111_1111;
+    v = (v | (v >> 3)) & 0x0303_0303;
+    v = (v | (v >> 6)) & 0x000F_000F;
+    ((v | (v >> 12)) & 0x00FF) as u8
+}
+
 /// A level's window of occupancy bits: see the [module documentation](self).
 #[derive(Clone, Debug, Eq)]
 pub struct BlockGrid {
     level: u32,
     words: Vec<u32>,
+    /// `64³`-bit OR-reduced `4³`-block macro-occupancy grid (`8,192` `u32` = `32 KiB`).
+    macro_words: Vec<u32>,
     /// Bitmask over `z in 0..256` (`dirty_z[z >> 6] & (1 << (z & 63))`) tracking which Z-slices
     /// had any `u32` word modified since the last [`Self::clear_dirty_z`].
     dirty_z: [u64; 4],
+    /// Bitmask over `mz in 0..64` tracking which macro Z-slabs (`4` fine Z-slices each) changed
+    /// since the last [`Self::clear_dirty_z`].
+    dirty_macro_z: u64,
+    /// Bitmask over `mz in 0..64` of macro Z-slabs needing OR-reduction from `words`.
+    macro_recompute_z: u64,
     /// The planted fault of the controls: 0 none; 1 a march that steps one axis of a tie at a
     /// time (and so meets the block that only touches the ray at an edge).
     fault: u32,
@@ -88,7 +115,15 @@ impl BlockGrid {
     /// An empty window for blocks of `2^level` voxels.
     #[must_use]
     pub fn new(level: u32) -> Self {
-        Self { level, words: vec![0; WINDOW_WORDS], dirty_z: [0; 4], fault: 0 }
+        Self {
+            level,
+            words: vec![0; WINDOW_WORDS],
+            macro_words: vec![0; MACRO_WORDS],
+            dirty_z: [0; 4],
+            dirty_macro_z: 0,
+            macro_recompute_z: 0,
+            fault: 0,
+        }
     }
 
     /// Bitmask over `z in 0..256` of Z-slices modified since the last [`Self::clear_dirty_z`].
@@ -100,11 +135,74 @@ impl BlockGrid {
     /// Marks all `256` Z-slices dirty (e.g. after a full grid reset).
     pub fn mark_all_z_dirty(&mut self) {
         self.dirty_z = [u64::MAX; 4];
+        self.dirty_macro_z = u64::MAX;
+        self.macro_recompute_z = u64::MAX;
     }
 
-    /// Clears the dirty Z-slice bitmask after uploading changes to the GPU.
+    /// Clears the dirty Z-slice and macro Z-slab bitmasks after uploading changes to the GPU.
     pub fn clear_dirty_z(&mut self) {
         self.dirty_z = [0; 4];
+        self.dirty_macro_z = 0;
+    }
+
+    /// Recomputes any pending macro Z-slabs via exact OR-reduction of the `4³` fine bits and
+    /// returns `(macro_words, dirty_macro_z)`.
+    pub fn sync_macro(&mut self) -> (&[u32], u64) {
+        const WORDS_PER_FINE_ROW: usize = WINDOW as usize / 32;
+        const WORDS_PER_FINE_SLICE: usize = (WINDOW as usize) * WORDS_PER_FINE_ROW;
+        const WORDS_PER_MACRO_ROW: usize = MACRO_WINDOW as usize / 32;
+        const WORDS_PER_MACRO_SLAB: usize = (MACRO_WINDOW as usize) * WORDS_PER_MACRO_ROW;
+        while self.macro_recompute_z != 0 {
+            let mz = self.macro_recompute_z.trailing_zeros() as usize;
+            self.macro_recompute_z &= self.macro_recompute_z - 1;
+            let mut slab_changed = false;
+            for my in 0..(MACRO_WINDOW as usize) {
+                let y0 = my * 4;
+                let mut row_w = [0u32; WORDS_PER_MACRO_ROW];
+                for wx in 0..WORDS_PER_FINE_ROW {
+                    let mut acc = 0u32;
+                    for dz in 0..4usize {
+                        let z_base = (mz * 4 + dz) * WORDS_PER_FINE_SLICE + wx;
+                        for dy in 0..4usize {
+                            acc |= self.words[z_base + (y0 + dy) * WORDS_PER_FINE_ROW];
+                        }
+                    }
+                    if acc != 0 {
+                        let byte = u32::from(collapse_4_bits_to_byte(acc));
+                        row_w[wx >> 2] |= byte << ((wx & 3) * 8);
+                    }
+                }
+                let m_base = mz * WORDS_PER_MACRO_SLAB + my * WORDS_PER_MACRO_ROW;
+                for (i, &w) in row_w.iter().enumerate() {
+                    if self.macro_words[m_base + i] != w {
+                        self.macro_words[m_base + i] = w;
+                        slab_changed = true;
+                    }
+                }
+            }
+            if slab_changed {
+                self.dirty_macro_z |= 1u64 << mz;
+            }
+        }
+        (&self.macro_words, self.dirty_macro_z)
+    }
+
+    /// The `64³`-bit macro-occupancy words (`8,192` `u32`). Call [`Self::sync_macro`] first if
+    /// clears or box fills occurred since the last sync.
+    #[must_use]
+    pub fn macro_words(&self) -> &[u32] {
+        &self.macro_words
+    }
+
+    /// Whether the `4³` macro-block containing `block` is non-empty.
+    #[must_use]
+    pub fn macro_get(&self, block: [i32; 3]) -> bool {
+        let m = WINDOW - 1;
+        let mx = ((block[0] & m) >> 2) as usize;
+        let my = ((block[1] & m) >> 2) as usize;
+        let mz = ((block[2] & m) >> 2) as usize;
+        let bit = mx + (MACRO_WINDOW as usize) * (my + (MACRO_WINDOW as usize) * mz);
+        ((self.macro_words[bit / 32] >> (bit % 32)) & 1) == 1
     }
 
     /// Plants the fault of a control arm (see the field's documentation).
@@ -153,6 +251,20 @@ impl BlockGrid {
         if new != old {
             self.words[idx] = new;
             self.dirty_z[z >> 6] |= 1u64 << (z & 63);
+            let mz = z >> 2;
+            if solid {
+                let mbit = (x >> 2) + (MACRO_WINDOW as usize) * ((y >> 2) + (MACRO_WINDOW as usize) * mz);
+                let midx = mbit / 32;
+                let mmask = 1u32 << (mbit % 32);
+                let mold = self.macro_words[midx];
+                let mnew = mold | mmask;
+                if mnew != mold {
+                    self.macro_words[midx] = mnew;
+                    self.dirty_macro_z |= 1u64 << mz;
+                }
+            } else {
+                self.macro_recompute_z |= 1u64 << mz;
+            }
         }
     }
 
@@ -173,6 +285,16 @@ impl BlockGrid {
         if new != old {
             self.words[idx] = new;
             self.dirty_z[z >> 6] |= 1u64 << (z & 63);
+            let mz = z >> 2;
+            let wx = x >> 5;
+            let m_byte = u32::from(collapse_4_bits_to_byte(word_mask)) << ((wx & 3) * 8);
+            let m_idx = (wx >> 2) + (MACRO_WINDOW as usize / 32) * ((y >> 2) + (MACRO_WINDOW as usize) * mz);
+            let m_old = self.macro_words[m_idx];
+            let m_new = m_old | m_byte;
+            if m_new != m_old {
+                self.macro_words[m_idx] = m_new;
+                self.dirty_macro_z |= 1u64 << mz;
+            }
         }
     }
 
@@ -265,6 +387,7 @@ impl BlockGrid {
                 }
                 if z_changed {
                     self.dirty_z[z >> 6] |= 1u64 << (z & 63);
+                    self.macro_recompute_z |= 1u64 << (z >> 2);
                 }
             }
             return;
@@ -304,6 +427,7 @@ impl BlockGrid {
             }
             if z_changed {
                 self.dirty_z[z >> 6] |= 1u64 << (z & 63);
+                self.macro_recompute_z |= 1u64 << (z >> 2);
             }
         }
     }
@@ -381,6 +505,118 @@ impl BlockGrid {
                 continue;
             }
             // Every axis that crosses at this time steps (decided before any is moved).
+            let tied: [bool; 3] = [0, 1, 2].map(|a| dir[a] != 0 && n[a] * den[f] == n[f] * den[a]);
+            for a in 0..3 {
+                if tied[a] {
+                    idx[a] += dir[a];
+                    n[a] += b;
+                }
+            }
+        }
+    }
+
+    /// CPU twin of `light_volume.wgsl`'s `4³`-macro-skip `shadow_ray` (requires
+    /// [`Self::sync_macro`] after any clear/box mutation).
+    #[must_use]
+    pub fn cast_macro(&self, o: [i32; 3], target: [i32; 3]) -> Ray {
+        debug_assert_eq!(self.macro_recompute_z, 0, "call sync_macro() before cast_macro()");
+        let s = self.level + 1;
+        let b = 1i32 << s;
+        let range = RANGE * b;
+        let longest = LONGEST >> self.level.saturating_sub(2).min(6);
+        let d = [0, 1, 2].map(|a| target[a] - o[a]);
+        if d.iter().any(|v| v.abs() > longest) {
+            return Ray { blocked: false, clipped: true, steps: 0 };
+        }
+        let tb = target.map(|v| v >> s);
+        let mut idx = [0i32; 3];
+        let mut n = [0i32; 3];
+        let mut den = [0i32; 3];
+        let mut dir = [0i32; 3];
+        for a in 0..3 {
+            if d[a] > 0 {
+                idx[a] = o[a] >> s;
+                n[a] = (idx[a] + 1) * b - o[a];
+                den[a] = d[a];
+                dir[a] = 1;
+            } else if d[a] < 0 {
+                idx[a] = (o[a] - 1) >> s;
+                n[a] = o[a] - idx[a] * b;
+                den[a] = -d[a];
+                dir[a] = -1;
+            } else {
+                idx[a] = o[a] >> s;
+            }
+        }
+        let mut steps = 0u32;
+        loop {
+            steps += 1;
+            if self.fault == 0 && !self.macro_get(idx) {
+                let mut nx = [0i32; 3];
+                let mut e: Option<usize> = None;
+                for a in 0..3 {
+                    if dir[a] != 0 {
+                        let loc = idx[a] & 3;
+                        let ms = if dir[a] > 0 { 4 - loc } else { loc + 1 };
+                        nx[a] = n[a] + (ms - 1) * b;
+                        if e.is_none_or(|best| nx[a] * den[best] < nx[best] * den[a]) {
+                            e = Some(a);
+                        }
+                    }
+                }
+                if let Some(best) = e {
+                    let ne = nx[best];
+                    let de = den[best];
+                    if ne < de && ne <= range {
+                        let b_de = b * de;
+                        let mut k = [0i32; 3];
+                        let mut ok_range = true;
+                        for a in 0..3 {
+                            if dir[a] != 0 {
+                                let rhs = ne * den[a];
+                                let lhs = n[a] * de;
+                                if lhs <= rhs {
+                                    let steps_a = 1 + (rhs - lhs) / b_de;
+                                    k[a] = steps_a;
+                                    if n[a] + (steps_a - 1) * b > range {
+                                        ok_range = false;
+                                    }
+                                }
+                            }
+                        }
+                        if ok_range {
+                            for a in 0..3 {
+                                idx[a] += dir[a] * k[a];
+                                n[a] += k[a] * b;
+                            }
+                            continue;
+                        }
+                    }
+                }
+            }
+            if idx != tb && self.get(idx) {
+                return Ray { blocked: true, clipped: false, steps };
+            }
+            let mut first: Option<usize> = None;
+            for a in 0..3 {
+                if dir[a] != 0 && first.is_none_or(|f| n[a] * den[f] < n[f] * den[a]) {
+                    first = Some(a);
+                }
+            }
+            let Some(f) = first else {
+                return Ray { blocked: false, clipped: false, steps };
+            };
+            if n[f] >= den[f] {
+                return Ray { blocked: false, clipped: false, steps };
+            }
+            if n[f] > range {
+                return Ray { blocked: false, clipped: true, steps };
+            }
+            if self.fault == 1 {
+                idx[f] += dir[f];
+                n[f] += b;
+                continue;
+            }
             let tied: [bool; 3] = [0, 1, 2].map(|a| dir[a] != 0 && n[a] * den[f] == n[f] * den[a]);
             for a in 0..3 {
                 if tied[a] {
