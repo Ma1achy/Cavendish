@@ -70,9 +70,17 @@ All throttling, queue-backpressure, cache, and macro-occupancy changes in Wave 8
 6. `cav-render::light_volume::tests::packed_ray_cache_tag_and_hash_parity`
 7. `cav-render::world::tests::auto_light_backpressure_preserves_settled_camera_move_until_readback_lands`
 
-### Live Chrome WebGPU 60 FPS Measurements (GTX 1660 SUPER)
+### Hardware GTX 1660 SUPER GPU Verification (`cargo nextest run -p cav-render -j 1`)
 
-| Metric | Before (Wave 8H) | After (Wave 8I) |
-|---|---|---|
-| Periodic `AutoLightVolume` stall spike (ms) | `80–417 ms` | *Pending coordinator GTX 1660 SUPER + live Chrome WebGPU probe* |
-| Sustained frame rate (`aegean-village` / `alpine-valley`) | — | *Pending coordinator live probe* |
+- `53 / 53` passed across `gpu_light`, `gpu_light_ladder`, `gpu_light_shadow`, `gpu_relight`, `gpu_world`, and `cav-render --lib` `gpu_` suites (`gpu_the_shadowed_volume_is_the_cpu_twin_and_its_rays_are_counted`, `gpu_a_one_voxel_wall_does_not_leak`, `gpu_t10_100_random_edits_match_fresh_volume_bit_for_bit_and_controls_fail`, `gpu_auto_light_interactive_pending_and_occ_invalidation`, and all 17 `gpu_world` tests).
+- Strict Chrome/Tint WGSL validation: `PASS: light_volume.wgsl`.
+
+### Live Chrome WebGPU 60 FPS Measurements (GTX 1660 SUPER, 1280×720, 300-frame benchmark)
+
+| Scene | Before (`b35885b4`, Waves 8H+8F+8G1+8G2) | After (`c38a31eb`, + Wave 8I) | Gain |
+|---|---|---|---|
+| `sway-garden` | `85.2 FPS` (`p50 11.8`, `p95 13.5`, `max 15.7 ms`, `100% ≥60`) | **`85.1 FPS`** (`p50 11.7`, `p95 13.4`, `max 15.1 ms`, **`100% ≥60`**) | Locked `85 FPS` |
+| `lighting-plaza` | `44.8 FPS` (`p50 11.7`, `p95 82.6`, `max 128.8 ms`, `73% ≥60`) | **`85.2 FPS`** (`p50 11.7`, `p95 13.7`, `max 15.5 ms`, **`100% ≥60`**) | **`+90%` FPS, `6.0×` lower p95, `8.3×` lower max** |
+| `aegean-village` | `43.2 FPS` (`p50 12.1`, `p95 61.6`, `max 338.5 ms`, `81% ≥60`) | **`71.9 FPS`** (`p50 12.1`, `p95 25.3`, `max 46.5 ms`, **`83% ≥60`**) | **`+66%` FPS, `2.4×` lower p95, `7.3×` lower max** |
+| `alpine-valley` | `20.3 FPS` (`p50 13.3`, `p95 189.1`, `max 417.5 ms`, `64% ≥60`) | **`66.7 FPS`** (`p50 13.2`, `p95 25.8`, `max 46.4 ms`, **`75% ≥60`**) | **`3.3×` FPS, `7.3×` lower p95, `9.0×` lower max** |
+| `tree-arboretum` | *(baseline established here)* | `52.8 FPS` (`p50 18.6`, `p95 25.0`, `max 43.5 ms`; `render_prep 7.48 ms`) | Next target (Wave 8J) |
