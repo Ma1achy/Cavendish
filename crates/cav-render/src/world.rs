@@ -17543,18 +17543,17 @@ mod tests {
         let (occ_changed, _, _, _) = cpu.check_frame_changes(&unpinned);
         assert!(!occ_changed);
         let k_extra = ChunkKey::new(1, 0, 0);
-        if let Ok(Some(c)) = sim_world.chunk(k_extra) {
-            let ptr_before = Arc::as_ptr(&unpinned.chunks);
-            unpinned.chunks_mut().insert(k_extra, Arc::new(ChunkCells::of(&c)));
-            assert_eq!(
-                Arc::as_ptr(&unpinned.chunks),
-                ptr_before,
-                "unpinned ChunkMap must mutate in place at the same Arc address"
-            );
-            unpinned.revision = 6;
-            let (occ_changed_after, _, _, _) = cpu.check_frame_changes(&unpinned);
-            assert!(occ_changed_after, "in-place mutation of previously unpinned Arc must still be detected");
-        }
+        let lamp_cells = Arc::clone(unpinned.chunks.get(&k_lamp).expect("k_lamp resident"));
+        let ptr_before = Arc::as_ptr(&unpinned.chunks);
+        unpinned.chunks_mut().insert(k_extra, lamp_cells);
+        assert_eq!(
+            Arc::as_ptr(&unpinned.chunks),
+            ptr_before,
+            "unpinned ChunkMap must mutate in place at the same Arc address"
+        );
+        unpinned.revision = 6;
+        let (occ_changed_after, _, _, _) = cpu.check_frame_changes(&unpinned);
+        assert!(occ_changed_after, "in-place mutation of previously unpinned Arc must still be detected");
     }
 
     #[test]
