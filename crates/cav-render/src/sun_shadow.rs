@@ -3455,18 +3455,6 @@ mod tests {
 
     #[test]
     fn sun_shadow_macro_skip_wgsl_validates_in_naga_and_hoisted_ties_match_reference() {
-        let src = format!(
-            "{}\n{}\n{}",
-            include_str!("sun_shadow.wgsl"),
-            crate::clouds::shadow_source(),
-            "
-@group(0) @binding(0) var<uniform> dummy_u: SunShadowUniform;
-@compute @workgroup_size(1)
-fn main() {
-    let _v = sun_shadow_visibility_from_eye(vec3<f32>(0.0), vec3<f32>(0.0, 0.0, 1.0), 1.0, vec3<f32>(0.0, 0.0, 10.0));
-}
-"
-        );
         // Validate the combined sun_shadow + world render WGSL source with Naga.
         let world_src = crate::world::render_source();
         let module =
@@ -3476,7 +3464,6 @@ fn main() {
             naga::valid::Capabilities::all(),
         );
         validator.validate(&module).unwrap();
-        let _ = src;
 
         // Verify hoisted `abs_d` and `sa == 1 || sb == 1` O(1) fast paths match the brute-force
         // division loop across all step counts `0..=8` and tie offsets.

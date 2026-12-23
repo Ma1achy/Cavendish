@@ -504,17 +504,7 @@ fn make_rig_pipeline(
         },
         alpha: wgpu::BlendComponent::OVER,
     };
-    let stencil = if xray {
-        wgpu::StencilState::default()
-    } else {
-        let f = wgpu::StencilFaceState {
-            compare: wgpu::CompareFunction::Always,
-            fail_op: wgpu::StencilOperation::Keep,
-            depth_fail_op: wgpu::StencilOperation::Keep,
-            pass_op: wgpu::StencilOperation::Replace,
-        };
-        wgpu::StencilState { front: f, back: f, read_mask: 0xff, write_mask: 0xff }
-    };
+    let stencil = wgpu::StencilState::default();
     device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
         label: Some(label),
         layout: Some(layout),

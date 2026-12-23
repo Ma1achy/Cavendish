@@ -36,6 +36,10 @@ use crate::tracked::{self, GpuMemoryKind as K, TrackedBuffer, TrackedTexture};
 /// Exact byte size of the `256 × 256` `R8Unorm` C1 cloud coverage texture (`65 536 B = 64 KiB`).
 pub const CLOUD_COVERAGE_BYTES: u64 = (CLOUD_TILE_SIDE * CLOUD_TILE_SIDE) as u64;
 
+/// `(128³ shape, 32³ erosion)` `Rgba8Unorm` 3-D cloud noise texel buffers returned by
+/// [`CloudsGpu::read_c2_noise_textures`].
+pub type C2NoiseTextures = (Vec<u8>, Vec<u8>);
+
 /// Exact byte size of the `128³` `Rgba8Unorm` Schneider–Vos shape noise texture (`8 MiB`).
 pub const CLOUD_SHAPE_BYTES: u64 = (CLOUD_SHAPE_SIDE * CLOUD_SHAPE_SIDE * CLOUD_SHAPE_SIDE * 4) as u64;
 
@@ -1261,8 +1265,8 @@ impl CloudsReprojectState {
 }
 
 struct CloudsC2Resources {
-    _shape_tex: TrackedTexture,
-    _erosion_tex: TrackedTexture,
+    shape_tex: TrackedTexture,
+    erosion_tex: TrackedTexture,
     weather_tex: TrackedTexture,
     shadow_map_tex: TrackedTexture,
     shadow_map_view: wgpu::TextureView,
@@ -1324,7 +1328,9 @@ impl CloudsC2Resources {
                 sample_count: 1,
                 dimension: wgpu::TextureDimension::D3,
                 format: wgpu::TextureFormat::Rgba8Unorm,
-                usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::STORAGE_BINDING,
+                usage: wgpu::TextureUsages::TEXTURE_BINDING
+                    | wgpu::TextureUsages::STORAGE_BINDING
+                    | wgpu::TextureUsages::COPY_SRC,
                 view_formats: &[],
             },
         );
@@ -1344,7 +1350,9 @@ impl CloudsC2Resources {
                 sample_count: 1,
                 dimension: wgpu::TextureDimension::D3,
                 format: wgpu::TextureFormat::Rgba8Unorm,
-                usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::STORAGE_BINDING,
+                usage: wgpu::TextureUsages::TEXTURE_BINDING
+                    | wgpu::TextureUsages::STORAGE_BINDING
+                    | wgpu::TextureUsages::COPY_SRC,
                 view_formats: &[],
             },
         );
@@ -1737,8 +1745,8 @@ impl CloudsC2Resources {
             make_c2_comp_pipeline(device, &comp_pipeline_layout, &comp_module, COLOUR_FORMAT, 1);
 
         Self {
-            _shape_tex: shape_tex,
-            _erosion_tex: erosion_tex,
+            shape_tex,
+            erosion_tex,
             weather_tex,
             shadow_map_tex,
             shadow_map_view,
@@ -2041,6 +2049,20 @@ impl CloudsGpu {
     pub fn read_c2_shadow_map(&self, gpu: &Gpu) -> Result<Option<Vec<f32>>, String> {
         let Some(c2) = self.c2_resources.as_ref() else { return Ok(None) };
         gpu.read_r32float(c2.shadow_map_tex.raw()).map(Some)
+    }
+
+    /// Reads back the GPU-generated `(128³ shape, 32³ erosion)` `Rgba8Unorm` 3-D cloud noise
+    /// textures when allocated (waits for GPU: tests only).
+    ///
+    /// # Errors
+    /// When GPU read-back fails.
+    /// `(128³ shape, 32³ erosion)` `Rgba8Unorm` 3-D cloud noise texel buffers.
+    pub fn read_c2_noise_textures(&self, gpu: &Gpu) -> Result<Option<C2NoiseTextures>, String> {
+        let Some(c2) = self.c2_resources.as_ref() else { return Ok(None) };
+        let shape = read_3d_rgba8(gpu, c2.shape_tex.raw(), CLOUD_SHAPE_SIDE, "clouds shape readback")?;
+        let erosion =
+            read_3d_rgba8(gpu, c2.erosion_tex.raw(), CLOUD_EROSION_SIDE, "clouds erosion readback")?;
+        Ok(Some((shape, erosion)))
     }
 
     /// Prepares GPU coverage/weather/noise textures and uniforms for the current frame, dispatching
@@ -2881,6 +2903,47 @@ impl CloudsGpu {
     }
 }
 
+fn read_3d_rgba8(gpu: &Gpu, texture: &wgpu::Texture, side: u32, label: &str) -> Result<Vec<u8>, String> {
+    let row_bytes = side * 4;
+    let padded_row = row_bytes.next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT);
+    let slice_bytes = u64::from(padded_row) * u64::from(side);
+    let total_bytes = slice_bytes * u64::from(side);
+    let staging = tracked::buffer(
+        gpu,
+        K::Readback,
+        label,
+        total_bytes,
+        wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::COPY_SRC,
+    );
+    let mut encoder =
+        gpu.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some(label) });
+    encoder.copy_texture_to_buffer(
+        texture.as_image_copy(),
+        wgpu::TexelCopyBufferInfo {
+            buffer: staging.raw(),
+            layout: wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(padded_row),
+                rows_per_image: Some(side),
+            },
+        },
+        wgpu::Extent3d { width: side, height: side, depth_or_array_layers: side },
+    );
+    gpu.queue.submit([encoder.finish()]);
+    let raw = gpu.read_buffer(staging.raw())?;
+    drop(staging);
+
+    let mut out = Vec::with_capacity((side * side * side * 4) as usize);
+    for z in 0..side {
+        let z_off = u64::from(z) * slice_bytes;
+        for y in 0..side {
+            let start = (z_off + u64::from(y) * u64::from(padded_row)) as usize;
+            out.extend_from_slice(&raw[start..start + row_bytes as usize]);
+        }
+    }
+    Ok(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3061,7 +3124,7 @@ mod tests {
     }
 
     #[test]
-    fn c2_noise_compute_wgsl_validates_in_naga_core_webgpu_and_matches_cpu_math() {
+    fn c2_noise_compute_wgsl_validates_in_naga_and_matches_cpu_math() {
         let noise_src = noise_shader_source();
         assert_eq!(validate_wgsl(noise_src), Ok(()));
         assert!(noise_src.contains("texture_storage_3d<rgba8unorm, write>"));
@@ -3070,6 +3133,55 @@ mod tests {
         assert!(!noise_src.contains("read_write"), "must use write-only storage textures");
         assert!(noise_src.contains("@workgroup_size(4, 4, 4)"));
         assert!(noise_src.contains("@workgroup_size(2, 2, 2)"));
+        assert!(noise_src.contains("min_dz2 >= min_d2"));
+        assert!(!noise_src.contains("oz2 >= min_d2"), "must use exact min_dz bounds, never oz2");
+
+        // Adversarial counterexample check for `fpos = (0.5, 0.9, 0.1)` and `(0.5, 0.9, 0.9)`:
+        // `min_dz` / `min_dy` pruning must match an unpruned 27-cell brute-force oracle bit-for-bit,
+        // whereas naive `oz2` / `oyz2` pruning would skip a closer neighbor cell.
+        let mut pts_adv = [[0.5_f32, 0.5, 0.5]; 27];
+        pts_adv[0] = [0.5, 0.95, 0.95]; // (dx=0,dy=0,dz=0): near corner when fpos=(0.5,0.9,0.1)
+        pts_adv[2 * 9 + 2 * 3] = [0.5, 0.05, 0.05]; // (dx=0,dy=2,dz=2): near corner when fpos=(0.5,0.9,0.9)
+        pts_adv[2 * 9 + 1] = [0.5, 0.05, 0.95]; // (dx=1,dy=0,dz=2): near corner when fpos=(0.5,0.9,0.9)
+        pts_adv[3 + 1] = [0.5, 0.95, 0.05]; // (dx=1,dy=1,dz=0)
+        for fpos in [[0.5_f32, 0.9, 0.1], [0.5_f32, 0.9, 0.9]] {
+            let mut brute = 4.0_f32;
+            for dz_i in 0..3_usize {
+                let oz = dz_i as f32 - 1.0 - fpos[2];
+                for dy_i in 0..3_usize {
+                    let oy = dy_i as f32 - 1.0 - fpos[1];
+                    for dx_i in 0..3_usize {
+                        let ox = dx_i as f32 - 1.0 - fpos[0];
+                        let pt = pts_adv[dz_i * 9 + dy_i * 3 + dx_i];
+                        let d2 = (pt[0] + ox).powi(2) + (pt[1] + oy).powi(2) + (pt[2] + oz).powi(2);
+                        brute = brute.min(d2);
+                    }
+                }
+            }
+            let min_dz = [fpos[2], 0.0, 1.0 - fpos[2]];
+            let min_dy = [fpos[1], 0.0, 1.0 - fpos[1]];
+            let mut pruned = 4.0_f32;
+            for (dz_i, &mdz) in min_dz.iter().enumerate() {
+                let min_dz2 = mdz * mdz;
+                if min_dz2 >= pruned {
+                    continue;
+                }
+                let oz = dz_i as f32 - 1.0 - fpos[2];
+                for (dy_i, &mdy) in min_dy.iter().enumerate() {
+                    if mdy * mdy + min_dz2 >= pruned {
+                        continue;
+                    }
+                    let oy = dy_i as f32 - 1.0 - fpos[1];
+                    for dx_i in 0..3_usize {
+                        let ox = dx_i as f32 - 1.0 - fpos[0];
+                        let pt = pts_adv[dz_i * 9 + dy_i * 3 + dx_i];
+                        let d2 = (pt[0] + ox).powi(2) + (pt[1] + oy).powi(2) + (pt[2] + oz).powi(2);
+                        pruned = pruned.min(d2);
+                    }
+                }
+            }
+            assert_eq!(pruned.to_bits(), brute.to_bits(), "min_dz/min_dy prune failed for fpos={fpos:?}");
+        }
 
         // Verify the exact 16-bit limb `mul64` / `keyed64` / `unit_f32` WGSL algorithm against
         // `cav_core::cadence::keyed` and `cav_core::clouds::build_erosion_noise_32`.
@@ -3171,11 +3283,20 @@ mod tests {
                         let px = (ix as f32 + 0.5) * scale;
                         let cx = (px.floor() as usize).min(p - 1);
                         let fx = px - cx as f32;
+                        let min_dz = [fz, 0.0, 1.0 - fz];
+                        let min_dy = [fy, 0.0, 1.0 - fy];
                         let mut min_d2 = 4.0_f32;
-                        for dz_i in 0..3_usize {
+                        for (dz_i, &mdz) in min_dz.iter().enumerate() {
+                            let min_dz2 = mdz * mdz;
+                            if min_dz2 >= min_d2 {
+                                continue;
+                            }
                             let oz = dz_i as f32 - 1.0 - fz;
                             let nz = (cz + p + dz_i - 1) % p;
-                            for dy_i in 0..3_usize {
+                            for (dy_i, &mdy) in min_dy.iter().enumerate() {
+                                if mdy * mdy + min_dz2 >= min_d2 {
+                                    continue;
+                                }
                                 let oy = dy_i as f32 - 1.0 - fy;
                                 let ny = (cy + p + dy_i - 1) % p;
                                 for dx_i in 0..3_usize {

@@ -428,7 +428,7 @@ impl MilkyWayField {
 
     /// Returns `true` when `sun_altitude_deg` is at or below [`MILKY_WAY_SOLAR_ALTITUDE_CUTOFF_DEG`]
     /// (twilight or night), skipping the `4096 × 2048` map in broad daylight where its luminance
-    /// is strictly invisible (`0` bits in `Rgba16Float` and `Rgba8UnormSrgb`).
+    /// produces `0` sRGB8 codes (and mean Milky Way radiance is below `f16` smallest subnormal).
     #[must_use]
     pub const fn needed_for_solar_altitude(sun_altitude_deg: f32) -> bool {
         sun_altitude_deg <= MILKY_WAY_SOLAR_ALTITUDE_CUTOFF_DEG

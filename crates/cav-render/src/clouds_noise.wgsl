@@ -126,17 +126,18 @@ fn worley_octave(
     let fpos = (vec3<f32>(gid) + vec3<f32>(0.5)) * scale - vec3<f32>(c_base);
     var min_d2: f32 = 4.0;
     for (var dz_i: u32 = 0u; dz_i < 3u; dz_i = dz_i + 1u) {
-        let oz = f32(dz_i) - 1.0 - fpos.z;
-        let oz2 = oz * oz;
-        if oz2 >= min_d2 {
+        let min_dz = select(select(1.0 - fpos.z, 0.0, dz_i == 1u), fpos.z, dz_i == 0u);
+        let min_dz2 = min_dz * min_dz;
+        if min_dz2 >= min_d2 {
             continue;
         }
+        let oz = f32(dz_i) - 1.0 - fpos.z;
         for (var dy_i: u32 = 0u; dy_i < 3u; dy_i = dy_i + 1u) {
-            let oy = f32(dy_i) - 1.0 - fpos.y;
-            let oyz2 = oy * oy + oz2;
-            if oyz2 >= min_d2 {
+            let min_dy = select(select(1.0 - fpos.y, 0.0, dy_i == 1u), fpos.y, dy_i == 0u);
+            if min_dy * min_dy + min_dz2 >= min_d2 {
                 continue;
             }
+            let oy = f32(dy_i) - 1.0 - fpos.y;
             let base_k = dz_i * 9u + dy_i * 3u;
             for (var dx_i: u32 = 0u; dx_i < 3u; dx_i = dx_i + 1u) {
                 let ox = f32(dx_i) - 1.0 - fpos.x;
