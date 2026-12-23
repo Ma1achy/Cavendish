@@ -1863,7 +1863,8 @@ impl Renderer {
                 sg.sky.moon.enabled = false;
             }
             sg.sky.stars.enabled = true;
-            sg.sky.milky_way.enabled = true;
+            sg.sky.milky_way.enabled =
+                crate::sky::MilkyWayField::needed_for_solar_altitude(solar.sun_altitude_deg);
         } else {
             world.set_pre_exposure(1.0);
             let mut sg = self.sky_gpu.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -2003,6 +2004,7 @@ impl Renderer {
                         focal_px,
                         ortho: is_ortho,
                         allow_lod: !complete,
+                        complete,
                         highlight: frame.highlight,
                         style: frame.view.style,
                         hidden: &frame.view.hidden,
@@ -2313,6 +2315,18 @@ impl Renderer {
     #[must_use]
     pub fn pending_light_volume_cells(&self) -> u64 {
         self.world_gpu.lock().unwrap_or_else(std::sync::PoisonError::into_inner).pending_auto_light_cells()
+    }
+
+    /// Whether articulated voxel rigs still have uncached bone meshes left to build in later frames.
+    #[must_use]
+    pub fn has_pending_rig_builds(&self) -> bool {
+        self.rig_gpu.lock().unwrap_or_else(std::sync::PoisonError::into_inner).has_pending_builds()
+    }
+
+    /// Whether the renderer still has background or time-sliced frame work left to finish.
+    #[must_use]
+    pub fn busy(&self) -> bool {
+        self.world_incomplete() || self.has_pending_light_volume() || self.has_pending_rig_builds()
     }
 
     /// Whether the world's chunk meshes are made off the frame, natively
@@ -3039,11 +3053,7 @@ impl Renderer {
                     }),
                     stencil_ops: Some(wgpu::Operations {
                         load: wgpu::LoadOp::Clear(0),
-                        store: if two_phase_hiz_active {
-                            wgpu::StoreOp::Store
-                        } else {
-                            wgpu::StoreOp::Discard
-                        },
+                        store: wgpu::StoreOp::Discard,
                     }),
                 }),
                 ..Default::default()
@@ -3184,7 +3194,7 @@ impl Renderer {
                         store: wgpu::StoreOp::Store,
                     }),
                     stencil_ops: Some(wgpu::Operations {
-                        load: wgpu::LoadOp::Load,
+                        load: wgpu::LoadOp::Clear(0),
                         store: wgpu::StoreOp::Discard,
                     }),
                 }),

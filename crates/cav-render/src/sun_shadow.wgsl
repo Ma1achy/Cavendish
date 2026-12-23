@@ -120,17 +120,35 @@ fn sun_macro_axis_steps(
     return s;
 }
 
-fn sun_macro_pair_ties(sa: i32, ta: f32, da: f32, sb: i32, tb: f32, db: f32, tie_eps: f32) -> i32 {
+fn sun_macro_pair_ties(
+    sa: i32,
+    ta: f32,
+    da: f32,
+    abs_da: f32,
+    sb: i32,
+    tb: f32,
+    db: f32,
+    abs_db: f32,
+    tie_eps: f32,
+) -> i32 {
     if sa <= 0 || sb <= 0 {
         return 0;
     }
     if abs(ta - tb) <= tie_eps && abs(da - db) * f32(max(sa, sb)) <= tie_eps {
         return min(sa, sb);
     }
+    if sa == 1 {
+        let j = i32(round((ta - tb) * abs_db));
+        return select(0, 1, j >= 0 && j < sb && abs(ta - (tb + f32(j) * db)) <= tie_eps);
+    }
+    if sb == 1 {
+        let i = i32(round((tb - ta) * abs_da));
+        return select(0, 1, i >= 0 && i < sa && abs((ta + f32(i) * da) - tb) <= tie_eps);
+    }
     var ties = 0;
     for (var i: i32 = 0; i < sa; i = i + 1) {
         let t = ta + f32(i) * da;
-        let j = i32(round((t - tb) / db));
+        let j = i32(round((t - tb) * abs_db));
         if j >= 0 && j < sb && abs(t - (tb + f32(j) * db)) <= tie_eps {
             ties = ties + 1;
         }
@@ -142,12 +160,15 @@ fn sun_macro_yz_extra_ties(
     sy: i32,
     ty: f32,
     dy: f32,
+    abs_dy: f32,
     sz: i32,
     tz: f32,
     dz: f32,
+    abs_dz: f32,
     sx: i32,
     tx: f32,
     dx: f32,
+    abs_dx: f32,
     tie_eps: f32,
 ) -> i32 {
     if sy <= 0 || sz <= 0 {
@@ -159,14 +180,38 @@ fn sun_macro_yz_extra_ties(
     if abs(ty - tz) <= tie_eps && abs(dy - dz) * f32(max(sy, sz)) <= tie_eps && sx == 0 {
         return min(sy, sz);
     }
+    if sy == 1 {
+        let jz = i32(round((ty - tz) * abs_dz));
+        if jz >= 0 && jz < sz && abs(ty - (tz + f32(jz) * dz)) <= tie_eps {
+            var tied_x = false;
+            if sx > 0 {
+                let jx = i32(round((ty - tx) * abs_dx));
+                tied_x = jx >= 0 && jx < sx && abs(ty - (tx + f32(jx) * dx)) <= tie_eps;
+            }
+            return select(1, 0, tied_x);
+        }
+        return 0;
+    }
+    if sz == 1 {
+        let i = i32(round((tz - ty) * abs_dy));
+        if i >= 0 && i < sy && abs((ty + f32(i) * dy) - tz) <= tie_eps {
+            var tied_x = false;
+            if sx > 0 {
+                let jx = i32(round((tz - tx) * abs_dx));
+                tied_x = jx >= 0 && jx < sx && abs(tz - (tx + f32(jx) * dx)) <= tie_eps;
+            }
+            return select(1, 0, tied_x);
+        }
+        return 0;
+    }
     var ties = 0;
     for (var i: i32 = 0; i < sy; i = i + 1) {
         let t = ty + f32(i) * dy;
-        let jz = i32(round((t - tz) / dz));
+        let jz = i32(round((t - tz) * abs_dz));
         if jz >= 0 && jz < sz && abs(t - (tz + f32(jz) * dz)) <= tie_eps {
             var tied_x = false;
             if sx > 0 {
-                let jx = i32(round((t - tx) / dx));
+                let jx = i32(round((t - tx) * abs_dx));
                 tied_x = jx >= 0 && jx < sx && abs(t - (tx + f32(jx) * dx)) <= tie_eps;
             }
             if !tied_x {
@@ -183,6 +228,7 @@ fn sun_macro_dda_steps(
     sz: i32,
     t_max: vec3<f32>,
     inv_dir: vec3<f32>,
+    abs_d: vec3<f32>,
     tie_eps: f32,
 ) -> u32 {
     let raw = sx + sy + sz;
@@ -190,12 +236,12 @@ fn sun_macro_dda_steps(
     if active_cnt <= 1 {
         return u32(raw);
     }
-    let t_xy = sun_macro_pair_ties(sx, t_max.x, inv_dir.x, sy, t_max.y, inv_dir.y, tie_eps);
-    let t_xz = sun_macro_pair_ties(sx, t_max.x, inv_dir.x, sz, t_max.z, inv_dir.z, tie_eps);
+    let t_xy = sun_macro_pair_ties(sx, t_max.x, inv_dir.x, abs_d.x, sy, t_max.y, inv_dir.y, abs_d.y, tie_eps);
+    let t_xz = sun_macro_pair_ties(sx, t_max.x, inv_dir.x, abs_d.x, sz, t_max.z, inv_dir.z, abs_d.z, tie_eps);
     let t_yz = sun_macro_yz_extra_ties(
-        sy, t_max.y, inv_dir.y,
-        sz, t_max.z, inv_dir.z,
-        sx, t_max.x, inv_dir.x,
+        sy, t_max.y, inv_dir.y, abs_d.y,
+        sz, t_max.z, inv_dir.z, abs_d.z,
+        sx, t_max.x, inv_dir.x, abs_d.x,
         tie_eps,
     );
     return u32(max(raw - t_xy - t_xz - t_yz, 1));
@@ -323,10 +369,11 @@ fn sun_shadow_visibility_from_eye(
                 let tz_exit = select(1.0e30, t_max.z + f32(rem.z - 1) * inv_dir.z, active_axes.z);
                 let t_exit = min(tx_exit, min(ty_exit, tz_exit));
                 let tie_eps = 1.0e-5;
-                let sx = sun_macro_axis_steps(active_axes.x, rem.x, t_max.x, inv_dir.x, abs(dir.x), t_exit, tie_eps);
-                let sy = sun_macro_axis_steps(active_axes.y, rem.y, t_max.y, inv_dir.y, abs(dir.y), t_exit, tie_eps);
-                let sz = sun_macro_axis_steps(active_axes.z, rem.z, t_max.z, inv_dir.z, abs(dir.z), t_exit, tie_eps);
-                let dda_steps = sun_macro_dda_steps(sx, sy, sz, t_max, inv_dir, tie_eps);
+                let abs_d = abs(dir);
+                let sx = sun_macro_axis_steps(active_axes.x, rem.x, t_max.x, inv_dir.x, abs_d.x, t_exit, tie_eps);
+                let sy = sun_macro_axis_steps(active_axes.y, rem.y, t_max.y, inv_dir.y, abs_d.y, t_exit, tie_eps);
+                let sz = sun_macro_axis_steps(active_axes.z, rem.z, t_max.z, inv_dir.z, abs_d.z, t_exit, tie_eps);
+                let dda_steps = sun_macro_dda_steps(sx, sy, sz, t_max, inv_dir, abs_d, tie_eps);
                 if dda_steps > 0u
                     && (logical_steps + dda_steps <= max_steps)
                     && (k == 2u || level_steps + dda_steps <= max_level_steps)

@@ -36,11 +36,13 @@
 //! with no shadows set the volume lights a point through walls; with them, a ray sees at most 63 blocks
 //! of its level (`light_shadow`), and light from farther is not shadowed.
 
+use std::sync::Arc;
+
 use bytemuck::{Pod, Zeroable};
 use cav_gpu::Gpu;
 use cav_sim::world::light::flat::{FlatLight, NODE_VECS};
 
-use crate::light_shadow::{Measured, RayCap, ShadowWindows, StatsReadback, VoxelSource};
+use crate::light_shadow::{DirectVoxelSource, Measured, RayCap, ShadowWindows, StatsReadback, VoxelSource};
 use crate::tracked::{self, GpuMemoryKind as K, TrackedBuffer, TrackedTexture};
 use cav_sim::world::light::shadow::{RANGE, WINDOW, WINDOW_WORDS};
 
@@ -981,71 +983,21 @@ pub fn stack_depth(flat: &FlatLight) -> usize {
         .unwrap_or(0)
 }
 
-/// The light volume's GPU resources and the clipmap that drives them ([module documentation](self)).
-pub struct LightVolume {
+/// Shared compute pipelines and bind group layouts for [`LightVolume`] so scene switches reuse
+/// compiled `light_volume.wgsl` and `light_fade.wgsl` pipelines without shader recompilation.
+#[derive(Clone)]
+pub struct LightVolumePipelines {
     pipeline: wgpu::ComputePipeline,
     layout: wgpu::BindGroupLayout,
     fetch_layout: wgpu::BindGroupLayout,
-    textures: [TrackedTexture; LEVELS],
-    views: [wgpu::TextureView; LEVELS],
-    uniforms: TrackedBuffer,
-    fetch_uniform: TrackedBuffer,
-    solid: [TrackedBuffer; LEVELS],
-    solid_bits: [Vec<u32>; LEVELS],
-    /// The windows of occupancy bits the shadow rays march through, and their GPU buffers.
-    occ: [TrackedBuffer; LEVELS],
-    windows: ShadowWindows,
-    cap: RayCap,
-    stats: StatsReadback,
-    /// Windows uploaded so far (2 MiB each; a level's box moved or it was first filled).
-    uploads: u64,
-    /// Rays and cells counted so far, for tests and the counters.
-    totals: Measured,
-    nodes: TrackedBuffer,
-    faces: TrackedBuffer,
-    groups: [wgpu::BindGroup; LEVELS],
-    fetch_group: wgpu::BindGroup,
-    scene: Option<SceneNumbers>,
-    clipmap: Clipmap,
-    /// For the controls: 0 none, 1 a wrong cosine on +x, 2 a per-frame dither.
-    fault: u32,
-    /// For the control of an unsnapped volume: metres added to every cell's point.
-    shift: [f32; 3],
-    frame: u32,
-    /// Rays a lobe in the adaptive rule: 4, the reference's (1 is a control).
-    strata: u32,
-    /// When true, partially-lit usable nodes use `lit / asked` weighting instead of splitting
-    /// into child subtrees (keeps shadows and soft penumbra while avoiding leaf-ray explosion
-    /// on large multi-building towns).
-    fast_partial_vis: bool,
-    /// Analytic near-field emitter cores extracted from the active [`FlatLight`] scene (`TASK-S21-23`).
-    haze_cores: Vec<crate::haze::HazeCore>,
-    /// Upper cap on the outermost level's voxel shift (default [`MAX_OUTER_SHIFT`]).
-    max_outer_shift: u32,
-    /// Largest cut-off radius (metres) seen in the active scene (`FlatLight::max_cut_off_radius`).
-    max_r_cut: f64,
-    /// Whether the brightest emitter's `r_cut` exceeds the outer level's radius at `max_outer_shift`.
-    clipped_far: bool,
-    /// Previous camera eye for the `fault == 4` camera-history cut control (never used when `fault == 0`).
-    history_eye: Option<[f32; 3]>,
-    /// Short interactive relight fade state (`TASK-S21-13`).
-    relight_fade: RelightFade,
     fade_pipeline: wgpu::ComputePipeline,
     fade_layout: wgpu::BindGroupLayout,
-    fade_uniform: TrackedBuffer,
-    fade_prev: Option<[TrackedTexture; LEVELS]>,
-    fade_prev_views: Option<[wgpu::TextureView; LEVELS]>,
-    fade_display: Option<[TrackedTexture; LEVELS]>,
-    fade_display_views: Option<[wgpu::TextureView; LEVELS]>,
-    fade_groups: Option<[wgpu::BindGroup; LEVELS]>,
-    fetch_uses_fade: bool,
 }
 
-impl LightVolume {
-    /// The volume for a grid of voxels `pitch` metres across: the textures, the pipeline and an
-    /// empty scene (every cell reads as dark until [`Self::set_scene`] and [`Self::fill`]).
+impl LightVolumePipelines {
+    /// Compiles the `light_volume` and `light_fade` compute pipelines and bind group layouts.
     #[must_use]
-    pub fn new(gpu: &Gpu, pitch: f64) -> Self {
+    pub fn new(gpu: &Gpu) -> Self {
         let device = &gpu.device;
         let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("light volume"),
@@ -1090,45 +1042,7 @@ impl LightVolume {
             compilation_options: wgpu::PipelineCompilationOptions::default(),
             cache: None,
         });
-        let textures = std::array::from_fn(|k| level_texture(gpu, &format!("light level {k}"), SIDE as u32));
-        let views =
-            std::array::from_fn(|k| textures[k].raw().create_view(&wgpu::TextureViewDescriptor::default()));
-        use wgpu::BufferUsages as U;
-        let uniforms =
-            tracked::buffer(gpu, K::Globals, "light fills", SLOT * LEVELS as u64, U::UNIFORM | U::COPY_DST);
-        let fetch_uniform = tracked::buffer(
-            gpu,
-            K::Globals,
-            "light fetch",
-            size_of::<FetchUniform>() as u64,
-            U::UNIFORM | U::COPY_DST,
-        );
-        let words = (SIDE * SIDE * SIDE / 32) as usize;
-        let solid = std::array::from_fn(|k| {
-            tracked::buffer(
-                gpu,
-                K::Globals,
-                &format!("light solid {k}"),
-                words as u64 * 4,
-                U::STORAGE | U::COPY_DST,
-            )
-        });
-        let empty = |label: &str| tracked::buffer(gpu, K::Other, label, 64, U::STORAGE | U::COPY_DST);
-        let (nodes, faces) = (empty("light nodes"), empty("light faces"));
-        let occ = std::array::from_fn(|k| {
-            tracked::buffer(
-                gpu,
-                K::Other,
-                &format!("light occupancy {k}"),
-                WINDOW_WORDS as u64 * 4,
-                U::STORAGE | U::COPY_DST,
-            )
-        });
-        let stats = StatsReadback::new(gpu);
         let fetch_layout = fetch_layout(device);
-        let groups =
-            Self::groups(gpu, &layout, &uniforms, &nodes, &faces, &solid, &occ, &stats.counters, &views);
-        let fetch_group = Self::fetch_group_of(gpu, &fetch_layout, &fetch_uniform, &views);
         let fade_module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("light fade"),
             source: wgpu::ShaderSource::Wgsl(fade_source().into()),
@@ -1182,6 +1096,124 @@ impl LightVolume {
             compilation_options: wgpu::PipelineCompilationOptions::default(),
             cache: None,
         });
+        Self { pipeline, layout, fetch_layout, fade_pipeline, fade_layout }
+    }
+}
+
+/// The light volume's GPU resources and the clipmap that drives them ([module documentation](self)).
+pub struct LightVolume {
+    pipelines: Arc<LightVolumePipelines>,
+    textures: [TrackedTexture; LEVELS],
+    views: [wgpu::TextureView; LEVELS],
+    uniforms: TrackedBuffer,
+    fetch_uniform: TrackedBuffer,
+    solid: [TrackedBuffer; LEVELS],
+    solid_bits: [Vec<u32>; LEVELS],
+    /// The windows of occupancy bits the shadow rays march through, and their GPU buffers.
+    occ: [TrackedBuffer; LEVELS],
+    windows: ShadowWindows,
+    cap: RayCap,
+    stats: StatsReadback,
+    /// Windows uploaded so far (2 MiB each; a level's box moved or it was first filled).
+    uploads: u64,
+    /// Rays and cells counted so far, for tests and the counters.
+    totals: Measured,
+    nodes: TrackedBuffer,
+    faces: TrackedBuffer,
+    groups: [wgpu::BindGroup; LEVELS],
+    fetch_group: wgpu::BindGroup,
+    scene: Option<SceneNumbers>,
+    clipmap: Clipmap,
+    /// For the controls: 0 none, 1 a wrong cosine on +x, 2 a per-frame dither.
+    fault: u32,
+    /// For the control of an unsnapped volume: metres added to every cell's point.
+    shift: [f32; 3],
+    frame: u32,
+    /// Rays a lobe in the adaptive rule: 4, the reference's (1 is a control).
+    strata: u32,
+    /// When true, partially-lit usable nodes use `lit / asked` weighting instead of splitting
+    /// into child subtrees (keeps shadows and soft penumbra while avoiding leaf-ray explosion
+    /// on large multi-building towns).
+    fast_partial_vis: bool,
+    /// Analytic near-field emitter cores extracted from the active [`FlatLight`] scene (`TASK-S21-23`).
+    haze_cores: Vec<crate::haze::HazeCore>,
+    /// Upper cap on the outermost level's voxel shift (default [`MAX_OUTER_SHIFT`]).
+    max_outer_shift: u32,
+    /// Largest cut-off radius (metres) seen in the active scene (`FlatLight::max_cut_off_radius`).
+    max_r_cut: f64,
+    /// Whether the brightest emitter's `r_cut` exceeds the outer level's radius at `max_outer_shift`.
+    clipped_far: bool,
+    /// Previous camera eye for the `fault == 4` camera-history cut control (never used when `fault == 0`).
+    history_eye: Option<[f32; 3]>,
+    /// Short interactive relight fade state (`TASK-S21-13`).
+    relight_fade: RelightFade,
+    fade_uniform: TrackedBuffer,
+    fade_prev: Option<[TrackedTexture; LEVELS]>,
+    fade_prev_views: Option<[wgpu::TextureView; LEVELS]>,
+    fade_display: Option<[TrackedTexture; LEVELS]>,
+    fade_display_views: Option<[wgpu::TextureView; LEVELS]>,
+    fade_groups: Option<[wgpu::BindGroup; LEVELS]>,
+    fetch_uses_fade: bool,
+}
+
+impl LightVolume {
+    /// The volume for a grid of voxels `pitch` metres across: the textures, the pipeline and an
+    /// empty scene (every cell reads as dark until [`Self::set_scene`] and [`Self::fill`]).
+    #[must_use]
+    pub fn new(gpu: &Gpu, pitch: f64) -> Self {
+        Self::new_with_pipelines(gpu, pitch, Arc::new(LightVolumePipelines::new(gpu)))
+    }
+
+    /// As [`Self::new`], reusing precompiled [`LightVolumePipelines`] across scene loads.
+    #[must_use]
+    pub fn new_with_pipelines(gpu: &Gpu, pitch: f64, pipelines: Arc<LightVolumePipelines>) -> Self {
+        let textures = std::array::from_fn(|k| level_texture(gpu, &format!("light level {k}"), SIDE as u32));
+        let views =
+            std::array::from_fn(|k| textures[k].raw().create_view(&wgpu::TextureViewDescriptor::default()));
+        use wgpu::BufferUsages as U;
+        let uniforms =
+            tracked::buffer(gpu, K::Globals, "light fills", SLOT * LEVELS as u64, U::UNIFORM | U::COPY_DST);
+        let fetch_uniform = tracked::buffer(
+            gpu,
+            K::Globals,
+            "light fetch",
+            size_of::<FetchUniform>() as u64,
+            U::UNIFORM | U::COPY_DST,
+        );
+        let words = (SIDE * SIDE * SIDE / 32) as usize;
+        let solid = std::array::from_fn(|k| {
+            tracked::buffer(
+                gpu,
+                K::Globals,
+                &format!("light solid {k}"),
+                words as u64 * 4,
+                U::STORAGE | U::COPY_DST,
+            )
+        });
+        let empty = |label: &str| tracked::buffer(gpu, K::Other, label, 64, U::STORAGE | U::COPY_DST);
+        let (nodes, faces) = (empty("light nodes"), empty("light faces"));
+        let occ = std::array::from_fn(|k| {
+            tracked::buffer(
+                gpu,
+                K::Other,
+                &format!("light occupancy {k}"),
+                WINDOW_WORDS as u64 * 4,
+                U::STORAGE | U::COPY_DST,
+            )
+        });
+        let stats = StatsReadback::new(gpu);
+        let groups = Self::groups(
+            gpu,
+            &pipelines.layout,
+            &uniforms,
+            &nodes,
+            &faces,
+            &solid,
+            &occ,
+            &stats.counters,
+            &views,
+        );
+        let fetch_group = Self::fetch_group_of(gpu, &pipelines.fetch_layout, &fetch_uniform, &views);
         let fade_uniform = tracked::buffer_init(
             gpu,
             K::Globals,
@@ -1190,9 +1222,7 @@ impl LightVolume {
             U::UNIFORM | U::COPY_DST,
         );
         Self {
-            pipeline,
-            layout,
-            fetch_layout,
+            pipelines,
             textures,
             views,
             uniforms,
@@ -1222,8 +1252,6 @@ impl LightVolume {
             clipped_far: false,
             history_eye: None,
             relight_fade: RelightFade::default(),
-            fade_pipeline,
-            fade_layout,
             fade_uniform,
             fade_prev: None,
             fade_prev_views: None,
@@ -1331,7 +1359,7 @@ impl LightVolume {
     /// The layout [`Self::fetch_group`] has.
     #[must_use]
     pub fn fetch_layout(&self) -> &wgpu::BindGroupLayout {
-        &self.fetch_layout
+        &self.pipelines.fetch_layout
     }
 
     /// Makes each level's box `side` cells across instead of [`SIDE`] (a power of two, at most
@@ -1418,7 +1446,7 @@ impl LightVolume {
             tracked::buffer_init(gpu, K::Other, "light faces", &rows(&flat.faces), U::STORAGE | U::COPY_DST);
         self.groups = Self::groups(
             gpu,
-            &self.layout,
+            &self.pipelines.layout,
             &self.uniforms,
             &self.nodes,
             &self.faces,
@@ -1512,6 +1540,13 @@ impl LightVolume {
     /// is computed again.
     pub fn set_shadows(&mut self, source: Option<VoxelSource>) {
         self.windows.set_source(source);
+        self.clipmap.invalidate();
+    }
+
+    /// Gives the volume a direct [`BlockGrid`] shadow filler (avoiding `Vec<[i64; 3]>` voxel
+    /// allocations during initial fills and camera scrolling) and recomputes every cell.
+    pub fn set_shadows_direct(&mut self, source: Option<DirectVoxelSource>) {
+        self.windows.set_direct_source(source);
         self.clipmap.invalidate();
     }
 
@@ -1960,7 +1995,7 @@ impl LightVolume {
                 label: Some("light volume"),
                 timestamp_writes: if shadows { self.stats.pass_writes() } else { None },
             });
-            pass.set_pipeline(&self.pipeline);
+            pass.set_pipeline(&self.pipelines.pipeline);
             for level in (0..LEVELS).rev() {
                 let Some(workgroups) = dispatches[level] else { continue };
                 pass.set_bind_group(0, &self.groups[level], &[(level as u64 * SLOT) as u32]);
@@ -2010,7 +2045,7 @@ impl LightVolume {
         let groups = std::array::from_fn(|k| {
             gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
                 label: Some("light fade"),
-                layout: &self.fade_layout,
+                layout: &self.pipelines.fade_layout,
                 entries: &[
                     wgpu::BindGroupEntry { binding: 0, resource: self.fade_uniform.as_entire_binding() },
                     wgpu::BindGroupEntry {
@@ -2042,7 +2077,7 @@ impl LightVolume {
             label: Some("light fade blend"),
             timestamp_writes: None,
         });
-        pass.set_pipeline(&self.fade_pipeline);
+        pass.set_pipeline(&self.pipelines.fade_pipeline);
         let side_wg = (SIDE as u32).div_ceil(4);
         let depth_wg = (SIDE as u32 * FACES).div_ceil(4);
         for group in groups {
@@ -2082,7 +2117,7 @@ impl LightVolume {
             && let Some(display_views) = &self.fade_display_views
         {
             self.fetch_group =
-                Self::fetch_group_of(gpu, &self.fetch_layout, &self.fetch_uniform, display_views);
+                Self::fetch_group_of(gpu, &self.pipelines.fetch_layout, &self.fetch_uniform, display_views);
             self.fetch_uses_fade = true;
         }
     }
@@ -2104,7 +2139,7 @@ impl LightVolume {
             && let Some(display_views) = &self.fade_display_views
         {
             self.fetch_group =
-                Self::fetch_group_of(gpu, &self.fetch_layout, &self.fetch_uniform, display_views);
+                Self::fetch_group_of(gpu, &self.pipelines.fetch_layout, &self.fetch_uniform, display_views);
             self.fetch_uses_fade = true;
         }
         alpha
@@ -2129,7 +2164,7 @@ impl LightVolume {
             && let Some(display_views) = &self.fade_display_views
         {
             self.fetch_group =
-                Self::fetch_group_of(gpu, &self.fetch_layout, &self.fetch_uniform, display_views);
+                Self::fetch_group_of(gpu, &self.pipelines.fetch_layout, &self.fetch_uniform, display_views);
             self.fetch_uses_fade = true;
         }
         gpu.queue.submit([encoder.finish()]);
@@ -2142,7 +2177,7 @@ impl LightVolume {
         self.relight_fade.settle();
         if self.fetch_uses_fade {
             self.fetch_group =
-                Self::fetch_group_of(gpu, &self.fetch_layout, &self.fetch_uniform, &self.views);
+                Self::fetch_group_of(gpu, &self.pipelines.fetch_layout, &self.fetch_uniform, &self.views);
             self.fetch_uses_fade = false;
         }
         self.fade_groups = None;

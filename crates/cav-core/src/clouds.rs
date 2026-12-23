@@ -1026,33 +1026,35 @@ fn tileable_worley_3d(side: u32, period: u32, seed: u64, stream: u64) -> Vec<f32
         let fz = pos_z - cz as f32;
         let nz = [(cz + p - 1) % p, cz, (cz + 1) % p];
         let oz = [-1.0 - fz, -fz, 1.0 - fz];
+        let min_dz = [fz, 0.0, 1.0 - fz];
         for iy in 0..s {
             let pos_y = (iy as f32 + 0.5) * scale;
             let cy = (pos_y.floor() as usize).min(p - 1);
             let fy = pos_y - cy as f32;
             let ny = [(cy + p - 1) % p, cy, (cy + 1) % p];
             let oy = [-1.0 - fy, -fy, 1.0 - fy];
+            let min_dy = [fy, 0.0, 1.0 - fy];
             let row_base = (iz * s + iy) * s;
             for (ix, &(nx, ox)) in x_cells.iter().enumerate() {
                 let mut min_d2 = 4.0_f32;
                 for dz_i in 0..3 {
                     let dz = oz[dz_i];
-                    let dz2 = dz * dz;
-                    if dz2 >= min_d2 {
+                    let dz2_min = min_dz[dz_i] * min_dz[dz_i];
+                    if dz2_min >= min_d2 {
                         continue;
                     }
                     let z_base = nz[dz_i] * p * p;
                     for dy_i in 0..3 {
                         let dy = oy[dy_i];
-                        let dyz2 = dy * dy + dz2;
-                        if dyz2 >= min_d2 {
+                        let dyz2_min = min_dy[dy_i] * min_dy[dy_i] + dz2_min;
+                        if dyz2_min >= min_d2 {
                             continue;
                         }
                         let zy_base = z_base + ny[dy_i] * p;
                         for dx_i in 0..3 {
                             let pt = pts[zy_base + nx[dx_i]];
                             let vx = pt[0] + ox[dx_i];
-                            let vy = pt[1] + oy[dy_i];
+                            let vy = pt[1] + dy;
                             let vz = pt[2] + dz;
                             let d2 = vx * vx + vy * vy + vz * vz;
                             if d2 < min_d2 {

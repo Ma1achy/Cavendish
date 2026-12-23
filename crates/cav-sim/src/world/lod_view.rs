@@ -343,7 +343,7 @@ impl WeakGpuReady {
 struct GpuReadyInner {
     stream_id: u64,
     owner: u64,
-    ready: BTreeSet<Entry>,
+    ready: Arc<BTreeSet<Entry>>,
     drawn: Vec<Entry>,
     generation: u64,
 }
@@ -362,7 +362,7 @@ impl GpuReady {
         Self(Arc::new(Mutex::new(GpuReadyInner {
             stream_id,
             owner: 0,
-            ready: BTreeSet::new(),
+            ready: Arc::new(BTreeSet::new()),
             drawn: Vec::new(),
             generation: 0,
         })))
@@ -407,6 +407,12 @@ impl GpuReady {
         self.0.lock().unwrap_or_else(PoisonError::into_inner).drawn.clone()
     }
 
+    /// Writes the nodes most recently drawn by the attached renderer into `out` (reusing capacity).
+    pub fn drawn_into(&self, out: &mut Vec<Entry>) {
+        out.clear();
+        out.extend_from_slice(&self.0.lock().unwrap_or_else(PoisonError::into_inner).drawn);
+    }
+
     /// Monotonic counter bumped whenever the attached renderer's `owner`, `ready`, or `drawn`
     /// changes.
     #[must_use]
@@ -428,9 +434,31 @@ impl GpuReady {
             guard.owner = renderer_id;
             owner_changed = true;
         }
-        if guard.owner == renderer_id && (owner_changed || guard.ready != ready || guard.drawn != drawn) {
-            guard.ready = ready;
+        if guard.owner == renderer_id && (owner_changed || *guard.ready != ready || guard.drawn != drawn) {
+            guard.ready = Arc::new(ready);
             guard.drawn = drawn;
+            guard.generation = guard.generation.wrapping_add(1);
+        }
+    }
+
+    /// As [`Self::report`], sharing an `Arc<BTreeSet<Entry>>` without cloning the readiness set.
+    pub fn report_shared(&self, renderer_id: u64, ready: &Arc<BTreeSet<Entry>>, drawn: &[Entry]) {
+        if renderer_id == 0 {
+            return;
+        }
+        let mut guard = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut owner_changed = false;
+        if guard.owner == 0 {
+            guard.owner = renderer_id;
+            owner_changed = true;
+        }
+        let ready_same = Arc::ptr_eq(&guard.ready, ready) || *guard.ready == **ready;
+        if guard.owner == renderer_id && (owner_changed || !ready_same || guard.drawn.as_slice() != drawn) {
+            if !Arc::ptr_eq(&guard.ready, ready) {
+                guard.ready = Arc::clone(ready);
+            }
+            guard.drawn.clear();
+            guard.drawn.extend_from_slice(drawn);
             guard.generation = guard.generation.wrapping_add(1);
         }
     }

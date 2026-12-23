@@ -312,6 +312,20 @@ pub fn ancestor(level: u8, key: ChunkKey, to: u8) -> ChunkKey {
     ChunkKey::new(key.x.div_euclid(s), key.y.div_euclid(s), key.z.div_euclid(s))
 }
 
+/// Incremental `L0` empty-chunk log maintained by `Streaming` so consumers can track newly
+/// discovered empty `L0` keys in `O(delta)` instead of rescanning `WorldFrame::empty`.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct EmptyL0Journal {
+    /// `WorldFrame::revision` when `Streaming` last synced this journal.
+    pub tracked_rev: u64,
+    /// `WorldFrame::empty.len()` when `Streaming` last synced this journal.
+    pub tracked_len: usize,
+    /// Incremented whenever the journal is rebuilt (e.g. `MAX_KNOWN_EMPTY` prune).
+    pub epoch: u64,
+    /// Append-only log of `level == 0` keys inserted into `WorldFrame::empty`.
+    pub entries: Arc<Vec<ChunkKey>>,
+}
+
 /// What a renderer is handed of the world: the resident chunks and bricks with matter, and what
 /// it needs to draw them. Made and kept by the engine's streaming; the renderer draws what of it
 /// its handover ([`super::handover::Handover`]) or camera clipmap holds and keeps its own GPU
@@ -347,6 +361,8 @@ pub struct WorldFrame {
     /// Nodes `(level, key)` the streaming has made and verified to hold no matter (`Ok(None)`),
     /// so the renderer's handover treats them as ready without waiting for a mesh.
     pub empty: std::collections::HashSet<(u8, ChunkKey)>,
+    /// Incremental `L0` empty-chunk log paired with [`Self::empty`] when maintained by `Streaming`.
+    pub empty_l0_journal: EmptyL0Journal,
     /// The world's hash ([`super::WorldSpec::hash`]): a renderer's copies of another world are stale.
     pub world: u64,
     /// How many chunks and bricks are still to be made for what the cameras want.
@@ -390,6 +406,7 @@ impl WorldFrame {
             + btreemap_heap_bytes::<(u8, ChunkKey), Arc<SurfaceMesh>>(self.surfaces.len())
             + surface_arc_bytes
             + hashset_heap_bytes::<(u8, ChunkKey)>(self.empty.capacity())
+            + self.empty_l0_journal.entries.capacity() * size_of::<ChunkKey>()
             + hashset_heap_bytes::<(u8, ChunkKey)>(self.waiting.capacity())
     }
 }

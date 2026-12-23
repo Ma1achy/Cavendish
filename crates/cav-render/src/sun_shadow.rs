@@ -662,12 +662,13 @@ impl SunShadowWindows {
                         if active_axes[2] { t_max[2] + ((rem[2] - 1) as f32) * inv_dir[2] } else { 1.0e30 };
                     let t_exit = tx_exit.min(ty_exit.min(tz_exit));
                     let tie_eps = 1.0e-5;
+                    let abs_d = [dir[0].abs(), dir[1].abs(), dir[2].abs()];
                     let sx = macro_axis_steps(
                         active_axes[0],
                         rem[0],
                         t_max[0],
                         inv_dir[0],
-                        dir[0].abs(),
+                        abs_d[0],
                         t_exit,
                         tie_eps,
                     );
@@ -676,7 +677,7 @@ impl SunShadowWindows {
                         rem[1],
                         t_max[1],
                         inv_dir[1],
-                        dir[1].abs(),
+                        abs_d[1],
                         t_exit,
                         tie_eps,
                     );
@@ -685,11 +686,11 @@ impl SunShadowWindows {
                         rem[2],
                         t_max[2],
                         inv_dir[2],
-                        dir[2].abs(),
+                        abs_d[2],
                         t_exit,
                         tie_eps,
                     );
-                    let dda_steps = macro_dda_steps([sx, sy, sz], t_max, inv_dir, tie_eps);
+                    let dda_steps = macro_dda_steps([sx, sy, sz], t_max, inv_dir, abs_d, tie_eps);
                     if dda_steps > 0
                         && (logical_steps + dda_steps <= max_steps)
                         && (k == 2 || level_steps + dda_steps <= max_level_steps)
@@ -756,17 +757,36 @@ impl SunShadowWindows {
     }
 }
 
-fn macro_pair_ties(sa: i32, ta: f32, da: f32, sb: i32, tb: f32, db: f32, tie_eps: f32) -> i32 {
+#[allow(clippy::too_many_arguments)]
+fn macro_pair_ties(
+    sa: i32,
+    ta: f32,
+    da: f32,
+    abs_da: f32,
+    sb: i32,
+    tb: f32,
+    db: f32,
+    abs_db: f32,
+    tie_eps: f32,
+) -> i32 {
     if sa <= 0 || sb <= 0 {
         return 0;
     }
     if (ta - tb).abs() <= tie_eps && (da - db).abs() * (sa.max(sb) as f32) <= tie_eps {
         return sa.min(sb);
     }
+    if sa == 1 {
+        let j = ((ta - tb) * abs_db).round() as i32;
+        return i32::from(j >= 0 && j < sb && (ta - (tb + (j as f32) * db)).abs() <= tie_eps);
+    }
+    if sb == 1 {
+        let i = ((tb - ta) * abs_da).round() as i32;
+        return i32::from(i >= 0 && i < sa && ((ta + (i as f32) * da) - tb).abs() <= tie_eps);
+    }
     let mut ties = 0;
     for i in 0..sa {
         let t = ta + (i as f32) * da;
-        let j = ((t - tb) / db).round() as i32;
+        let j = ((t - tb) * abs_db).round() as i32;
         if j >= 0 && j < sb && (t - (tb + (j as f32) * db)).abs() <= tie_eps {
             ties += 1;
         }
@@ -774,7 +794,13 @@ fn macro_pair_ties(sa: i32, ta: f32, da: f32, sb: i32, tb: f32, db: f32, tie_eps
     ties
 }
 
-fn macro_yz_extra_ties(s: [i32; 3], t_max: [f32; 3], inv_dir: [f32; 3], tie_eps: f32) -> i32 {
+fn macro_yz_extra_ties(
+    s: [i32; 3],
+    t_max: [f32; 3],
+    inv_dir: [f32; 3],
+    abs_d: [f32; 3],
+    tie_eps: f32,
+) -> i32 {
     let [sx, sy, sz] = s;
     if sy <= 0 || sz <= 0 {
         return 0;
@@ -791,34 +817,52 @@ fn macro_yz_extra_ties(s: [i32; 3], t_max: [f32; 3], inv_dir: [f32; 3], tie_eps:
     {
         return sy.min(sz);
     }
+    let tied_x_at = |t: f32| -> bool {
+        if sx <= 0 {
+            return false;
+        }
+        let jx = ((t - t_max[0]) * abs_d[0]).round() as i32;
+        jx >= 0 && jx < sx && (t - (t_max[0] + (jx as f32) * inv_dir[0])).abs() <= tie_eps
+    };
+    if sy == 1 {
+        let t = t_max[1];
+        let jz = ((t - t_max[2]) * abs_d[2]).round() as i32;
+        if jz >= 0 && jz < sz && (t - (t_max[2] + (jz as f32) * inv_dir[2])).abs() <= tie_eps {
+            return i32::from(!tied_x_at(t));
+        }
+        return 0;
+    }
+    if sz == 1 {
+        let t = t_max[2];
+        let i = ((t - t_max[1]) * abs_d[1]).round() as i32;
+        if i >= 0 && i < sy && ((t_max[1] + (i as f32) * inv_dir[1]) - t).abs() <= tie_eps {
+            return i32::from(!tied_x_at(t));
+        }
+        return 0;
+    }
     let mut ties = 0;
     for i in 0..sy {
         let t = t_max[1] + (i as f32) * inv_dir[1];
-        let jz = ((t - t_max[2]) / inv_dir[2]).round() as i32;
-        if jz >= 0 && jz < sz && (t - (t_max[2] + (jz as f32) * inv_dir[2])).abs() <= tie_eps {
-            let tied_x = if sx > 0 {
-                let jx = ((t - t_max[0]) / inv_dir[0]).round() as i32;
-                jx >= 0 && jx < sx && (t - (t_max[0] + (jx as f32) * inv_dir[0])).abs() <= tie_eps
-            } else {
-                false
-            };
-            if !tied_x {
-                ties += 1;
-            }
+        let jz = ((t - t_max[2]) * abs_d[2]).round() as i32;
+        if jz >= 0 && jz < sz && (t - (t_max[2] + (jz as f32) * inv_dir[2])).abs() <= tie_eps && !tied_x_at(t)
+        {
+            ties += 1;
         }
     }
     ties
 }
 
-fn macro_dda_steps(s: [i32; 3], t_max: [f32; 3], inv_dir: [f32; 3], tie_eps: f32) -> u32 {
+fn macro_dda_steps(s: [i32; 3], t_max: [f32; 3], inv_dir: [f32; 3], abs_d: [f32; 3], tie_eps: f32) -> u32 {
     let raw = s[0] + s[1] + s[2];
     let active_cnt = usize::from(s[0] > 0) + usize::from(s[1] > 0) + usize::from(s[2] > 0);
     if active_cnt <= 1 {
         return raw.max(0) as u32;
     }
-    let t_xy = macro_pair_ties(s[0], t_max[0], inv_dir[0], s[1], t_max[1], inv_dir[1], tie_eps);
-    let t_xz = macro_pair_ties(s[0], t_max[0], inv_dir[0], s[2], t_max[2], inv_dir[2], tie_eps);
-    let t_yz = macro_yz_extra_ties(s, t_max, inv_dir, tie_eps);
+    let t_xy =
+        macro_pair_ties(s[0], t_max[0], inv_dir[0], abs_d[0], s[1], t_max[1], inv_dir[1], abs_d[1], tie_eps);
+    let t_xz =
+        macro_pair_ties(s[0], t_max[0], inv_dir[0], abs_d[0], s[2], t_max[2], inv_dir[2], abs_d[2], tie_eps);
+    let t_yz = macro_yz_extra_ties(s, t_max, inv_dir, abs_d, tie_eps);
     (raw - t_xy - t_xz - t_yz).max(1) as u32
 }
 
@@ -3407,5 +3451,202 @@ mod tests {
                 "{scene_name}: expected macro_steps ({macro_steps}) < voxel_steps ({voxel_steps})"
             );
         }
+    }
+
+    #[test]
+    fn sun_shadow_macro_skip_wgsl_validates_in_naga_and_hoisted_ties_match_reference() {
+        // Validate the combined sun_shadow + world render WGSL source with Naga.
+        let world_src = crate::world::render_source();
+        let module =
+            naga::front::wgsl::parse_str(&world_src).map_err(|e| e.emit_to_string(&world_src)).unwrap();
+        let mut validator = naga::valid::Validator::new(
+            naga::valid::ValidationFlags::all(),
+            naga::valid::Capabilities::all(),
+        );
+        validator.validate(&module).unwrap();
+
+        // Verify hoisted `abs_d` and `sa == 1 || sb == 1` O(1) fast paths match the brute-force
+        // division loop across all step counts `0..=8` and tie offsets.
+        let ref_pair = |sa: i32, ta: f32, da: f32, sb: i32, tb: f32, db: f32, eps: f32| -> i32 {
+            if sa <= 0 || sb <= 0 {
+                return 0;
+            }
+            if (ta - tb).abs() <= eps && (da - db).abs() * (sa.max(sb) as f32) <= eps {
+                return sa.min(sb);
+            }
+            let mut ties = 0;
+            for i in 0..sa {
+                let t = ta + (i as f32) * da;
+                let j = ((t - tb) / db).round() as i32;
+                if j >= 0 && j < sb && (t - (tb + (j as f32) * db)).abs() <= eps {
+                    ties += 1;
+                }
+            }
+            ties
+        };
+        let dirs = [[0.55_f32, -0.45, 0.70], [0.70710677, -0.70710677, 0.01], [0.3, 0.6, 0.74]];
+        for d in dirs {
+            let len = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt();
+            let dir = [d[0] / len, d[1] / len, d[2] / len];
+            let abs_d = [dir[0].abs(), dir[1].abs(), dir[2].abs()];
+            let inv_dir = [1.0 / abs_d[0], 1.0 / abs_d[1], 1.0 / abs_d[2]];
+            let t_max = [0.37 * inv_dir[0], 0.37 * inv_dir[1], 0.81 * inv_dir[2]];
+            let eps = 1.0e-5;
+            for sx in 0..=5 {
+                for sy in 0..=5 {
+                    for sz in 0..=5 {
+                        let got = macro_dda_steps([sx, sy, sz], t_max, inv_dir, abs_d, eps);
+                        let raw = sx + sy + sz;
+                        let active = usize::from(sx > 0) + usize::from(sy > 0) + usize::from(sz > 0);
+                        let want = if active <= 1 {
+                            raw.max(0) as u32
+                        } else {
+                            let t_xy = ref_pair(sx, t_max[0], inv_dir[0], sy, t_max[1], inv_dir[1], eps);
+                            let t_xz = ref_pair(sx, t_max[0], inv_dir[0], sz, t_max[2], inv_dir[2], eps);
+                            let mut t_yz = 0;
+                            if sy > 0
+                                && sz > 0
+                                && !(sx > 0
+                                    && (t_max[0] - t_max[1]).abs() <= eps
+                                    && (inv_dir[0] - inv_dir[1]).abs() * (sx.max(sy) as f32) <= eps)
+                            {
+                                if (t_max[1] - t_max[2]).abs() <= eps
+                                    && (inv_dir[1] - inv_dir[2]).abs() * (sy.max(sz) as f32) <= eps
+                                    && sx == 0
+                                {
+                                    t_yz = sy.min(sz);
+                                } else {
+                                    for i in 0..sy {
+                                        let t = t_max[1] + (i as f32) * inv_dir[1];
+                                        let jz = ((t - t_max[2]) / inv_dir[2]).round() as i32;
+                                        if jz >= 0
+                                            && jz < sz
+                                            && (t - (t_max[2] + (jz as f32) * inv_dir[2])).abs() <= eps
+                                        {
+                                            let jx = ((t - t_max[0]) / inv_dir[0]).round() as i32;
+                                            let tx = sx > 0
+                                                && jx >= 0
+                                                && jx < sx
+                                                && (t - (t_max[0] + (jx as f32) * inv_dir[0])).abs() <= eps;
+                                            if !tx {
+                                                t_yz += 1;
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            (raw - t_xy - t_xz - t_yz).max(1) as u32
+                        };
+                        assert_eq!(
+                            got,
+                            want,
+                            "macro_dda_steps mismatch for s={:?} dir={dir:?}",
+                            [sx, sy, sz]
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "paired Wave 8G release CPU microbenchmark"]
+    fn opt_wave8g_bench_sun_shadow_macro() {
+        use std::hint::black_box;
+        use std::time::Instant;
+
+        let ref_pair = |sa: i32, ta: f32, da: f32, sb: i32, tb: f32, db: f32, eps: f32| -> i32 {
+            if sa <= 0 || sb <= 0 {
+                return 0;
+            }
+            if (ta - tb).abs() <= eps && (da - db).abs() * (sa.max(sb) as f32) <= eps {
+                return sa.min(sb);
+            }
+            let mut ties = 0;
+            for i in 0..sa {
+                let t = ta + (i as f32) * da;
+                let j = ((t - tb) / db).round() as i32;
+                if j >= 0 && j < sb && (t - (tb + (j as f32) * db)).abs() <= eps {
+                    ties += 1;
+                }
+            }
+            ties
+        };
+        let ref_yz = |s: [i32; 3], t_max: [f32; 3], inv_dir: [f32; 3], eps: f32| -> i32 {
+            let [sx, sy, sz] = s;
+            if sy <= 0 || sz <= 0 {
+                return 0;
+            }
+            if sx > 0
+                && (t_max[0] - t_max[1]).abs() <= eps
+                && (inv_dir[0] - inv_dir[1]).abs() * (sx.max(sy) as f32) <= eps
+            {
+                return 0;
+            }
+            if (t_max[1] - t_max[2]).abs() <= eps
+                && (inv_dir[1] - inv_dir[2]).abs() * (sy.max(sz) as f32) <= eps
+                && sx == 0
+            {
+                return sy.min(sz);
+            }
+            let mut ties = 0;
+            for i in 0..sy {
+                let t = t_max[1] + (i as f32) * inv_dir[1];
+                let jz = ((t - t_max[2]) / inv_dir[2]).round() as i32;
+                if jz >= 0 && jz < sz && (t - (t_max[2] + (jz as f32) * inv_dir[2])).abs() <= eps {
+                    let jx = ((t - t_max[0]) / inv_dir[0]).round() as i32;
+                    let tx = sx > 0
+                        && jx >= 0
+                        && jx < sx
+                        && (t - (t_max[0] + (jx as f32) * inv_dir[0])).abs() <= eps;
+                    if !tx {
+                        ties += 1;
+                    }
+                }
+            }
+            ties
+        };
+        let ref_dda = |s: [i32; 3], t_max: [f32; 3], inv_dir: [f32; 3], eps: f32| -> u32 {
+            let raw = s[0] + s[1] + s[2];
+            let active = usize::from(s[0] > 0) + usize::from(s[1] > 0) + usize::from(s[2] > 0);
+            if active <= 1 {
+                return raw.max(0) as u32;
+            }
+            let t_xy = ref_pair(s[0], t_max[0], inv_dir[0], s[1], t_max[1], inv_dir[1], eps);
+            let t_xz = ref_pair(s[0], t_max[0], inv_dir[0], s[2], t_max[2], inv_dir[2], eps);
+            let t_yz = ref_yz(s, t_max, inv_dir, eps);
+            (raw - t_xy - t_xz - t_yz).max(1) as u32
+        };
+
+        let d = [0.55_f32, -0.45, 0.70];
+        let len = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt();
+        let abs_d = [(d[0] / len).abs(), (d[1] / len).abs(), (d[2] / len).abs()];
+        let inv_dir = [1.0 / abs_d[0], 1.0 / abs_d[1], 1.0 / abs_d[2]];
+        let t_max = [0.37 * inv_dir[0], 0.37 * inv_dir[1], 0.81 * inv_dir[2]];
+        let eps = 1.0e-5;
+        let cases: Vec<[i32; 3]> =
+            (0..1000).map(|k| [1 + (k % 8), 1 + ((k / 8) % 8), 1 + ((k / 64) % 8)]).collect();
+
+        let t0 = Instant::now();
+        let mut acc_before = 0u64;
+        for _ in 0..1000 {
+            for &s in &cases {
+                acc_before += u64::from(ref_dda(black_box(s), t_max, inv_dir, eps));
+            }
+        }
+        let before_ms = t0.elapsed().as_secs_f64() * 1e3;
+
+        let t1 = Instant::now();
+        let mut acc_after = 0u64;
+        for _ in 0..1000 {
+            for &s in &cases {
+                acc_after += u64::from(macro_dda_steps(black_box(s), t_max, inv_dir, abs_d, eps));
+            }
+        }
+        let after_ms = t1.elapsed().as_secs_f64() * 1e3;
+        assert_eq!(acc_before, acc_after);
+        eprintln!(
+            "WAVE8G_BENCH sun_macro_dda_1m before_ms={before_ms:.2} after_ms={after_ms:.2} sum={acc_after}"
+        );
     }
 }

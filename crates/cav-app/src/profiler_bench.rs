@@ -1196,7 +1196,7 @@ pub(crate) fn step_before_draw(shell: &mut Shell, ctx: &egui::Context, surface: 
         }
         BenchPhase::SettlingLoad { tracker } => {
             let pending_chunks = shell.engine.streaming().pending();
-            let world_incomplete = surface.world_incomplete();
+            let world_incomplete = surface.world_incomplete() || surface.has_pending_rig_builds();
             let has_pending_light = surface.has_pending_light_volume();
             if tracker.done || (pending_chunks == 0 && !world_incomplete && !has_pending_light) {
                 let load_report = tracker.to_report();
@@ -1287,7 +1287,7 @@ pub(crate) fn record_after_frame(
 
     let render_stats = surface.render_stats().unwrap_or_default();
     let pending_chunks = shell.engine.streaming().pending();
-    let world_incomplete = surface.world_incomplete();
+    let world_incomplete = surface.world_incomplete() || surface.has_pending_rig_builds();
     let has_pending_light = surface.has_pending_light_volume();
     let pending_light_cells = surface.pending_light_volume_cells();
     let vram = surface.gpu_vram().unwrap_or_default();

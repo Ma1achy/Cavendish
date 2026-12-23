@@ -190,6 +190,8 @@ pub struct Streaming {
     /// Non-cut wants from the last refresh (tower neighbourhood chunks and tower `LodView` lists),
     /// kept so [`Self::sync_cut_wants`] can merge them with each step's handover wants.
     non_cut_wants: Vec<(Want, f64)>,
+    /// Monotonic revision bumped whenever [`Self::non_cut_wants`] is rebuilt.
+    non_cut_wants_rev: u64,
     /// Whether a step changed a pane's cut or handover: the engine asks again ([`Self::take_cut_dirty`]).
     cut_dirty: bool,
     /// Whether [`Self::sync_cut_wants`] must run because a cut changed, streaming items arrived,
@@ -222,8 +224,54 @@ pub struct Streaming {
     /// Bounded shared memo of `level >= 1` `CoarseBrick`s and unlinked parent `SurfaceMesh`es for
     /// this world, with in-flight deduplication across worker threads (`TASK-S25-59`).
     coarse_memo: Arc<SharedCoarseMemo>,
+    /// Incremental GPU arena byte estimate for resident `frame.surfaces`.
+    gpu_surf_bytes: usize,
+    /// Incremental GPU arena byte estimate for resident `frame.chunks`.
+    gpu_chunk_bytes: usize,
+    /// Incremental GPU arena byte estimate for resident fallback `frame.bricks` (not in `surfaces`).
+    gpu_fallback_brick_bytes: usize,
+    /// Persistent scratch collections reused by [`Self::sync_cut_wants_inner`].
+    sync_scratch: SyncScratch,
     #[cfg(test)]
     disable_cut_sink: bool,
+}
+
+#[derive(Default)]
+struct PaneAncestorCache {
+    list_key: Option<(u64, u64, u8, bool, u64)>,
+    drawn_key: Option<(u64, u64, u64, u8)>,
+    wanted_base_rev: u64,
+    max_cut_level: u8,
+    max_gpu_level: u8,
+    cut_strict_ancestors: HashSet<Want>,
+    cut_set: HashSet<Want>,
+    gpu_set: HashSet<Want>,
+    needed_strict_ancestors: HashSet<Want>,
+    refining_parents: HashSet<Want>,
+    coarsening_targets: Vec<Want>,
+    coarsening_target_set: HashSet<Want>,
+    gpu_bridge_targets: Vec<Want>,
+    gpu_bridge_target_set: HashSet<Want>,
+    cut_not_in_base: Vec<Want>,
+    drawn_empty: bool,
+    drawn_eq_cut: bool,
+}
+
+#[derive(Default)]
+struct SyncScratch {
+    wanted_map: HashMap<Want, f64>,
+    wanted: Vec<(Want, f64)>,
+    wanted_untruncated_len: usize,
+    wanted_rev: u64,
+    base_keep: HashSet<Want>,
+    keep: HashSet<Want>,
+    cached_wanted_key: Option<(u64, usize, u64)>,
+    cached_pane_stamps: Vec<(u64, u64, u64, u64, u64)>,
+    scratch_pane_stamps: Vec<(u64, u64, u64, u64, u64)>,
+    pane_ancestors: Vec<PaneAncestorCache>,
+    gpu_list: Vec<Entry>,
+    non_cut_set: HashSet<Want>,
+    in_flight_keep: Vec<Want>,
 }
 
 fn brick_entry_bytes(b: &cav_core::voxel::coarse::CoarseBrick) -> usize {
@@ -1061,6 +1109,8 @@ impl Streaming {
 
     fn bump_frame_revision(&mut self) {
         self.frame.revision = next_frame_revision();
+        self.frame.empty_l0_journal.tracked_rev = self.frame.revision;
+        self.frame.empty_l0_journal.tracked_len = self.frame.empty.len();
     }
 
     /// The caps it holds itself to.
@@ -1276,7 +1326,12 @@ impl Streaming {
     /// Estimated total resident world bytes across `Streaming` CPU caches (`self.bytes()`) and
     /// active GPU geometry arenas (`SurfaceArena` + `QuadArena`), matching `LT-9`'s `60 MiB` bound.
     #[must_use]
-    pub fn resident_world_bytes_estimate(&self) -> usize {
+    pub const fn resident_world_bytes_estimate(&self) -> usize {
+        self.bytes + self.gpu_surf_bytes + self.gpu_chunk_bytes + self.gpu_fallback_brick_bytes
+    }
+
+    #[cfg(test)]
+    pub(crate) fn resident_world_bytes_estimate_slow(&self) -> usize {
         let gpu_surf: usize = self.frame.surfaces.values().map(|s| s.gpu_arena_bytes()).sum();
         let gpu_chunks: usize = self.frame.chunks.values().map(|c| c.bytes() / 4).sum();
         let gpu_fallback_bricks: usize = self
@@ -1369,7 +1424,7 @@ impl Streaming {
                 cuts,
                 ..Self::default()
             };
-            self.frame.revision = next_frame_revision();
+            self.bump_frame_revision();
             return;
         };
         let (hash, wire_key) = match (spec_rev, self.cached_world_hash, self.cached_wire_key) {
@@ -1406,7 +1461,7 @@ impl Streaming {
                 wire_key,
                 ..Self::default()
             };
-            self.frame.revision = next_frame_revision();
+            self.bump_frame_revision();
             let built = Arc::new(World::new(world_spec));
             self.world_extent = built.extent();
             self.world_cells = Some(built.cells(world_spec));
@@ -1431,11 +1486,22 @@ impl Streaming {
         let Some((_, world)) = &self.world else { return };
         let world = Arc::clone(world);
         let Some(extent) = self.world_extent else {
+            self.bytes = 0;
+            self.gpu_surf_bytes = 0;
+            self.gpu_chunk_bytes = 0;
+            self.gpu_fallback_brick_bytes = 0;
+            let rev = next_frame_revision();
             self.frame = WorldFrame {
                 grid: Some(world.grid),
                 world: hash,
                 surface_min_level: self.surface_min_level.0,
-                revision: next_frame_revision(),
+                revision: rev,
+                empty_l0_journal: cav_sim::world::clipmap::EmptyL0Journal {
+                    tracked_rev: rev,
+                    tracked_len: 0,
+                    epoch: 0,
+                    entries: Arc::new(Vec::new()),
+                },
                 ..WorldFrame::default()
             };
             return;
@@ -1566,6 +1632,7 @@ impl Streaming {
         }
         self.non_cut_wants = non_cut.into_iter().collect();
         self.non_cut_wants.sort_by(|a, b| a.1.total_cmp(&b.1).then(a.0.cmp(&b.0)));
+        self.non_cut_wants_rev = self.non_cut_wants_rev.wrapping_add(1).max(1);
 
         self.full = false;
         self.frame.grid = Some(grid);
@@ -1635,22 +1702,30 @@ impl Streaming {
     /// Drops resident chunks and bricks not in `keep`, updating [`Self::bytes`].
     fn retain_resident(&mut self, keep: &HashSet<Want>) {
         let mut freed = 0usize;
+        let mut freed_gpu_chunks = 0usize;
+        let mut freed_gpu_bricks = 0usize;
+        let mut freed_gpu_surfs = 0usize;
         let mut removed = false;
         if self.frame.chunks.keys().any(|key| !keep.contains(&(0, *key))) {
             Arc::make_mut(&mut self.frame.chunks).retain(|key, cells| {
                 let stays = keep.contains(&(0, *key));
                 if !stays {
                     freed += cells.bytes();
+                    freed_gpu_chunks += cells.bytes() / 4;
                     removed = true;
                 }
                 stays
             });
         }
         if self.frame.bricks.keys().any(|want| !keep.contains(want)) {
+            let surfaces = &self.frame.surfaces;
             Arc::make_mut(&mut self.frame.bricks).retain(|want, brick| {
                 let stays = keep.contains(want);
                 if !stays {
                     freed += brick.bytes();
+                    if !surfaces.contains_key(want) {
+                        freed_gpu_bricks += brick.bytes() / 4;
+                    }
                     removed = true;
                 }
                 stays
@@ -1660,11 +1735,15 @@ impl Streaming {
             let stays = keep.contains(want);
             if !stays {
                 freed += size_of::<cav_core::voxel::coarse::mesh::SurfaceMesh>() + surface.heap_bytes();
+                freed_gpu_surfs += surface.gpu_arena_bytes();
                 removed = true;
             }
             stays
         });
         self.bytes -= freed.min(self.bytes);
+        self.gpu_chunk_bytes -= freed_gpu_chunks.min(self.gpu_chunk_bytes);
+        self.gpu_fallback_brick_bytes -= freed_gpu_bricks.min(self.gpu_fallback_brick_bytes);
+        self.gpu_surf_bytes -= freed_gpu_surfs.min(self.gpu_surf_bytes);
         if removed {
             self.bump_frame_revision();
         }
@@ -1692,6 +1771,18 @@ impl Streaming {
         self.sync_cut_wants_inner(world, check_gpu, keep_settled_ancestors, emit_cap_note, skip_provisional);
     }
 
+    #[cfg(test)]
+    pub(crate) fn bench_sync_cut_wants_once(&mut self, world: &World) -> usize {
+        self.cut_wants_dirty = true;
+        self.sync_cut_wants_inner(world, true, false, false, true);
+        self.queue.len()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn bench_mark_cut_dirty(&mut self) {
+        self.cut_dirty = true;
+    }
+
     fn sync_cut_wants_inner(
         &mut self,
         world: &World,
@@ -1708,180 +1799,366 @@ impl Streaming {
             let chunks = &self.frame.chunks;
             let bricks = &self.frame.bricks;
             let empty = &self.frame.empty;
-            self.cuts.step_handover(check_gpu, |w| {
-                let resident = if w.0 == 0 { chunks.contains_key(&w.1) } else { bricks.contains_key(&w) };
-                resident || empty.contains(&w)
-            })
+            let cpu_rev = self.frame.revision;
+            self.cuts.step_handover_with_state(
+                check_gpu,
+                Some(cpu_rev),
+                |w| empty.contains(&w),
+                |w| if w.0 == 0 { chunks.contains_key(&w.1) } else { bricks.contains_key(&w) },
+            )
         };
         self.cut_dirty |= handover_changed;
 
-        let mut wanted_map: BTreeMap<Want, f64> = BTreeMap::new();
-        let mut want = |what: Want, distance: f64| {
-            let entry = wanted_map.entry(what).or_insert(distance);
-            *entry = entry.min(distance);
-        };
-        for &(w, d) in &self.non_cut_wants {
-            want(w, d);
-        }
-        let reaches_cache = &mut self.reaches_cache;
-        let mut reaches_node = |w: Want, boxed: &cav_core::voxel::Aabb| -> bool {
-            *reaches_cache.entry(w).or_insert_with(|| world.reaches(boxed))
-        };
+        let mut scratch = std::mem::take(&mut self.sync_scratch);
+        scratch.scratch_pane_stamps.clear();
         let mut pane = 0;
-        while let Some(drawn) = self.cuts.handover_drawn(pane) {
-            for w in drawn {
-                if reaches_node(w, &grid.brick_box(w.0, w.1)) {
-                    want(w, -1.0);
-                }
-            }
-            if let Some(on_gpu) = self.cuts.gpu_drawn(pane) {
-                for w in on_gpu {
-                    if reaches_node(w, &grid.brick_box(w.0, w.1)) {
-                        want(w, -1.0);
-                    }
-                }
-            }
-            if let Some((waiting, centre)) = self.cuts.handover_waiting(pane) {
-                for &w in waiting {
-                    let boxed = grid.brick_box(w.0, w.1);
-                    if reaches_node(w, &boxed) {
-                        want(w, (boxed.centre() - centre).length() / grid.brick_side(w.0));
-                    }
-                }
-            }
+        while let Some(stamps) = self.cuts.pane_stamps(pane) {
+            scratch.scratch_pane_stamps.push(stamps);
             pane += 1;
         }
-        let mut wanted: Vec<(Want, f64)> = wanted_map.into_iter().collect();
-        wanted.sort_by(|a, b| a.1.total_cmp(&b.1).then(a.0.cmp(&b.0)));
         let most = self.caps.resident;
-        if wanted.len() > most {
-            if emit_cap_note {
+        let world_hash = self.world.as_ref().map_or(0, |(h, _)| *h);
+        let wanted_key = (self.non_cut_wants_rev, most, world_hash);
+        if scratch.cached_wanted_key == Some(wanted_key)
+            && scratch.cached_pane_stamps == scratch.scratch_pane_stamps
+        {
+            if emit_cap_note && scratch.wanted_untruncated_len > most {
                 self.notes.push(format!(
                     "the world's cameras and towers want {} chunks and bricks; the {most} that matter most are kept",
-                    wanted.len()
+                    scratch.wanted_untruncated_len
                 ));
             }
-            wanted.truncate(most);
+            scratch.keep.clone_from(&scratch.base_keep);
+        } else {
+            scratch.wanted_map.clear();
+            for &(w, d) in &self.non_cut_wants {
+                let entry = scratch.wanted_map.entry(w).or_insert(d);
+                *entry = entry.min(d);
+            }
+            {
+                fn cached_reaches(
+                    cache: &mut HashMap<Want, bool>,
+                    world: &World,
+                    grid: &cav_core::voxel::world::WorldGrid,
+                    w: Want,
+                ) -> bool {
+                    if let Some(&r) = cache.get(&w) {
+                        r
+                    } else {
+                        let r = world.reaches(&grid.brick_box(w.0, w.1));
+                        cache.insert(w, r);
+                        r
+                    }
+                }
+                let reaches_cache = &mut self.reaches_cache;
+                let mut pane = 0;
+                while let Some(drawn_set) = self.cuts.handover_drawn_set(pane) {
+                    for &w in drawn_set {
+                        if cached_reaches(reaches_cache, world, &grid, w) {
+                            let entry = scratch.wanted_map.entry(w).or_insert(-1.0);
+                            *entry = entry.min(-1.0);
+                        }
+                    }
+                    if self.cuts.gpu_drawn_into(pane, &mut scratch.gpu_list) {
+                        for &w in &scratch.gpu_list {
+                            if cached_reaches(reaches_cache, world, &grid, w) {
+                                let entry = scratch.wanted_map.entry(w).or_insert(-1.0);
+                                *entry = entry.min(-1.0);
+                            }
+                        }
+                    }
+                    if let Some((waiting, centre)) = self.cuts.handover_waiting(pane) {
+                        for &w in waiting {
+                            let boxed = grid.brick_box(w.0, w.1);
+                            let r = if let Some(&cached) = reaches_cache.get(&w) {
+                                cached
+                            } else {
+                                let v = world.reaches(&boxed);
+                                reaches_cache.insert(w, v);
+                                v
+                            };
+                            if r {
+                                let dist = (boxed.centre() - centre).length() / grid.brick_side(w.0);
+                                let entry = scratch.wanted_map.entry(w).or_insert(dist);
+                                *entry = entry.min(dist);
+                            }
+                        }
+                    }
+                    pane += 1;
+                }
+            }
+            scratch.wanted.clear();
+            scratch.wanted.extend(scratch.wanted_map.drain());
+            scratch.wanted.sort_by(|a, b| a.1.total_cmp(&b.1).then(a.0.cmp(&b.0)));
+            scratch.wanted_untruncated_len = scratch.wanted.len();
+            if scratch.wanted.len() > most {
+                if emit_cap_note {
+                    self.notes.push(format!(
+                        "the world's cameras and towers want {} chunks and bricks; the {most} that matter most are kept",
+                        scratch.wanted.len()
+                    ));
+                }
+                scratch.wanted.truncate(most);
+            }
+            scratch.base_keep.clear();
+            scratch.base_keep.extend(scratch.wanted.iter().map(|(w, _)| *w));
+            scratch.keep.clone_from(&scratch.base_keep);
+            scratch.cached_wanted_key = Some(wanted_key);
+            scratch.cached_pane_stamps.clone_from(&scratch.scratch_pane_stamps);
+            scratch.wanted_rev = scratch.wanted_rev.wrapping_add(1).max(1);
         }
-        let mut keep: HashSet<Want> = wanted.iter().map(|(w, _)| *w).collect();
+
         // Keep already-resident siblings/targets of an in-progress atomic refine or coarsen so a
         // child or parent built ahead of its siblings is not evicted before the rest arrive; once
         // the transition completes (`drawn` reaches `cut_list`), no extra ancestors or siblings
         // match and only the cut's drawn partition remains resident (plus intermediate bridge nodes
         // between `gpu_drawn` and `cut_list` during settled multi-level jumps).
-        let mut pane = 0;
-        let max_brick_level = self.frame.bricks.keys().map(|&(l, _)| l).max().unwrap_or(0);
-        while let Some(drawn) = self.cuts.handover_drawn(pane) {
-            if drawn.is_empty() && keep.len() < most && wanted.len() <= most {
-                pane += 1;
+        let pane_count = scratch.scratch_pane_stamps.len();
+        scratch.pane_ancestors.truncate(pane_count);
+        if scratch.pane_ancestors.len() < pane_count {
+            scratch.pane_ancestors.resize_with(pane_count, PaneAncestorCache::default);
+        }
+        for pane in 0..pane_count {
+            let Some(drawn_set) = self.cuts.handover_drawn_set(pane) else {
+                continue;
+            };
+            let cut_list = self.cuts.list(pane).unwrap_or(&[]);
+            let (live_id, handover_stamp, _, list_stamp, gpu_gen) = scratch.scratch_pane_stamps[pane];
+            let pc = &mut scratch.pane_ancestors[pane];
+            let drawn_empty = drawn_set.is_empty();
+            let max_gpu_level = if keep_settled_ancestors {
+                let _ = self.cuts.gpu_drawn_into(pane, &mut scratch.gpu_list);
+                scratch.gpu_list.iter().map(|&(l, _)| l).max().unwrap_or(0)
+            } else {
+                0
+            };
+            let max_drawn_level = drawn_set.iter().next_back().map_or(0, |&(l, _)| l).max(max_gpu_level);
+            let gpu_key = if keep_settled_ancestors { gpu_gen } else { 0 };
+            let list_key = (live_id, list_stamp, max_drawn_level, keep_settled_ancestors, gpu_key);
+            let list_changed = pc.list_key != Some(list_key);
+            if list_changed {
+                let needed_list = self.cuts.needed(pane).unwrap_or(&[]);
+                pc.cut_strict_ancestors.clear();
+                pc.cut_set.clear();
+                pc.cut_set.reserve(cut_list.len());
+                let mut max_cut_level = 0u8;
+                for &(cl, ck) in cut_list {
+                    pc.cut_set.insert((cl, ck));
+                    max_cut_level = max_cut_level.max(cl);
+                    for anc_l in (cl + 1)..=max_drawn_level {
+                        pc.cut_strict_ancestors
+                            .insert((anc_l, cav_sim::world::clipmap::ancestor(cl, ck, anc_l)));
+                    }
+                }
+                pc.max_cut_level = max_cut_level;
+                pc.max_gpu_level = max_gpu_level;
+                pc.gpu_set.clear();
+                pc.gpu_bridge_targets.clear();
+                pc.gpu_bridge_target_set.clear();
+                if keep_settled_ancestors && max_cut_level > 0 {
+                    pc.gpu_set.extend(scratch.gpu_list.iter().copied());
+                    for &w in &pc.cut_strict_ancestors {
+                        if w.0 > 0
+                            && (w.0 + 1..=max_gpu_level).any(|gl| {
+                                pc.gpu_set.contains(&(gl, cav_sim::world::clipmap::ancestor(w.0, w.1, gl)))
+                            })
+                            && pc.gpu_bridge_target_set.insert(w)
+                        {
+                            pc.gpu_bridge_targets.push(w);
+                        }
+                    }
+                    for &(gl, gk) in &scratch.gpu_list {
+                        for anc_l in (gl + 1)..=max_cut_level {
+                            let w = (anc_l, cav_sim::world::clipmap::ancestor(gl, gk, anc_l));
+                            if (w.0 + 1..=max_cut_level).any(|cl| {
+                                pc.cut_set.contains(&(cl, cav_sim::world::clipmap::ancestor(w.0, w.1, cl)))
+                            }) && pc.gpu_bridge_target_set.insert(w)
+                            {
+                                pc.gpu_bridge_targets.push(w);
+                            }
+                        }
+                    }
+                }
+                pc.needed_strict_ancestors.clear();
+                for &(nl, nk) in needed_list {
+                    for anc_l in (nl + 1)..=max_drawn_level {
+                        pc.needed_strict_ancestors
+                            .insert((anc_l, cav_sim::world::clipmap::ancestor(nl, nk, anc_l)));
+                    }
+                }
+                pc.list_key = Some(list_key);
+            }
+            let max_cut_level = pc.max_cut_level;
+            let drawn_key = (live_id, handover_stamp, list_stamp, max_cut_level);
+            if list_changed || pc.drawn_key != Some(drawn_key) {
+                pc.drawn_empty = drawn_empty;
+                pc.drawn_eq_cut = drawn_set.len() == cut_list.len()
+                    && drawn_set.iter().copied().eq(cut_list.iter().copied());
+                pc.refining_parents.clear();
+                pc.coarsening_targets.clear();
+                pc.coarsening_target_set.clear();
+                for &w in drawn_set {
+                    if w.0 > 0
+                        && pc.cut_strict_ancestors.contains(&w)
+                        && pc.needed_strict_ancestors.contains(&w)
+                    {
+                        pc.refining_parents.insert(w);
+                    }
+                    for anc_l in (w.0 + 1)..=max_cut_level {
+                        let cand = (anc_l, cav_sim::world::clipmap::ancestor(w.0, w.1, anc_l));
+                        if (cand.0..=max_cut_level).any(|cl| {
+                            pc.cut_set.contains(&(cl, cav_sim::world::clipmap::ancestor(cand.0, cand.1, cl)))
+                        }) && pc.coarsening_target_set.insert(cand)
+                        {
+                            pc.coarsening_targets.push(cand);
+                        }
+                    }
+                }
+                pc.drawn_key = Some(drawn_key);
+                pc.wanted_base_rev = 0;
+            }
+            if pc.wanted_base_rev != scratch.wanted_rev {
+                pc.cut_not_in_base.clear();
+                for &w in cut_list {
+                    if !scratch.base_keep.contains(&w) {
+                        pc.cut_not_in_base.push(w);
+                    }
+                }
+                pc.wanted_base_rev = scratch.wanted_rev;
+            }
+
+            if (pc.drawn_empty && scratch.keep.len() < most && scratch.wanted.len() <= most)
+                || (!keep_settled_ancestors && scratch.wanted.len() <= most && pc.drawn_eq_cut)
+            {
                 continue;
             }
-            let cut_list = self.cuts.list(pane).unwrap_or(&[]);
-            let needed_list = self.cuts.needed(pane).unwrap_or(&[]);
-            let gpu_list = self.cuts.gpu_drawn(pane).unwrap_or_default();
-            let max_gpu_level = gpu_list.iter().map(|&(l, _)| l).max().unwrap_or(0);
-            let max_drawn_level = drawn.iter().map(|&(l, _)| l).max().unwrap_or(0).max(max_gpu_level);
-            let mut cut_strict_ancestors: HashSet<Want> = HashSet::new();
-            let mut cut_set: HashSet<Want> = HashSet::with_capacity(cut_list.len());
-            let mut max_cut_level = 0u8;
-            for &(cl, ck) in cut_list {
-                cut_set.insert((cl, ck));
-                max_cut_level = max_cut_level.max(cl);
-                for anc_l in (cl + 1)..=max_drawn_level {
-                    cut_strict_ancestors.insert((anc_l, cav_sim::world::clipmap::ancestor(cl, ck, anc_l)));
+
+            let extra_bound = pc.cut_not_in_base.len()
+                + pc.refining_parents.len().saturating_mul(8)
+                + pc.coarsening_targets.len()
+                + if keep_settled_ancestors { pc.gpu_bridge_targets.len() } else { 0 };
+            if scratch.keep.len().saturating_add(extra_bound) < most {
+                for &(cl, ck) in &pc.cut_not_in_base {
+                    if !scratch.keep.contains(&(cl, ck)) {
+                        let resident = if cl == 0 {
+                            self.frame.chunks.contains_key(&ck)
+                        } else {
+                            self.frame.bricks.contains_key(&(cl, ck))
+                        };
+                        if resident {
+                            scratch.keep.insert((cl, ck));
+                        }
+                    }
                 }
-            }
-            let gpu_set: HashSet<Want> = gpu_list.iter().copied().collect();
-            let mut gpu_strict_ancestors: HashSet<Want> = HashSet::new();
-            if keep_settled_ancestors && max_cut_level > 0 {
-                for &(gl, gk) in &gpu_list {
-                    for anc_l in (gl + 1)..=max_cut_level {
-                        gpu_strict_ancestors
-                            .insert((anc_l, cav_sim::world::clipmap::ancestor(gl, gk, anc_l)));
+                for &(pl, pk) in &pc.refining_parents {
+                    for dz in 0..2i64 {
+                        for dy in 0..2i64 {
+                            for dx in 0..2i64 {
+                                let ck = ChunkKey::new(2 * pk.x + dx, 2 * pk.y + dy, 2 * pk.z + dz);
+                                let cw = (pl - 1, ck);
+                                if !scratch.keep.contains(&cw) {
+                                    let resident = if cw.0 == 0 {
+                                        self.frame.chunks.contains_key(&ck)
+                                    } else {
+                                        self.frame.bricks.contains_key(&cw)
+                                    };
+                                    if resident {
+                                        scratch.keep.insert(cw);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                for &w in &pc.coarsening_targets {
+                    if !scratch.keep.contains(&w) && self.frame.bricks.contains_key(&w) {
+                        scratch.keep.insert(w);
+                    }
+                }
+                if keep_settled_ancestors {
+                    for &w in &pc.gpu_bridge_targets {
+                        if !scratch.keep.contains(&w) && self.frame.bricks.contains_key(&w) {
+                            scratch.keep.insert(w);
+                        }
+                    }
+                }
+            } else {
+                for &k in self.frame.chunks.keys() {
+                    if scratch.keep.len() < most
+                        && (pc.cut_set.contains(&(0, k)) || pc.refining_parents.contains(&(1, k.parent())))
+                    {
+                        scratch.keep.insert((0, k));
+                    }
+                }
+                for &w in self.frame.bricks.keys() {
+                    if scratch.keep.len() >= most {
+                        break;
+                    }
+                    let child_of_refining = pc.refining_parents.contains(&(w.0 + 1, w.1.parent()));
+                    let coarsening_target = pc.coarsening_target_set.contains(&w);
+                    let gpu_bridge = keep_settled_ancestors && pc.gpu_bridge_target_set.contains(&w);
+                    if pc.cut_set.contains(&w) || child_of_refining || coarsening_target || gpu_bridge {
+                        scratch.keep.insert(w);
                     }
                 }
             }
-            let mut needed_strict_ancestors: HashSet<Want> = HashSet::new();
-            for &(nl, nk) in needed_list {
-                for anc_l in (nl + 1)..=max_drawn_level {
-                    needed_strict_ancestors.insert((anc_l, cav_sim::world::clipmap::ancestor(nl, nk, anc_l)));
-                }
-            }
-            let refining_parents: HashSet<Want> = drawn
-                .iter()
-                .copied()
-                .filter(|w| {
-                    w.0 > 0 && cut_strict_ancestors.contains(w) && needed_strict_ancestors.contains(w)
-                })
-                .collect();
-            for &k in self.frame.chunks.keys() {
-                if keep.len() < most
-                    && (cut_set.contains(&(0, k)) || refining_parents.contains(&(1, k.parent())))
-                {
-                    keep.insert((0, k));
-                }
-            }
-            let mut drawn_strict_ancestors: HashSet<Want> = HashSet::new();
-            if max_brick_level > 0 {
-                for &(dl, dk) in &drawn {
-                    for anc_l in (dl + 1)..=max_brick_level {
-                        drawn_strict_ancestors
-                            .insert((anc_l, cav_sim::world::clipmap::ancestor(dl, dk, anc_l)));
-                    }
-                }
-            }
-            for &w in self.frame.bricks.keys() {
-                if keep.len() >= most {
-                    break;
-                }
-                let child_of_refining = refining_parents.contains(&(w.0 + 1, w.1.parent()));
-                let coarsening_target = drawn_strict_ancestors.contains(&w)
-                    && (w.0..=max_cut_level)
-                        .any(|cl| cut_set.contains(&(cl, cav_sim::world::clipmap::ancestor(w.0, w.1, cl))));
-                let gpu_bridge = keep_settled_ancestors
-                    && ((cut_strict_ancestors.contains(&w)
-                        && (w.0 + 1..=max_gpu_level).any(|gl| {
-                            gpu_set.contains(&(gl, cav_sim::world::clipmap::ancestor(w.0, w.1, gl)))
-                        }))
-                        || (gpu_strict_ancestors.contains(&w)
-                            && (w.0 + 1..=max_cut_level).any(|cl| {
-                                cut_set.contains(&(cl, cav_sim::world::clipmap::ancestor(w.0, w.1, cl)))
-                            })));
-                if cut_set.contains(&w) || child_of_refining || coarsening_target || gpu_bridge {
-                    keep.insert(w);
-                }
-            }
-            pane += 1;
         }
-        self.retain_resident(&keep);
+        self.retain_resident(&scratch.keep);
         if self.full {
             self.queue.clear();
             self.frame.waiting.clear();
             self.frame.pending = 0;
-            self.keep = keep;
-            return;
-        }
-        let in_flight = self.in_flight();
-        let non_cut_set: HashSet<Want> = if skip_provisional && !self.non_cut_wants.is_empty() {
-            self.non_cut_wants.iter().map(|&(w, _)| w).collect()
         } else {
-            HashSet::new()
-        };
-        self.queue = wanted
-            .iter()
-            .map(|(w, _)| *w)
-            .filter(|w| {
-                !self.is_resident(w)
-                    && !self.frame.empty.contains(w)
-                    && !self.refused.contains(w)
-                    && !in_flight.contains(w)
-                    && !(skip_provisional && w.0 > 0 && !self.cuts.is_known(*w) && !non_cut_set.contains(w))
-            })
-            .collect();
-        self.keep = keep;
-        self.frame.waiting = self.queue.iter().copied().collect();
-        self.frame.waiting.extend(in_flight.iter().filter(|w| self.keep.contains(w)));
-        self.frame.pending = self.frame.waiting.len();
+            scratch.non_cut_set.clear();
+            if skip_provisional && !self.non_cut_wants.is_empty() {
+                scratch.non_cut_set.extend(self.non_cut_wants.iter().map(|&(w, _)| w));
+            }
+            scratch.in_flight_keep.clear();
+            self.queue.clear();
+            if let Some(maker) = &self.maker {
+                let in_flight = &maker.in_flight;
+                for &(w, _) in &scratch.wanted {
+                    if !if w.0 == 0 {
+                        self.frame.chunks.contains_key(&w.1)
+                    } else {
+                        self.frame.bricks.contains_key(&w)
+                    } && !self.frame.empty.contains(&w)
+                        && !self.refused.contains(&w)
+                        && !in_flight.contains(&w)
+                        && !(skip_provisional
+                            && w.0 > 0
+                            && !self.cuts.is_known(w)
+                            && !scratch.non_cut_set.contains(&w))
+                    {
+                        self.queue.push_back(w);
+                    }
+                }
+                for &w in in_flight {
+                    if scratch.keep.contains(&w) {
+                        scratch.in_flight_keep.push(w);
+                    }
+                }
+            } else {
+                for &(w, _) in &scratch.wanted {
+                    if !self.is_resident(&w)
+                        && !self.frame.empty.contains(&w)
+                        && !self.refused.contains(&w)
+                        && !(skip_provisional
+                            && w.0 > 0
+                            && !self.cuts.is_known(w)
+                            && !scratch.non_cut_set.contains(&w))
+                    {
+                        self.queue.push_back(w);
+                    }
+                }
+            }
+            self.frame.waiting.clear();
+            self.frame.waiting.extend(self.queue.iter().copied());
+            self.frame.waiting.extend(scratch.in_flight_keep.iter().copied());
+            self.frame.pending = self.frame.waiting.len();
+        }
+        std::mem::swap(&mut self.keep, &mut scratch.keep);
+        self.sync_scratch = scratch;
     }
 
     fn sample_gauges(&self) {
@@ -2054,9 +2331,6 @@ impl Streaming {
                 self.frame.waiting.remove(&want);
             }
         }
-        if took_cut_bricks && self.use_cut && self.needs_sync_cut_wants(check_gpu, keep_ancestors) {
-            self.sync_cut_wants(&world, check_gpu, keep_ancestors, false, !infinite);
-        }
         let changed = took_cut_bricks
             | if use_bg {
                 self.hand_out(hash, &world, most, milliseconds, check_gpu, keep_ancestors)
@@ -2098,7 +2372,6 @@ impl Streaming {
         let started = web_time::Instant::now();
         self.ensure_maker(hash, world);
         let mut changed = false;
-        let mut took_any = false;
         // Taken in: everything done (a hash map insert each, and the region cache's write).
         let wait = milliseconds.is_infinite();
         let done = self.maker.as_mut().map(|m| m.done(wait)).unwrap_or_default();
@@ -2109,10 +2382,9 @@ impl Streaming {
                 cav_prof::count!(state, "stream.let_go", 1);
                 continue; // the camera has moved on
             }
-            took_any = true;
             changed |= self.take(hash, &world.grid, want, made);
         }
-        if self.use_cut && took_any && self.needs_sync_cut_wants(check_gpu, keep_ancestors) {
+        if self.use_cut && self.needs_sync_cut_wants(check_gpu, keep_ancestors) {
             let before_bytes = self.bytes;
             self.sync_cut_wants(world, check_gpu, keep_ancestors, false, !wait);
             changed |= self.bytes != before_bytes;
@@ -2177,8 +2449,20 @@ impl Streaming {
                 cav_prof::count!(work, "stream.made", 1);
                 match brick {
                     Some(brick) if self.fits(brick.bytes()) => {
-                        self.bytes += brick.bytes();
-                        self.frame.bricks_mut().insert((level, key), Arc::new(brick));
+                        let cpu_bytes = brick.bytes();
+                        let gpu_bytes = cpu_bytes / 4;
+                        let has_surf = self.frame.surfaces.contains_key(&(level, key));
+                        if let Some(prev) = self.frame.bricks_mut().insert((level, key), Arc::new(brick)) {
+                            self.bytes -= prev.bytes().min(self.bytes);
+                            if !has_surf {
+                                self.gpu_fallback_brick_bytes -=
+                                    (prev.bytes() / 4).min(self.gpu_fallback_brick_bytes);
+                            }
+                        }
+                        self.bytes += cpu_bytes;
+                        if !has_surf {
+                            self.gpu_fallback_brick_bytes += gpu_bytes;
+                        }
                         self.bump_frame_revision();
                         true
                     }
@@ -2199,9 +2483,24 @@ impl Streaming {
                             size_of::<cav_core::voxel::coarse::mesh::SurfaceMesh>() + surface.heap_bytes();
                         let total = brick.bytes() + surface_bytes;
                         if self.fits(total) {
+                            let surf_gpu = surface.gpu_arena_bytes();
+                            let prev_brick = self.frame.bricks_mut().insert((level, key), brick);
+                            let prev_surf = self.frame.surfaces.insert((level, key), surface);
+                            if let Some(old_b) = prev_brick {
+                                self.bytes -= old_b.bytes().min(self.bytes);
+                                if prev_surf.is_none() {
+                                    self.gpu_fallback_brick_bytes -=
+                                        (old_b.bytes() / 4).min(self.gpu_fallback_brick_bytes);
+                                }
+                            }
+                            if let Some(old_s) = prev_surf {
+                                let old_cpu = size_of::<cav_core::voxel::coarse::mesh::SurfaceMesh>()
+                                    + old_s.heap_bytes();
+                                self.bytes -= old_cpu.min(self.bytes);
+                                self.gpu_surf_bytes -= old_s.gpu_arena_bytes().min(self.gpu_surf_bytes);
+                            }
                             self.bytes += total;
-                            self.frame.bricks_mut().insert((level, key), brick);
-                            self.frame.surfaces.insert((level, key), surface);
+                            self.gpu_surf_bytes += surf_gpu;
                             self.bump_frame_revision();
                             true
                         } else {
@@ -2369,8 +2668,14 @@ impl Streaming {
         match cells {
             Some(cells) if !self.fits(cells.bytes()) => false,
             Some(cells) => {
-                self.bytes += cells.bytes();
-                self.frame.chunks_mut().insert(want.1, cells);
+                let cpu_bytes = cells.bytes();
+                let gpu_bytes = cpu_bytes / 4;
+                if let Some(prev) = self.frame.chunks_mut().insert(want.1, cells) {
+                    self.bytes -= prev.bytes().min(self.bytes);
+                    self.gpu_chunk_bytes -= (prev.bytes() / 4).min(self.gpu_chunk_bytes);
+                }
+                self.bytes += cpu_bytes;
+                self.gpu_chunk_bytes += gpu_bytes;
                 self.bump_frame_revision();
                 true
             }
@@ -2386,9 +2691,20 @@ impl Streaming {
         if self.frame.empty.len() >= MAX_KNOWN_EMPTY {
             let before = self.frame.empty.len();
             self.frame.empty.retain(|w| self.keep.contains(w));
-            changed |= self.frame.empty.len() != before;
+            if self.frame.empty.len() != before {
+                changed = true;
+                self.frame.empty_l0_journal.epoch = self.frame.empty_l0_journal.epoch.wrapping_add(1);
+                self.frame.empty_l0_journal.entries =
+                    Arc::new(self.frame.empty.iter().filter_map(|&(l, k)| (l == 0).then_some(k)).collect());
+            }
         }
-        changed |= self.frame.empty.insert(what);
+        if self.frame.empty.insert(what) {
+            changed = true;
+            if what.0 == 0 {
+                Arc::make_mut(&mut self.frame.empty_l0_journal.entries).push(what.1);
+            }
+        }
+        self.frame.empty_l0_journal.tracked_len = self.frame.empty.len();
         if changed {
             self.bump_frame_revision();
         }
@@ -4083,5 +4399,63 @@ pub(crate) mod tests {
             s.queue.contains(&prov_cut) && s.queue.contains(&non_cut_l1),
             "when skip_provisional is false, both provisional cut nodes and non_cut_wants must be queued"
         );
+    }
+
+    #[test]
+    fn incremental_resident_world_bytes_estimate_matches_reference_scan() {
+        let spec = cut_spec();
+        let views = [view_above([5.0, 5.0, 0.0], 80.0)];
+        let contents = [PaneContent::Scene];
+        let mut s = Streaming { use_cut: true, ..Streaming::default() };
+        s.refresh(&spec, &views, &contents);
+        assert_eq!(s.resident_world_bytes_estimate(), s.resident_world_bytes_estimate_slow());
+        for _ in 0..200 {
+            s.step(MAX_BUILDS_PER_POLL, f64::INFINITY);
+            assert_eq!(
+                s.resident_world_bytes_estimate(),
+                s.resident_world_bytes_estimate_slow(),
+                "incremental estimate diverged mid-stream"
+            );
+            if s.pending() == 0 {
+                break;
+            }
+        }
+        // Toggle surface_min_level to exercise fallback brick <-> smooth surface transitions & evictions.
+        s.set_surface_min_level(1);
+        assert_eq!(s.resident_world_bytes_estimate(), s.resident_world_bytes_estimate_slow());
+        s.refresh(&spec, &views, &contents);
+        settle_cut(&mut s, &spec, &views, &contents);
+        assert_eq!(s.resident_world_bytes_estimate(), s.resident_world_bytes_estimate_slow());
+
+        // Move view far away so retain_resident evicts chunks, bricks, and surfaces.
+        let moved = [view_above([120.0, 120.0, 0.0], 20.0)];
+        s.refresh(&spec, &moved, &contents);
+        assert_eq!(s.resident_world_bytes_estimate(), s.resident_world_bytes_estimate_slow());
+    }
+
+    #[test]
+    fn scratch_sync_cut_wants_is_deterministic_across_repeated_invocations() {
+        let spec = cut_spec();
+        let views = [view_above([5.0, 5.0, 0.0], 20.0)];
+        let contents = [PaneContent::Scene];
+        let mut s = Streaming { use_cut: true, ..Streaming::default() };
+        s.refresh(&spec, &views, &contents);
+        for _ in 0..10 {
+            s.step(MAX_BUILDS_PER_POLL, f64::INFINITY);
+        }
+        let (_, world_arc) = s.world().expect("world");
+        let world_arc = Arc::clone(world_arc);
+        s.sync_cut_wants_inner(&world_arc, true, false, false, true);
+        let q1 = s.queue.clone();
+        let keep1 = s.keep.clone();
+        let waiting1 = s.frame.waiting.clone();
+        let bytes1 = s.resident_world_bytes_estimate();
+
+        // Repeated invocation reusing SyncScratch must yield identical queue, keep, waiting, and bytes.
+        s.sync_cut_wants_inner(&world_arc, true, false, false, true);
+        assert_eq!(s.queue, q1);
+        assert_eq!(s.keep, keep1);
+        assert_eq!(s.frame.waiting, waiting1);
+        assert_eq!(s.resident_world_bytes_estimate(), bytes1);
     }
 }

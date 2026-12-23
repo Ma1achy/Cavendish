@@ -90,9 +90,16 @@ struct PaneCut {
     fast_forward_cache: Option<(HandoverOptions, Handover, u64)>,
     /// Cache key for skipping redundant `live.cut` when `View`, budget, options, and cut knowledge are unchanged.
     last_refresh_key: Option<(View, u64, CutOptions, usize)>,
+    /// Cache key for skipping redundant `handover.step_checking_change` when inputs haven't
+    /// changed (`handover_stamp`, `handover_options`, `known`, `check_gpu`, `gpu_gen`, `cpu_rev`).
+    settled_handover_key: Option<(u64, HandoverOptions, usize, bool, u64, Option<u64>)>,
     /// Monotonic stamp bumped whenever `CutHandover` inputs (`list`, `needed`, `handover`, `tau_*`,
     /// `limited`, or `view`) change for this pane.
     handover_stamp: u64,
+    /// Monotonic stamp bumped whenever `list` or `needed` changes for this pane.
+    list_stamp: u64,
+    /// Monotonic stamp bumped whenever `waiting` changes for this pane.
+    waiting_stamp: u64,
 }
 
 impl Default for PaneCut {
@@ -116,7 +123,10 @@ impl Default for PaneCut {
             fast_forward_unattached: false,
             fast_forward_cache: None,
             last_refresh_key: None,
+            settled_handover_key: None,
             handover_stamp: 1,
+            list_stamp: 1,
+            waiting_stamp: 1,
         }
     }
 }
@@ -124,7 +134,7 @@ impl Default for PaneCut {
 fn advance_stamp(cursor: &mut u64) -> u64 {
     let stamp = *cursor;
     let next = stamp.wrapping_add(1);
-    *cursor = if next == 0 { 1 } else { next };
+    *cursor = if next < 2 { 2 } else { next };
     stamp
 }
 
@@ -160,7 +170,7 @@ impl Default for PaneCuts {
         Self {
             live: None,
             live_id: 0,
-            next_handover_stamp: 1,
+            next_handover_stamp: 2,
             next_pane: 0,
             world: None,
             panes: Vec::new(),
@@ -332,6 +342,8 @@ impl PaneCuts {
                 changed |= !self.panes[pane].list.is_empty();
                 self.panes[pane] = PaneCut::default();
                 self.panes[pane].handover_stamp = advance_stamp(&mut self.next_handover_stamp);
+                self.panes[pane].list_stamp = advance_stamp(&mut self.next_handover_stamp);
+                self.panes[pane].waiting_stamp = advance_stamp(&mut self.next_handover_stamp);
                 continue;
             }
             let budget = self.pane_budget(pane);
@@ -433,6 +445,10 @@ impl PaneCuts {
         };
         slot.limited = run.cut.limited;
         slot.last_refresh_key = None;
+        slot.settled_handover_key = None;
+        if changed {
+            slot.list_stamp = advance_stamp(stamp_cursor);
+        }
         if payload_changed {
             slot.handover_stamp = advance_stamp(stamp_cursor);
         }
@@ -664,6 +680,17 @@ impl PaneCuts {
         self.panes.get(pane).filter(|p| p.view.is_some()).map(|p| p.handover.drawn())
     }
 
+    /// Writes pane `pane`'s streaming-side [`Handover::drawn`] partition into `out` (reusing
+    /// capacity), returning `false` when the pane takes no cut.
+    pub fn handover_drawn_into(&self, pane: usize, out: &mut Vec<Entry>) -> bool {
+        let Some(p) = self.panes.get(pane).filter(|p| p.view.is_some()) else {
+            out.clear();
+            return false;
+        };
+        p.handover.drawn_into(out);
+        true
+    }
+
     /// Pane `pane`'s streaming-side `Step::waiting` queue and camera centre, or `None` when the
     /// pane takes no cut.
     #[must_use]
@@ -676,6 +703,33 @@ impl PaneCuts {
     #[must_use]
     pub fn gpu_drawn(&self, pane: usize) -> Option<Vec<Entry>> {
         self.panes.get(pane).filter(|p| p.view.is_some()).map(|p| p.gpu_ready.drawn())
+    }
+
+    /// Read-only view of pane `pane`'s streaming-side [`Handover::drawn`] `BTreeSet`, or `None`
+    /// when the pane takes no cut.
+    #[must_use]
+    pub fn handover_drawn_set(&self, pane: usize) -> Option<&std::collections::BTreeSet<Entry>> {
+        self.panes.get(pane).filter(|p| p.view.is_some()).map(|p| p.handover.drawn_set())
+    }
+
+    /// Monotonic stamps identifying pane `pane`'s current handover/cut/waiting/gpu state
+    /// (`(live_id, handover_stamp, waiting_stamp, list_stamp, gpu_gen)`), or `None` when no cut.
+    #[must_use]
+    pub fn pane_stamps(&self, pane: usize) -> Option<(u64, u64, u64, u64, u64)> {
+        self.panes.get(pane).filter(|p| p.view.is_some()).map(|p| {
+            (self.live_id, p.handover_stamp, p.waiting_stamp, p.list_stamp, p.gpu_ready.generation())
+        })
+    }
+
+    /// Writes pane `pane`'s GPU-side drawn partition into `out` (reusing capacity), returning
+    /// `false` when the pane takes no cut.
+    pub fn gpu_drawn_into(&self, pane: usize, out: &mut Vec<Entry>) -> bool {
+        let Some(p) = self.panes.get(pane).filter(|p| p.view.is_some()) else {
+            out.clear();
+            return false;
+        };
+        p.gpu_ready.drawn_into(out);
+        true
     }
 
     /// Whether any active pane's cut has an attached GPU renderer reporting into [`GpuReady`].
@@ -704,6 +758,30 @@ impl PaneCuts {
     /// attached renderer has reported it meshed and uploaded on the GPU. Returns `true` when any
     /// pane's `handover.drawn()` or `Step::waiting` changed.
     pub fn step_handover(&mut self, check_gpu: bool, cpu_ready: impl Fn(Entry) -> bool) -> bool {
+        self.step_handover_with_empty(check_gpu, |_| false, cpu_ready)
+    }
+
+    /// As [`Self::step_handover`], treating nodes where `is_empty(node)` holds as immediately
+    /// ready on both CPU and GPU without requiring `frame.empty` entries inside [`GpuReady`].
+    pub fn step_handover_with_empty(
+        &mut self,
+        check_gpu: bool,
+        is_empty: impl Fn(Entry) -> bool,
+        cpu_ready: impl Fn(Entry) -> bool,
+    ) -> bool {
+        self.step_handover_with_state(check_gpu, None, is_empty, cpu_ready)
+    }
+
+    /// As [`Self::step_handover_with_empty`], also accepting a monotonic `cpu_rev` stamp covering
+    /// `is_empty` and `cpu_ready`. When `Some(rev)` is supplied and `step` was not capped,
+    /// subsequent steps with identical inputs skip re-running `Handover::step_checking_change`.
+    pub fn step_handover_with_state(
+        &mut self,
+        check_gpu: bool,
+        cpu_rev: Option<u64>,
+        is_empty: impl Fn(Entry) -> bool,
+        cpu_ready: impl Fn(Entry) -> bool,
+    ) -> bool {
         let Some(live) = &self.live else { return false };
         let tree = live.tree();
         let mut changed = false;
@@ -738,13 +816,14 @@ impl PaneCuts {
                     }
                     let target = dry.drawn();
                     if target != pane.waiting {
+                        pane.waiting_stamp = advance_stamp(stamp_cursor);
                         changed = true;
                     }
                     pane.held = before_drawn.len();
                     pane.waiting = target;
                     pane.fast_forward_cache = Some((self.handover_options, dry, dry_moves));
                 }
-                if pane.waiting.iter().all(|&n| cpu_ready(n)) {
+                if pane.waiting.iter().all(|&n| is_empty(n) || cpu_ready(n)) {
                     if let Some((_, mut dry, dry_moves)) = pane.fast_forward_cache.take() {
                         dry.set_options(self.handover_options);
                         pane.handover = dry;
@@ -758,25 +837,48 @@ impl PaneCuts {
                     if after_drawn != before_drawn {
                         pane.handover_stamp = advance_stamp(stamp_cursor);
                     }
-                    pane.waiting.clear();
+                    if !pane.waiting.is_empty() {
+                        pane.waiting.clear();
+                        pane.waiting_stamp = advance_stamp(stamp_cursor);
+                    }
                     pane.held = 0;
                 }
+                continue;
+            }
+            let known = live.known();
+            let gpu_gen = pane.gpu_ready.generation();
+            let gpu_key = if check_gpu { gpu_gen } else { 0 };
+            let settled_key =
+                (pane.handover_stamp, self.handover_options, known, check_gpu, gpu_key, cpu_rev);
+            if (cpu_rev.is_some() || (pane.waiting.is_empty() && pane.held == 0))
+                && pane.settled_handover_key == Some(settled_key)
+            {
                 continue;
             }
             let gpu_ready = &pane.gpu_ready;
             let (step, drawn_changed) =
                 pane.handover.step_checking_change(&tree, &pane.list, &pane.needed, &|node| {
-                    cpu_ready(node) && (!check_gpu || gpu_ready.is_ready(node))
+                    is_empty(node) || (cpu_ready(node) && (!check_gpu || gpu_ready.is_ready(node)))
                 });
             moves += step.moves.len() as u64;
             if drawn_changed {
                 pane.handover_stamp = advance_stamp(stamp_cursor);
             }
-            if drawn_changed || step.waiting != pane.waiting {
+            let waiting_changed = step.waiting != pane.waiting;
+            if waiting_changed {
+                pane.waiting_stamp = advance_stamp(stamp_cursor);
+            }
+            if drawn_changed || waiting_changed {
                 changed = true;
             }
             pane.waiting = step.waiting;
             pane.held = step.held as usize;
+            if !step.capped && (cpu_rev.is_some() || (pane.waiting.is_empty() && pane.held == 0)) {
+                pane.settled_handover_key =
+                    Some((pane.handover_stamp, self.handover_options, known, check_gpu, gpu_key, cpu_rev));
+            } else {
+                pane.settled_handover_key = None;
+            }
         }
         if moves > 0 {
             cav_prof::count!(work, "handover.moves", moves);
