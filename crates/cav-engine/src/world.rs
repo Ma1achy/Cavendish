@@ -1424,7 +1424,7 @@ impl Streaming {
                 cuts,
                 ..Self::default()
             };
-            self.frame.revision = next_frame_revision();
+            self.bump_frame_revision();
             return;
         };
         let (hash, wire_key) = match (spec_rev, self.cached_world_hash, self.cached_wire_key) {
@@ -1461,7 +1461,7 @@ impl Streaming {
                 wire_key,
                 ..Self::default()
             };
-            self.frame.revision = next_frame_revision();
+            self.bump_frame_revision();
             let built = Arc::new(World::new(world_spec));
             self.world_extent = built.extent();
             self.world_cells = Some(built.cells(world_spec));
@@ -1914,6 +1914,7 @@ impl Streaming {
         // match and only the cut's drawn partition remains resident (plus intermediate bridge nodes
         // between `gpu_drawn` and `cut_list` during settled multi-level jumps).
         let pane_count = scratch.scratch_pane_stamps.len();
+        scratch.pane_ancestors.truncate(pane_count);
         if scratch.pane_ancestors.len() < pane_count {
             scratch.pane_ancestors.resize_with(pane_count, PaneAncestorCache::default);
         }

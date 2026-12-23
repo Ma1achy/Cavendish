@@ -99,8 +99,8 @@ const MAX_HANDOVER_STREAMS: usize = 16;
 
 /// Smooth 60 FPS interactive `AutoLightVolume` budget (`OPT-8F`). `complete == true` lifts caps.
 const INTERACTIVE_LIGHT_CELLS_BUDGET: u64 = 512;
-const INTERACTIVE_LIGHT_RAY_CAP: u64 = 20_000;
-const INTERACTIVE_LIGHT_CEILING: u64 = 500_000;
+const INTERACTIVE_LIGHT_RAY_CAP: u64 = 24_000;
+const INTERACTIVE_LIGHT_CEILING: u64 = 1_200_000;
 const INTERACTIVE_LIGHT_TIME_CAP_MS: f64 = 4.0;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -4353,7 +4353,6 @@ impl AutoLightCpu {
                 (false, self.occ_print)
             } else {
                 let p = occupancy_fingerprint(&frame.chunks, &frame.bricks);
-                self.last_occ_ptrs = Some(occ_ptrs);
                 (self.occ_print != p, p)
             };
             let glow_print = glow_fingerprint(&frame.glow);
@@ -17535,6 +17534,27 @@ mod tests {
         }
         assert!(!cpu.known_empty_l0.contains(&k_lamp));
         assert_eq!(cpu.known_empty_l0, empty_l0_keys(&frame3.empty));
+
+        // 3. Unpinned Arc with identical fingerprint must NOT update `last_occ_ptrs`: an in-place
+        // `Arc::make_mut` mutation on the following frame must still report `occ_changed == true`.
+        let mut unpinned = frame3.clone();
+        *unpinned.chunks_mut() = (*frame3.chunks).clone();
+        unpinned.revision = 5;
+        let (occ_changed, _, _, _) = cpu.check_frame_changes(&unpinned);
+        assert!(!occ_changed);
+        let k_extra = ChunkKey::new(1, 0, 0);
+        if let Ok(Some(c)) = sim_world.chunk(k_extra) {
+            let ptr_before = Arc::as_ptr(&unpinned.chunks);
+            unpinned.chunks_mut().insert(k_extra, Arc::new(ChunkCells::of(&c)));
+            assert_eq!(
+                Arc::as_ptr(&unpinned.chunks),
+                ptr_before,
+                "unpinned ChunkMap must mutate in place at the same Arc address"
+            );
+            unpinned.revision = 6;
+            let (occ_changed_after, _, _, _) = cpu.check_frame_changes(&unpinned);
+            assert!(occ_changed_after, "in-place mutation of previously unpinned Arc must still be detected");
+        }
     }
 
     #[test]

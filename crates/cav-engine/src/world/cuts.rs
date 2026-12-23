@@ -134,7 +134,7 @@ impl Default for PaneCut {
 fn advance_stamp(cursor: &mut u64) -> u64 {
     let stamp = *cursor;
     let next = stamp.wrapping_add(1);
-    *cursor = if next == 0 { 1 } else { next };
+    *cursor = if next < 2 { 2 } else { next };
     stamp
 }
 
@@ -170,7 +170,7 @@ impl Default for PaneCuts {
         Self {
             live: None,
             live_id: 0,
-            next_handover_stamp: 1,
+            next_handover_stamp: 2,
             next_pane: 0,
             world: None,
             panes: Vec::new(),
