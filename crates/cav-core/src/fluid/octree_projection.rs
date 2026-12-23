@@ -18,6 +18,7 @@
 
 use std::collections::VecDeque;
 
+use super::free_surface::{FreeSurfaceControl, FreeSurfaceParams};
 use super::octree::{
     BalanceRule, CoarseSide, FaceAxis, FaceKind, OctreeControl, OctreeFace, OctreeFaces, OctreeGrid,
     OctreeLeaf,
@@ -636,6 +637,189 @@ impl OctreePoissonOperator {
         })
     }
 
+    /// Builds the SPD ghost-fluid Poisson operator for free-surface liquid cells
+    /// (`mask.solid[i] == 0 && phi_ls[i] < 0.0`), enforcing sub-cell Dirichlet pressure
+    /// `p'_kin = -g_vec · (x_Gamma - x_ref)` on open liquid–air faces (`Gibou et al. 2002`).
+    ///
+    /// # Errors
+    /// Returns [`FluidError::InvalidDims`] if `grid` is not 2:1 balanced,
+    /// [`FluidError::InvalidParams`] if `params`, `phi_ls`, or `mask` contain non-finite or
+    /// out-of-range values, or [`FluidError::MaskMismatch`] if buffer lengths mismatch `grid`/`faces`.
+    pub fn build_free_surface(
+        grid: OctreeGrid,
+        faces: OctreeFaces,
+        mut mask: OctreeSolidMask,
+        phi_ls: &[f64],
+        params: &FreeSurfaceParams,
+        control: OctreeProjectionControl,
+    ) -> Result<Self, FluidError> {
+        params.validate()?;
+        grid.check_balanced().map_err(|(a, b)| {
+            FluidError::InvalidDims(format!("octree is not 2:1 balanced between leaves {a} and {b}"))
+        })?;
+        let n = grid.leaf_count();
+        let f_count = faces.faces.len();
+        if mask.solid.len() != n
+            || mask.open_frac.len() != f_count
+            || mask.face_dirichlet.len() != f_count
+            || phi_ls.len() != n
+        {
+            return Err(FluidError::MaskMismatch(
+                "OctreeSolidMask or phi_ls buffer lengths do not match grid/faces".into(),
+            ));
+        }
+        for (i, &phi) in phi_ls.iter().enumerate() {
+            if !phi.is_finite() {
+                return Err(FluidError::InvalidParams(format!("phi_ls[{i}] must be finite, got {phi}")));
+            }
+        }
+
+        let fluid: Vec<u8> = (0..n).map(|i| u8::from(mask.solid[i] == 0 && phi_ls[i] < 0.0)).collect();
+        let vol: Vec<f64> = grid.leaves().iter().map(|l| l.volume(&grid.dims)).collect();
+        let full_pressure_ctrl = params.control == FreeSurfaceControl::FullPressureControl;
+        let g_vec = params.effective_gravity_vec();
+        let ref_point = params.effective_ref_point();
+
+        let mut face_delta = vec![0.0_f64; f_count];
+        let mut face_trans = vec![0.0_f64; f_count];
+        let mut dirichlet_diag = vec![0.0_f64; n];
+        let mut dirichlet_rhs = vec![0.0_f64; n];
+
+        for (f_idx, face) in faces.faces.iter().enumerate() {
+            if let Some(l) = face.left_leaf
+                && l >= n
+            {
+                return Err(FluidError::MaskMismatch(format!("face {f_idx} left_leaf {l} >= {n}")));
+            }
+            if let Some(r) = face.right_leaf
+                && r >= n
+            {
+                return Err(FluidError::MaskMismatch(format!("face {f_idx} right_leaf {r} >= {n}")));
+            }
+            let a_f = mask.open_frac[f_idx];
+            if !a_f.is_finite() || !(0.0..=1.0).contains(&a_f) {
+                return Err(FluidError::InvalidParams(format!(
+                    "open_frac[{f_idx}] must be finite and in [0, 1], got {a_f}"
+                )));
+            }
+            let raw_delta = match (face.left_leaf, face.right_leaf) {
+                (Some(l), Some(r)) => {
+                    0.5 * (grid.leaves()[l].pitch(&grid.dims) + grid.leaves()[r].pitch(&grid.dims))
+                }
+                (Some(l), None) => 0.5 * grid.leaves()[l].pitch(&grid.dims),
+                (None, Some(r)) => 0.5 * grid.leaves()[r].pitch(&grid.dims),
+                (None, None) => unreachable!("face must have at least one adjacent leaf"),
+            };
+
+            match face.kind {
+                FaceKind::BoundaryMin | FaceKind::BoundaryMax => {
+                    let adj = face.left_leaf.or(face.right_leaf).expect("boundary face has adjacent leaf");
+                    if let Some(p_d) = mask.face_dirichlet[f_idx] {
+                        if !p_d.is_finite() {
+                            return Err(FluidError::InvalidParams(format!(
+                                "face_dirichlet[{f_idx}] must be finite, got {p_d}"
+                            )));
+                        }
+                        if mask.solid[adj] != 0 && a_f > 0.0 {
+                            return Err(FluidError::InvalidParams(format!(
+                                "solid-adjacent boundary face {f_idx} must have open_frac == 0.0, got {a_f}"
+                            )));
+                        }
+                        face_delta[f_idx] = raw_delta;
+                        if fluid[adj] != 0 && a_f > 0.0 {
+                            let t_f = a_f * face.area / raw_delta;
+                            face_trans[f_idx] = t_f;
+                            dirichlet_diag[adj] += t_f;
+                            dirichlet_rhs[adj] += t_f * p_d;
+                        }
+                    } else if a_f > 0.0 {
+                        return Err(FluidError::InvalidParams(format!(
+                            "Neumann boundary face {f_idx} must have open_frac == 0.0, got {a_f}"
+                        )));
+                    } else {
+                        face_delta[f_idx] = raw_delta;
+                    }
+                }
+                FaceKind::Equal | FaceKind::FineSubFace { .. } => {
+                    let l = face.left_leaf.expect("interior face has left_leaf");
+                    let r = face.right_leaf.expect("interior face has right_leaf");
+                    mask.face_dirichlet[f_idx] = None;
+                    if (mask.solid[l] != 0 || mask.solid[r] != 0) && a_f > 0.0 {
+                        return Err(FluidError::InvalidParams(format!(
+                            "solid-adjacent interior face {f_idx} must have open_frac == 0.0, got {a_f}"
+                        )));
+                    }
+                    if a_f > 0.0 && mask.solid[l] == 0 && mask.solid[r] == 0 {
+                        if fluid[l] != 0 && fluid[r] != 0 {
+                            face_delta[f_idx] = raw_delta;
+                            face_trans[f_idx] = a_f * face.area / raw_delta;
+                        } else if (fluid[l] != 0) != (fluid[r] != 0) {
+                            let (liq, air) = if fluid[l] != 0 { (l, r) } else { (r, l) };
+                            let abs_l = phi_ls[liq].abs();
+                            let abs_a = phi_ls[air].abs();
+                            let theta = if full_pressure_ctrl {
+                                1.0
+                            } else {
+                                (abs_l / (abs_l + abs_a).max(1e-30)).clamp(params.theta_min, 1.0)
+                            };
+                            let x_l = grid.leaves()[liq].centre(&grid.dims);
+                            let x_a = grid.leaves()[air].centre(&grid.dims);
+                            let x_gamma = x_l + (x_a - x_l) * theta;
+                            let p_kin_gamma =
+                                if full_pressure_ctrl { 0.0 } else { -g_vec.dot(x_gamma - ref_point) };
+                            let delta = theta * raw_delta;
+                            let t_f = a_f * face.area / delta;
+                            face_delta[f_idx] = delta;
+                            face_trans[f_idx] = t_f;
+                            mask.face_dirichlet[f_idx] = Some(p_kin_gamma);
+                            dirichlet_diag[liq] += t_f;
+                            dirichlet_rhs[liq] += t_f * p_kin_gamma;
+                        } else {
+                            face_delta[f_idx] = raw_delta;
+                        }
+                    } else {
+                        face_delta[f_idx] = raw_delta;
+                    }
+                }
+            }
+        }
+
+        let (row_ptr, col_idx, edge_weight, diag) = build_csr_from_faces(
+            n,
+            &fluid,
+            &vol,
+            &faces,
+            &mask.open_frac,
+            &face_delta,
+            &face_trans,
+            &dirichlet_diag,
+            0.0,
+            control,
+        );
+
+        let pure_neumann_components =
+            find_pure_neumann_components(n, &fluid, &row_ptr, &col_idx, &edge_weight, &dirichlet_diag, 0.0);
+
+        Ok(Self {
+            grid,
+            faces,
+            mask,
+            fluid,
+            vol,
+            face_delta,
+            face_trans,
+            dirichlet_diag,
+            dirichlet_rhs,
+            helmholtz_lambda: 0.0,
+            control,
+            row_ptr,
+            col_idx,
+            edge_weight,
+            diag,
+            pure_neumann_components,
+        })
+    }
+
     /// Number of octree leaves (rows of `L`).
     #[must_use]
     pub fn len(&self) -> usize {
@@ -815,7 +999,15 @@ impl OctreePoissonOperator {
                 FaceKind::Equal | FaceKind::FineSubFace { .. } => {
                     let l = face.left_leaf.expect("interior face has left_leaf");
                     let r = face.right_leaf.expect("interior face has right_leaf");
-                    face_velocities[f_idx] -= dt * (p[r] - p[l]) / delta;
+                    if let Some(p_d) = self.mask.face_dirichlet[f_idx] {
+                        if self.fluid[l] != 0 && self.fluid[r] == 0 {
+                            face_velocities[f_idx] -= dt * (p_d - p[l]) / delta;
+                        } else if self.fluid[r] != 0 && self.fluid[l] == 0 {
+                            face_velocities[f_idx] -= dt * (p[r] - p_d) / delta;
+                        }
+                    } else if self.fluid[l] != 0 && self.fluid[r] != 0 {
+                        face_velocities[f_idx] -= dt * (p[r] - p[l]) / delta;
+                    }
                 }
                 FaceKind::BoundaryMin => {
                     if let (Some(p_d), Some(r)) = (self.mask.face_dirichlet[f_idx], face.right_leaf) {

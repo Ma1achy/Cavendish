@@ -56,3 +56,39 @@ Let $\mathcal{T}$ be a 2:1 balanced Morton octree (`OctreeGrid`) over a cubic do
 | OW3 | Ghost-fluid Dirichlet $p' = 0$ SPD operator & graded still water | `OctreePoissonOperator::build_free_surface` is symmetric (`|x^T L y - y^T L x| / (|x||y|\|L\|) <= 1e-13`) and strictly SPD (no pure-Neumann nullspace when any free-surface Dirichlet face exists). Over a graded $\ge 3$-level octree for both grid-aligned and fractional ($z_{\text{surf}} = 3.37\,h_{\min}$) still water over `20` steps: `||u||_inf <= 1e-12 m/s`, `max |div u| <= 1e-12 1/s`, and `MassLedger` relative remainder `<= 1e-13`. | **`FullPressureControl`** breaks hydrostatic rest (`||u||_inf > 1e-2 m/s`); **`UnbalancedTJunctionFluxControl`** breaks operator symmetry / divergence (`> 1e-2`). |
 | OW4 | Octree Weymouth–Yue advection & PLIC-subbox refinement | 3-sweep octree Weymouth–Yue advection keeps `f in [0, 1]` and `MassLedger` relative mass error & remainder `<= 1e-13`. Exact PLIC-subbox prolongation preserves liquid mass to `<= 1e-14` relative and preserves planar centroid / tower phase without distortion. | **`ClipVofControl`** produces `MassLedger` discrepancy `> 1e-3`; **`NaiveInjectionControl`** smears the planar interface centroid and shifts tower phase / surface sharpness. |
 | OW5 | Validation suite integration (`cav_validate::case!`) | `"fluid.octree_water_adaptive"` registers and passes `OW1`–`OW4` and all paired failing controls in `< 5 s` total debug runtime (`octree_water` tests, zero `gpu_`/`slow_` test prefixes). | All paired controls (`SkipInterfaceRefineControl`, `SkipBalanceControl`, `BlindGradientControl`, budget-too-small `Err`, `FullPressureControl`, `UnbalancedTJunctionFluxControl`, `ClipVofControl`, `NaiveInjectionControl`) fail their respective gates. |
+
+
+## 2. Measured Results
+
+### Implementation summary
+
+- **`crates/cav-core/src/fluid/free_surface.rs`:**
+  - Exposed `pub(crate)` visibility for `stencil_plic_error`, `tangent_basis`, `godunov_eikonal_3d`, and `plic_polygon_distance` while preserving 100% bit-identical `TASK-S10-01..04` behaviour.
+- **`crates/cav-core/src/fluid/octree_projection.rs`:**
+  - Added [`OctreePoissonOperator::build_free_surface`] (additive alongside unchanged [`OctreePoissonOperator::build`]), marking liquid leaves (`mask.solid[i] == 0 && phi_ls[i] < 0.0`), enforcing 2:1 balance, and applying Gibou et al. (2002) sub-cell ghost-fluid Dirichlet pressures `p'_kin_gamma = -g_vec · (x_gamma - x_ref)` with `theta = clamp(|phi_L| / (|phi_L| + |phi_A|), theta_min, 1.0)` (`theta = 1.0, p'_kin_gamma = 0` under `FullPressureControl`) across open liquid–air faces (`FaceKind::Equal | FaceKind::FineSubFace`).
+  - Updated [`OctreePoissonOperator::apply_pressure_gradient`] to apply `face_dirichlet[f_idx]` on liquid–air faces while keeping single-phase `TASK-S9` and air–air faces untouched.
+- **`crates/cav-core/src/fluid/octree_refine.rs`:**
+  - Exposed `pub(super)` visibility for `MultiTowerResponseMap::remap_to_grid` for leaf-reusing goal-indicator updates.
+- **`crates/cav-core/src/fluid/octree_water.rs` (re-exported via `crates/cav-core/src/fluid/mod.rs`):**
+  - Implemented [`OctreeWaterControl`], [`OctreeWaterRefineConfig`], [`OctreeWaterStepReport`], and [`OctreeWaterState`] with `new`, `from_uniform_clsvof`, `to_uniform_clsvof`, `set_flat_surface`, `set_hydrostatic_plane`, `set_fill_from_sdf`, `set_temperature`, `recompute_plic_and_level_set`, `rebuild_operator`, `interface_band_mask`, `check_interface_uniform_level`, `refine_interface_band_grid`, `regrid_interface_and_response`, `evaluate_water_phase`, and `step`.
+  - Implemented Popinet (2009) §3.3 interface band refinement (`0 < fill < 1`, `|phi_ls| <= band_cells * h_min`, 26-neighbours of mixed cells, and sharp aligned interface pairs) combined with S9 tower-response bulk refinement (`MultiTowerResponseMap` + `compute_goal_indicators_with_solid` + hysteresis + `max_leaves` budget cap + `InvalidDims` error when `max_leaves` cannot hold the 2:1-balanced interface band).
+  - Implemented geometric `plic_subbox_volume` mixed-cell prolongation (`NaiveInjectionControl` for naive parent copy), volume-weighted restriction, conservative face-velocity transfer with divergence-gated MGPCG re-projection, 3-sweep octree Weymouth–Yue PLIC advection with `MassLedger` accounting (`ClipVofControl` for uncompensated clamping), and dipole-augmented tower gravity phase readout (`MonopoleOnlyReadoutControl` to omit dipoles).
+
+### Measured results (`cav-core::fluid::octree_water::tests`, 5 tests passed in `4.254 s`)
+
+| Gate | Measured value | Criterion | Paired failing control | Status |
+|---|---|---|---|---|
+| OW1 (`ow1_popinet_interface_refinement_and_balance`, `0.075 s`) | `flat_leaves = 1632`, `tilted_leaves = 1639`, `sphere_leaves = 1576` (`<= 2457` = `60%` of `4096`), `check_interface_uniform_level(0)` & `check_balanced()` pass | Uniform `interface_level`, 2:1 balanced, `<= 60%` of `16^3` | `SkipInterfaceRefineControl` fails `check_interface_uniform_level(0)`; `SkipBalanceControl` fails `check_balanced()` and is rejected by `build_free_surface` | PASS |
+| OW2 (`ow2_combined_interface_and_tower_response_refinement`, `1.002 s`) | `leaves = 211 <= 215`, `near_lvl < far_lvl`, hysteresis `refined_leaves = 0, coarsened_groups = 0`, `mass_rel_err <= 1e-13`, `prod_phase_err = 6.721e-7` | Bulk refines toward tower within `max_leaves`, interface band intact, no chatter | `BlindGradientControl`: `blind_phase_err = 1.219e-6 > 6.721e-7`; `max_leaves = 16` returns `Err(FluidError::InvalidDims)` | PASS |
+| OW3 (`ow3_ghost_fluid_spd_and_graded_still_water`, `0.423 s`) | `sym_err = 1.726e-17`, empty pure-Neumann nullspace (`SPD`), `max_spd = 3.746e-15 m/s`, `max_div = 9.021e-15 1/s`, `rem = 3.956e-17` (aligned, fractional `3.37 * h_min`, tilted over 3-level graded octree + dynamic projection `<= 1e-12`) | `sym_err <= 1e-13`, strictly SPD, `||u||_inf <= 1e-12`, `max |div u| <= 1e-12`, `rem <= 1e-13` | `FullPressureControl`: `max_spd = 7.364e-1 m/s` (`> 1e-2`); `UnbalancedTJunctionFluxControl`: `sym_err = 2.466e-1` (`> 1e-2`) | PASS |
+| OW4 (`ow4_octree_weymouth_yue_and_plic_subbox_refinement`, `0.626 s`) | Advection: `adv_mass = 0.000e0`, `adv_rem = 4.917e-18`, `f in [0, 1]`. PLIC-subbox: `mass_err = 1.675e-15`, `phase_jump = 3.180e-5 <= 1e-4`, uniform `ClsvofGrid` round-trip matches | Advection `<= 1e-13`, `f in [0, 1]`; PLIC-subbox mass `<= 1e-14`, planar centroid/phase preserved | `ClipVofControl`: `clip_rem = 2.354e-2` (`> 1e-3`); `NaiveInjectionControl`: `naive_smear = 5.665e-1` (`> 0.20`) and `> 5x` phase jump | PASS |
+| OW5 (`ow5_validation_octree_water_adaptive`, `2.114 s`) | `"fluid.octree_water_adaptive"` passed (total `octree_water` suite `4.254 s < 5.0 s` debug budget) | All `OW1`–`OW4` gates & paired failing controls in `< 5 s` debug | All 8 paired controls verified failing their respective gates | PASS |
+
+### Verification ledger (via `cargo-s25.ps1`)
+
+- **Formatting:** `cargo fmt --check` — passed (exit `0`).
+- **Clippy:** `cargo clippy -p cav-core --all-targets -- -D warnings` — passed (exit `0`, zero warnings).
+- **`octree_water` suite (`cargo nextest run -p cav-core -E 'test(fluid::octree_water::)' --nocapture`):** `5 passed; 0 failed` (`635` skipped) in `4.254 s` (`< 5 s`).
+- **Quick fluid suite (`cargo nextest run -p cav-core -E 'test(fluid::) and not test(slow_) and not test(gpu_)'`):** `95 passed; 0 failed` (`545` skipped) in `35.591 s`, including all `TASK-S8`, `TASK-S9`, and `TASK-S10-01..04` tests.
+- **Static checks:** Zero `unsafe` and zero `#[cfg(target_arch = "wasm32")]` across `octree_water.rs`, `octree_projection.rs`, `free_surface.rs`, and `octree_refine.rs`; §1 pre-registration verified unchanged (`git diff 735cba38..HEAD -- docs/slices/S10/TASK-S10-05-report.md` empty prior to §2 append).
+- **Test floor (`xtask/floors.txt`):** bumped `quick 2612` -> `quick 2617` (`+5` quick tests).

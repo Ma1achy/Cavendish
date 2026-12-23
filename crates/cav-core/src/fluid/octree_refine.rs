@@ -608,7 +608,11 @@ impl MultiTowerResponseMap {
         Self::from_tower_maps(grid, tower_maps, mode)
     }
 
-    fn remap_to_grid(&self, old_grid: &OctreeGrid, new_grid: &OctreeGrid) -> Result<Self, FluidError> {
+    pub(super) fn remap_to_grid(
+        &self,
+        old_grid: &OctreeGrid,
+        new_grid: &OctreeGrid,
+    ) -> Result<Self, FluidError> {
         let mut tower_maps = Vec::with_capacity(self.tower_maps.len());
         for tm in &self.tower_maps {
             tower_maps.push(OctreeResponseMap::build_internal(

@@ -45,6 +45,7 @@ pub mod octree_projection;
 pub mod octree_refine;
 #[cfg(test)]
 mod octree_regrid_continuity_tests;
+pub mod octree_water;
 mod pressure;
 pub mod response;
 pub mod stamp;
@@ -95,6 +96,9 @@ pub use octree_refine::{
     MultiTowerResponseMap, OctreeContributionMap, OctreeResponseMap, RegridEvent, ResponseCombineMode,
     build_goal_oriented_grid_for_field, compute_goal_indicators, compute_goal_indicators_with_solid,
     regrid_fluid_state_by_response, regrid_fluid_state_with_ledger,
+};
+pub use octree_water::{
+    OctreeWaterControl, OctreeWaterRefineConfig, OctreeWaterState, OctreeWaterStepReport,
 };
 pub use pressure::{MultigridLevel, PressureStats};
 pub use response::{
