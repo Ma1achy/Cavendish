@@ -17,6 +17,11 @@ use crate::Vec3;
 
 use super::response::FluidResponseMap;
 use super::stamp::StampedField;
+pub use super::surface_mesh::{
+    DEFAULT_MAX_OCTREE_WIRE_BOXES, FluidFreeSurfaceData, FluidSurfaceMesh, FluidSurfaceMode,
+    OctreeWireVertex, SurfaceMeshVertex, extract_free_surface_mesh, extract_octree_wireframe_lines,
+    octree_level_colour,
+};
 use super::{FluidDims, FluidScalar, MacGrid};
 
 /// Axis identifier for fluid slice planes and streamline rakes.
@@ -72,11 +77,15 @@ pub enum FluidVisField {
     TowerResponse,
     /// Signed cell phase contribution `c_i = delta_rho_i * V_i * W_t(x_i)` (`rad`, `RdBu`).
     PhaseContribution,
+    /// Liquid volume fill fraction `alpha in [0, 1]` (`1`, `Viridis`).
+    FillFraction,
+    /// Signed distance level set `phi` (`m`, `RdBu`).
+    LevelSet,
 }
 
 impl FluidVisField {
     /// Every supported fluid field in canonical order.
-    pub const ALL: [Self; 7] = [
+    pub const ALL: [Self; 9] = [
         Self::Theta,
         Self::Speed,
         Self::Pressure,
@@ -84,6 +93,8 @@ impl FluidVisField {
         Self::DensityAnomaly,
         Self::TowerResponse,
         Self::PhaseContribution,
+        Self::FillFraction,
+        Self::LevelSet,
     ];
 
     /// Lowercase field name used in commands and UI.
@@ -97,10 +108,12 @@ impl FluidVisField {
             Self::DensityAnomaly => "density",
             Self::TowerResponse => "response",
             Self::PhaseContribution => "contribution",
+            Self::FillFraction => "fill",
+            Self::LevelSet => "levelset",
         }
     }
 
-    /// Parses a field name (`theta`, `speed`, `pressure`, `vorticity`, `density`, `response`, `contribution`).
+    /// Parses a field name (`theta`, `speed`, `pressure`, `vorticity`, `density`, `response`, `contribution`, `fill`, `levelset`).
     #[must_use]
     pub fn parse(word: &str) -> Option<Self> {
         match word.trim().to_ascii_lowercase().as_str() {
@@ -111,6 +124,8 @@ impl FluidVisField {
             "density" | "delta_rho" | "delta-rho" | "rho" => Some(Self::DensityAnomaly),
             "response" | "tower-response" | "sensitivity" => Some(Self::TowerResponse),
             "contribution" | "phase-contribution" | "phase" => Some(Self::PhaseContribution),
+            "fill" | "fill_fraction" | "fill-fraction" | "vof" => Some(Self::FillFraction),
+            "levelset" | "level_set" | "level-set" | "phi" | "ls" => Some(Self::LevelSet),
             _ => None,
         }
     }
@@ -126,6 +141,8 @@ impl FluidVisField {
             Self::DensityAnomaly => "kg/m^3",
             Self::TowerResponse => "rad/kg",
             Self::PhaseContribution => "rad",
+            Self::FillFraction => "1",
+            Self::LevelSet => "m",
         }
     }
 
@@ -134,17 +151,26 @@ impl FluidVisField {
     pub const fn default_colormap(self) -> FluidColourMap {
         match self {
             Self::Theta => FluidColourMap::Inferno,
-            Self::Speed | Self::Vorticity => FluidColourMap::Viridis,
-            Self::Pressure | Self::DensityAnomaly | Self::TowerResponse | Self::PhaseContribution => {
-                FluidColourMap::RdBu
-            }
+            Self::Speed | Self::Vorticity | Self::FillFraction => FluidColourMap::Viridis,
+            Self::Pressure
+            | Self::DensityAnomaly
+            | Self::TowerResponse
+            | Self::PhaseContribution
+            | Self::LevelSet => FluidColourMap::RdBu,
         }
     }
 
     /// Whether the field is signed and uses a zero-centred symmetric diverging range.
     #[must_use]
     pub const fn is_diverging(self) -> bool {
-        matches!(self, Self::Pressure | Self::DensityAnomaly | Self::TowerResponse | Self::PhaseContribution)
+        matches!(
+            self,
+            Self::Pressure
+                | Self::DensityAnomaly
+                | Self::TowerResponse
+                | Self::PhaseContribution
+                | Self::LevelSet
+        )
     }
 
     /// Whether evaluating this field requires a tower [`FluidResponseMap`].
@@ -664,6 +690,8 @@ impl<T: FluidScalar> MacGrid<T> {
                         FluidVisField::PhaseContribution => {
                             contribution.as_ref().map_or(0.0, |cm| cm.cell_phase_rad[c])
                         }
+                        FluidVisField::FillFraction => self.mask.vol_frac[c].clamp(0.0, 1.0),
+                        FluidVisField::LevelSet => (0.5 - self.mask.vol_frac[c]) * self.dims.h,
                     };
 
                     let val = if is_solid && !omit_mask {
@@ -1089,6 +1117,95 @@ pub fn build_seed_points(dims: FluidDims, seed: StreamlineSeed) -> Vec<Vec3> {
             out
         }
     }
+}
+
+/// Samples a cell-centred [`FluidVolumeData`] using either 8-corner solid-masked trilinear
+/// interpolation ([`FluidSurfaceMode::Smooth`]) or nearest-cell lookup ([`FluidSurfaceMode::Voxel`]),
+/// matching `fluid_vis.wgsl`.
+#[must_use]
+pub fn sample_volume_f32_with_mode(
+    vol: &FluidVolumeData,
+    lx: f32,
+    ly: f32,
+    lz: f32,
+    omit_solid_mask: bool,
+    mode: FluidSurfaceMode,
+) -> (f32, bool) {
+    if !lx.is_finite() || !ly.is_finite() || !lz.is_finite() {
+        return (0.0, false);
+    }
+    let nx = vol.dims.nx;
+    let ny = vol.dims.ny;
+    let nz = vol.dims.nz;
+    let ci = (lx.floor() as isize).clamp(0, nx as isize - 1) as usize;
+    let cj = (ly.floor() as isize).clamp(0, ny as isize - 1) as usize;
+    let ck = (lz.floor() as isize).clamp(0, nz as isize - 1) as usize;
+    let c_idx = vol.dims.cell_idx(ci, cj, ck);
+    let cell_mask = f32::from(vol.fluid_mask_u8[c_idx]) / 255.0;
+    if !omit_solid_mask && cell_mask <= 0.0 {
+        return (0.0, true);
+    }
+    if mode == FluidSurfaceMode::Voxel {
+        let v = vol.values[c_idx];
+        return (if v.is_finite() { v } else { 0.0 }, false);
+    }
+    sample_volume_f32(vol, lx, ly, lz, omit_solid_mask)
+}
+
+/// Extracts a [`FluidVolumeData`] volume buffer from a [`FluidFreeSurfaceData`] snapshot for
+/// [`FluidVisField::FillFraction`] or [`FluidVisField::LevelSet`] slice/volume visualisation.
+#[must_use]
+pub fn extract_free_surface_volume_data(
+    fs: &FluidFreeSurfaceData,
+    field: FluidVisField,
+    control: FluidVisControl,
+) -> FluidVolumeData {
+    let count = fs.dims.cell_count();
+    let mut values = Vec::with_capacity(count);
+    let mut fluid_mask_u8 = Vec::with_capacity(count);
+    let omit_mask = control == FluidVisControl::OmitSolidMaskControl;
+
+    let mut min_v = f32::INFINITY;
+    let mut max_v = f32::NEG_INFINITY;
+
+    for idx in 0..count {
+        let is_solid = fs.solid.as_deref().is_some_and(|s| s[idx] != 0);
+        fluid_mask_u8.push(if is_solid && !omit_mask { 0 } else { 255 });
+        let raw_val = match field {
+            FluidVisField::LevelSet => match &fs.level_set {
+                Some(ls) => ls[idx],
+                None => (0.5 - fs.fill[idx]) * fs.dims.h,
+            },
+            _ => fs.fill[idx].clamp(0.0, 1.0),
+        };
+        let val = if is_solid && !omit_mask {
+            0.0_f32
+        } else if raw_val.is_finite() {
+            raw_val as f32
+        } else {
+            0.0_f32
+        };
+        values.push(val);
+        if (!is_solid || omit_mask) && val.is_finite() {
+            min_v = min_v.min(val);
+            max_v = max_v.max(val);
+        }
+    }
+
+    let auto_range = if field == FluidVisField::FillFraction {
+        [0.0, 1.0]
+    } else if !min_v.is_finite() || !max_v.is_finite() {
+        if field.is_diverging() { [-1.0, 1.0] } else { [0.0, 1.0] }
+    } else if field.is_diverging() {
+        let m = min_v.abs().max(max_v.abs());
+        if m <= 1.0e-20 { [-1.0, 1.0] } else { [-m, m] }
+    } else if (max_v - min_v).abs() <= 1.0e-20 {
+        [min_v, min_v + 1.0]
+    } else {
+        [min_v, max_v]
+    };
+
+    FluidVolumeData { dims: fs.dims, field, values, fluid_mask_u8, auto_range }
 }
 
 /// Samples a cell-centred [`FluidVolumeData`] using the exact 8-corner solid-masked trilinear

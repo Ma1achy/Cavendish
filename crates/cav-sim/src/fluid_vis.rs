@@ -6,12 +6,55 @@
 //! - 3D RK4 velocity streamlines seeded on a configurable plane grid.
 
 use cav_core::fluid::vis::{
-    FluidVisControl, FluidVisField, SliceAxis, StreamlineColourBy, StreamlineSeed, StreamlineSpec,
+    FluidSurfaceMode, FluidVisControl, FluidVisField, SliceAxis, StreamlineColourBy, StreamlineSeed,
+    StreamlineSpec,
 };
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use crate::shape::Axis;
+
+/// Visual rendering mode for fluid slices, volumes, and free surfaces.
+/// Purely visual — never feeds back into fluid simulation or gravity reads.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum FluidRenderMode {
+    /// Smooth trilinear slices/volumes and smooth isosurface mesh (Surface Nets).
+    #[default]
+    Smooth,
+    /// Discrete nearest-cell voxel slices/volumes and axis-aligned exposed voxel faces.
+    Voxel,
+}
+
+impl FluidRenderMode {
+    /// Lowercase mode name used in console commands and schemas.
+    #[must_use]
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Smooth => "smooth",
+            Self::Voxel => "voxel",
+        }
+    }
+
+    /// Parses `"smooth"` or `"voxel"` (case-insensitive).
+    #[must_use]
+    pub fn parse(word: &str) -> Option<Self> {
+        match word.trim().to_ascii_lowercase().as_str() {
+            "smooth" => Some(Self::Smooth),
+            "voxel" | "voxels" => Some(Self::Voxel),
+            _ => None,
+        }
+    }
+
+    /// Converts to [`cav_core::fluid::vis::FluidSurfaceMode`].
+    #[must_use]
+    pub const fn to_surface_mode(self) -> FluidSurfaceMode {
+        match self {
+            Self::Smooth => FluidSurfaceMode::Smooth,
+            Self::Voxel => FluidSurfaceMode::Voxel,
+        }
+    }
+}
 
 /// Physical fluid field selectable for slices and volumetric rendering.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default, Serialize, Deserialize, JsonSchema)]
@@ -31,6 +74,10 @@ pub enum FluidFieldSpec {
     TowerResponse,
     /// Signed cell phase contribution `c_i = delta_rho_i * V_i * W_t(x_i)`, `rad` (`RdBu`).
     PhaseContribution,
+    /// Liquid volume fill fraction `alpha in [0, 1]`, `1` (`Viridis`).
+    FillFraction,
+    /// Signed distance level set `phi`, `m` (`RdBu`).
+    LevelSet,
 }
 
 impl FluidFieldSpec {
@@ -40,7 +87,7 @@ impl FluidFieldSpec {
         self.to_core().name()
     }
 
-    /// Parses a field name (`theta`, `speed`, `pressure`, `vorticity`, `density`, `response`, `contribution`).
+    /// Parses a field name (`theta`, `speed`, `pressure`, `vorticity`, `density`, `response`, `contribution`, `fill`, `levelset`).
     #[must_use]
     pub fn parse(word: &str) -> Option<Self> {
         FluidVisField::parse(word).map(Self::from_core)
@@ -57,6 +104,8 @@ impl FluidFieldSpec {
             Self::DensityAnomaly => FluidVisField::DensityAnomaly,
             Self::TowerResponse => FluidVisField::TowerResponse,
             Self::PhaseContribution => FluidVisField::PhaseContribution,
+            Self::FillFraction => FluidVisField::FillFraction,
+            Self::LevelSet => FluidVisField::LevelSet,
         }
     }
 
@@ -71,6 +120,8 @@ impl FluidFieldSpec {
             FluidVisField::DensityAnomaly => Self::DensityAnomaly,
             FluidVisField::TowerResponse => Self::TowerResponse,
             FluidVisField::PhaseContribution => Self::PhaseContribution,
+            FluidVisField::FillFraction => Self::FillFraction,
+            FluidVisField::LevelSet => Self::LevelSet,
         }
     }
 }
@@ -259,19 +310,33 @@ pub struct FluidVisSpec {
     /// Zero-based tower index used when visualising `TowerResponse` or `PhaseContribution`.
     #[serde(default)]
     pub tower: usize,
+    /// Visual rendering mode for fluid slices, volumes, and free surfaces (`Smooth` or `Voxel`).
+    #[serde(default)]
+    pub render_mode: FluidRenderMode,
     /// Axis-aligned 2D slice plane.
     pub slice: FluidSliceOverlaySpec,
     /// 3D Beer–Lambert volumetric rendering (off in `LookSpec::data()`).
     pub volume: FluidVolumeOverlaySpec,
     /// 3D RK4 velocity streamlines.
     pub streamlines: FluidStreamlinesOverlaySpec,
+    /// Whether the 3D free-surface mesh (`Smooth` Surface Nets or `Voxel` faces) is drawn.
+    #[serde(default)]
+    pub free_surface: bool,
+    /// Whether the adaptive `OctreeGrid` debug wireframe overlay is drawn.
+    #[serde(default)]
+    pub octree_grid: bool,
 }
 
 impl FluidVisSpec {
-    /// Returns `true` when any fluid visualisation overlay (slice, volume, or streamlines) is enabled.
+    /// Returns `true` when any fluid visualisation overlay (slice, volume, streamlines,
+    /// free surface, or octree wireframe) is enabled.
     #[must_use]
     pub const fn any_enabled(&self) -> bool {
-        self.slice.enabled || self.volume.enabled || self.streamlines.enabled
+        self.slice.enabled
+            || self.volume.enabled
+            || self.streamlines.enabled
+            || self.free_surface
+            || self.octree_grid
     }
 
     /// Returns `true` when `self` equals [`Self::default`] (used by `skip_serializing_if`).
@@ -348,5 +413,32 @@ mod tests {
         let json_r = serde_json::to_string(&resp_spec).unwrap();
         let parsed_r: FluidVisSpec = serde_json::from_str(&json_r).unwrap();
         assert_eq!(parsed_r, resp_spec);
+
+        // Render mode, free surface, octree grid, and new fields round-trip cleanly.
+        assert_eq!(FluidRenderMode::parse("smooth"), Some(FluidRenderMode::Smooth));
+        assert_eq!(FluidRenderMode::parse("voxel"), Some(FluidRenderMode::Voxel));
+        assert_eq!(FluidFieldSpec::parse("fill"), Some(FluidFieldSpec::FillFraction));
+        assert_eq!(FluidFieldSpec::parse("levelset"), Some(FluidFieldSpec::LevelSet));
+
+        let mut mode_only = def;
+        mode_only.render_mode = FluidRenderMode::Voxel;
+        assert!(!mode_only.any_enabled(), "render_mode alone must not enable fluid rendering");
+        assert!(!mode_only.is_off_default(), "non-default render_mode must serialise");
+
+        let mut oct_spec = def;
+        oct_spec.octree_grid = true;
+        assert!(oct_spec.any_enabled());
+        assert!(!oct_spec.is_off_default());
+
+        let mut surf_spec = mode_only;
+        surf_spec.free_surface = true;
+        surf_spec.octree_grid = true;
+        surf_spec.slice.field = FluidFieldSpec::FillFraction;
+        surf_spec.volume.field = FluidFieldSpec::LevelSet;
+        assert!(surf_spec.any_enabled());
+        let json_s = serde_json::to_string(&surf_spec).unwrap();
+        assert_eq!(serde_json::from_str::<FluidVisSpec>(&json_s).unwrap(), surf_spec);
+        let ron_s = ron::to_string(&surf_spec).unwrap();
+        assert_eq!(ron::from_str::<FluidVisSpec>(&ron_s).unwrap(), surf_spec);
     }
 }

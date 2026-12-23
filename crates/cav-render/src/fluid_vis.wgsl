@@ -11,6 +11,8 @@ const FLAG_VOL_DIVERGING: u32 = 4u;
 const FLAG_MISSING_DS: u32 = 8u;
 const FLAG_IGNORE_DEPTH: u32 = 16u;
 const FLAG_UNIFORM_SLAB: u32 = 32u;
+const FLAG_VOXEL_MODE: u32 = 64u;
+const FLAG_DATA_LOOK: u32 = 128u;
 const MAX_VOL_STEPS: u32 = 256u;
 
 struct FluidVisUniform {
@@ -144,6 +146,9 @@ fn sample_volume(l: vec3<f32>, omit_solid: bool) -> vec2<f32> {
     let cell_m = textureLoad(mask_tex, ci, 0).r;
     if !omit_solid && (cell_m <= 0.0) {
         return vec2<f32>(0.0, 0.0);
+    }
+    if has_flag(FLAG_VOXEL_MODE) {
+        return vec2<f32>(textureLoad(field_tex, ci, 0).r, 1.0);
     }
 
     let f_max = vec3<f32>(max_idx);
@@ -370,4 +375,77 @@ fn fs_fluid_volume(@builtin(position) clip: vec4<f32>) -> @location(0) vec4<f32>
 
     let alpha = clamp(1.0 - transmittance, 0.0, 1.0);
     return vec4<f32>(accum_rgb, alpha);
+}
+
+// ---- 3D free-surface mesh pass (scene render pass) ----------------------------------------
+
+struct SurfaceOut {
+    @builtin(position) clip: vec4<f32>,
+    @location(0) normal: vec3<f32>,
+    @location(1) pos_rel: vec3<f32>,
+};
+
+@vertex
+fn vs_fluid_surface(
+    @location(0) pos: vec3<f32>,
+    @location(1) normal: vec3<f32>,
+) -> SurfaceOut {
+    let pos_rel = fv.origin_rel.xyz + pos;
+    var out: SurfaceOut;
+    out.clip = fv.view_proj * vec4<f32>(pos_rel, 1.0);
+    out.normal = normal;
+    out.pos_rel = pos_rel;
+    return out;
+}
+
+@fragment
+fn fs_fluid_surface(in: SurfaceOut) -> @location(0) vec4<f32> {
+    if has_flag(FLAG_DATA_LOOK) {
+        return vec4<f32>(0.12, 0.48, 0.86, 0.85);
+    }
+    let raw_len = length(in.normal);
+    var n = select(vec3<f32>(0.0, 0.0, 1.0), in.normal / max(raw_len, 1.0e-6), raw_len > 1.0e-6);
+    let v_raw = fv.eye_far.xyz - in.pos_rel;
+    let v_len = length(v_raw);
+    let view_dir = select(vec3<f32>(0.0, 0.0, 1.0), v_raw / max(v_len, 1.0e-6), v_len > 1.0e-6);
+    if dot(n, view_dir) < 0.0 {
+        n = -n;
+    }
+    let ndotv = clamp(dot(n, view_dir), 0.0, 1.0);
+    let fresnel = 0.02 + 0.98 * pow(1.0 - ndotv, 5.0);
+    let light_dir = normalize(vec3<f32>(-0.45, -0.55, 0.70));
+    let ndotl = max(dot(n, light_dir), 0.0);
+    let half_raw = light_dir + view_dir;
+    let half_len = length(half_raw);
+    let half_vec = select(n, half_raw / max(half_len, 1.0e-6), half_len > 1.0e-6);
+    let spec = pow(max(dot(n, half_vec), 0.0), 64.0) * 0.65;
+    let deep_tint = vec3<f32>(0.04, 0.24, 0.42);
+    let sky_tint = vec3<f32>(0.45, 0.68, 0.92);
+    let base = mix(deep_tint, sky_tint, fresnel) * (0.35 + 0.65 * ndotl) + vec3<f32>(spec);
+    let alpha = clamp(0.48 + 0.46 * fresnel, 0.0, 0.95);
+    return vec4<f32>(base, alpha);
+}
+
+// ---- OctreeGrid debug wireframe overlay pass (scene render pass) ---------------------------
+
+struct OctreeWireOut {
+    @builtin(position) clip: vec4<f32>,
+    @location(0) colour: vec4<f32>,
+};
+
+@vertex
+fn vs_octree_wire(
+    @location(0) pos: vec3<f32>,
+    @location(1) colour: vec4<f32>,
+) -> OctreeWireOut {
+    let pos_rel = fv.origin_rel.xyz + pos;
+    var out: OctreeWireOut;
+    out.clip = fv.view_proj * vec4<f32>(pos_rel, 1.0);
+    out.colour = colour;
+    return out;
+}
+
+@fragment
+fn fs_octree_wire(in: OctreeWireOut) -> @location(0) vec4<f32> {
+    return in.colour;
 }

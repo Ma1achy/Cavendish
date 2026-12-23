@@ -36,6 +36,7 @@ mod octree_regrid_continuity_tests;
 mod pressure;
 pub mod response;
 pub mod stamp;
+pub mod surface_mesh;
 #[cfg(test)]
 mod tests;
 pub mod vis;
@@ -74,6 +75,11 @@ pub use response::{
     FluidResponseMap, FluidResponseSpec, TemporalContributionMap, TemporalResponseMap,
 };
 pub use stamp::{BodyShape, StampControl, StampedBody, StampedField, stamp_bodies, stamp_bodies_with_base};
+pub use surface_mesh::{
+    DEFAULT_MAX_OCTREE_WIRE_BOXES, FluidFreeSurfaceData, FluidSurfaceMesh, FluidSurfaceMode,
+    OctreeWireVertex, SurfaceMeshVertex, extract_free_surface_mesh, extract_octree_wireframe_lines,
+    octree_level_colour,
+};
 
 use crate::Vec3;
 use crate::voxel::morton::decode;

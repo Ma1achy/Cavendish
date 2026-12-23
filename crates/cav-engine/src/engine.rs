@@ -336,6 +336,10 @@ pub struct Engine {
     /// Optional fluid grid attached for viewer slices, volumes, and streamlines (`TASK-S8-06`).
     fluid_grid: Option<(u64, EngineFluidGrid)>,
     fluid_rev: u64,
+    /// Optional adaptive `OctreeGrid` attached for the debug wireframe overlay.
+    fluid_octree: Option<(u64, std::sync::Arc<cav_core::fluid::OctreeGrid>)>,
+    /// Optional generic free-surface snapshot attached for 3D surface extraction.
+    fluid_free_surface: Option<(u64, std::sync::Arc<cav_core::fluid::FluidFreeSurfaceData>)>,
     /// Cached per-tower fluid gravitational response maps (`TASK-S8-03`), keyed by `(fluid_rev, spec_rev, tower_index)`.
     fluid_response_cache: std::sync::Mutex<Option<FluidResponseCacheEntry>>,
 }
@@ -451,6 +455,8 @@ impl Engine {
             forward_enabled: true,
             fluid_grid: None,
             fluid_rev: 0,
+            fluid_octree: None,
+            fluid_free_surface: None,
             fluid_response_cache: std::sync::Mutex::new(None),
         }
     }
@@ -477,6 +483,37 @@ impl Engine {
     #[must_use]
     pub fn fluid_grid(&self) -> Option<(u64, &EngineFluidGrid)> {
         self.fluid_grid.as_ref().map(|(rev, g)| (*rev, g))
+    }
+
+    /// Attaches (or clears) an adaptive [`cav_core::fluid::OctreeGrid`] for the debug wireframe
+    /// overlay (purely visual; never affects fluid simulation or gravity reads).
+    pub fn set_fluid_octree(&mut self, grid: Option<std::sync::Arc<cav_core::fluid::OctreeGrid>>) {
+        self.fluid_rev = self.fluid_rev.wrapping_add(1).max(1);
+        self.fluid_octree = grid.map(|g| (self.fluid_rev, g));
+    }
+
+    /// Attached adaptive fluid octree grid and its monotonic revision (`None` when none attached).
+    #[must_use]
+    pub fn fluid_octree(&self) -> Option<(u64, &std::sync::Arc<cav_core::fluid::OctreeGrid>)> {
+        self.fluid_octree.as_ref().map(|(rev, g)| (*rev, g))
+    }
+
+    /// Attaches (or clears) a generic [`cav_core::fluid::FluidFreeSurfaceData`] snapshot for
+    /// `Smooth` / `Voxel` free-surface extraction (purely visual).
+    pub fn set_fluid_free_surface(
+        &mut self,
+        data: Option<std::sync::Arc<cav_core::fluid::FluidFreeSurfaceData>>,
+    ) {
+        self.fluid_rev = self.fluid_rev.wrapping_add(1).max(1);
+        self.fluid_free_surface = data.map(|d| (self.fluid_rev, d));
+    }
+
+    /// Attached free-surface snapshot and its monotonic revision (`None` when none attached).
+    #[must_use]
+    pub fn fluid_free_surface(
+        &self,
+    ) -> Option<(u64, &std::sync::Arc<cav_core::fluid::FluidFreeSurfaceData>)> {
+        self.fluid_free_surface.as_ref().map(|(rev, d)| (*rev, d))
     }
 
     /// Monotonic revision of the scene specification (`spec_rev`, used to key cached fluid response maps).

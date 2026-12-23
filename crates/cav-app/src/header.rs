@@ -627,8 +627,27 @@ fn menu_lazy(
         };
         egui::Popup::menu(opener).open_memory(toggle).close_behavior(behaviour).show(|ui| {
             let rows = build_rows(shell, head.pane);
-            rows_ui(shell, ui, asked, head, &rows, None);
-            foot(shell, ui, asked);
+            if stop == "overlays" && rows.len() > 24 {
+                let split = rows.iter().position(|r| r.heading == Some("Overlay")).unwrap_or(rows.len() / 2);
+                let end_overlay = rows[split + 1..]
+                    .iter()
+                    .position(|r| r.heading.is_some())
+                    .map_or(rows.len(), |off| split + 1 + off);
+                ui.horizontal_top(|ui| {
+                    ui.vertical(|ui| {
+                        rows_ui(shell, ui, asked, head, &rows[..split], None);
+                        rows_ui(shell, ui, asked, head, &rows[end_overlay..], None);
+                    });
+                    ui.separator();
+                    ui.vertical(|ui| {
+                        rows_ui(shell, ui, asked, head, &rows[split..end_overlay], None);
+                        foot(shell, ui, asked);
+                    });
+                });
+            } else {
+                rows_ui(shell, ui, asked, head, &rows, None);
+                foot(shell, ui, asked);
+            }
         });
     }
     if !head.active {
@@ -949,10 +968,11 @@ pub(crate) fn draw(shell: &mut Shell, ui: &egui::Ui, asked: &mut Asked, head: He
     );
 
     if scene {
-        let (view_target, view_yaw, view_pitch, view_distance, view_style, fluid_slice, view_section) = {
+        let (view_target, view_yaw, view_pitch, view_distance, view_style, fluid_spec, view_section) = {
             let v = shell.engine.view(pane);
-            (v.target, v.yaw, v.pitch, v.distance, v.style, v.overlay.fluid.slice, v.section)
+            (v.target, v.yaw, v.pitch, v.distance, v.style, v.overlay.fluid, v.section)
         };
+        let fluid_slice = fluid_spec.slice;
         // The camera menu.
         let at = next(second_w);
         let look = Look { label: (level < 1).then_some(projection), chevron: true, ..Look::default() };
@@ -1111,6 +1131,39 @@ pub(crate) fn draw(shell: &mut Shell, ui: &egui::Ui, asked: &mut Asked, head: He
             enabled: true,
         });
         let foot = |shell: &mut Shell, ui: &mut egui::Ui, asked: &mut Asked| {
+            ui.separator();
+            ui.horizontal(|ui| {
+                use cav_sim::fluid_vis::FluidRenderMode;
+                ui.label(RichText::new("Fluid mode").size(theme::SMALL_PT).color(theme::WEAK));
+                let smooth_sel = fluid_spec.render_mode == FluidRenderMode::Smooth;
+                let smooth_btn = ui.selectable_label(smooth_sel, "Smooth");
+                shell.layout.buttons.push((format!("fluid mode smooth btn {n}"), smooth_btn.rect));
+                if smooth_btn.clicked() && !smooth_sel {
+                    asked.lines.push(format!("fluid mode smooth @{n}"));
+                }
+                let voxel_sel = fluid_spec.render_mode == FluidRenderMode::Voxel;
+                let voxel_btn = ui.selectable_label(voxel_sel, "Voxel");
+                shell.layout.buttons.push((format!("fluid mode voxel btn {n}"), voxel_btn.rect));
+                if voxel_btn.clicked() && !voxel_sel {
+                    asked.lines.push(format!("fluid mode voxel @{n}"));
+                }
+            });
+            ui.horizontal(|ui| {
+                let mut surface_on = fluid_spec.free_surface;
+                let surf_cb = ui.checkbox(&mut surface_on, "Surface");
+                shell.layout.buttons.push((format!("fluid surface toggle {n}"), surf_cb.rect));
+                if surf_cb.changed() {
+                    let word = if surface_on { "on" } else { "off" };
+                    asked.lines.push(format!("fluid surface {word} @{n}"));
+                }
+                let mut octree_on = fluid_spec.octree_grid;
+                let oct_cb = ui.checkbox(&mut octree_on, "Octree Grid");
+                shell.layout.buttons.push((format!("fluid octree toggle {n}"), oct_cb.rect));
+                if oct_cb.changed() {
+                    let word = if octree_on { "on" } else { "off" };
+                    asked.lines.push(format!("fluid octree {word} @{n}"));
+                }
+            });
             // The fluid slice's fractional position, when enabled.
             if fluid_slice.enabled {
                 let mut frac = fluid_slice.fraction;
