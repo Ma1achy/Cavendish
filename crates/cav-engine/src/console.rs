@@ -624,9 +624,15 @@ pub fn describe(command: &Command, active_pane: usize) -> String {
                     let slab = if fluid.volume.uniform_slab { " slab" } else { "" };
                     let tower_clause =
                         if fluid.tower > 0 { format!("tower {} ", fluid.tower + 1) } else { String::new() };
+                    let mode_clause = if fluid.render_mode != cav_sim::FluidRenderMode::Smooth {
+                        format!("mode {} ", fluid.render_mode.name())
+                    } else {
+                        String::new()
+                    };
+                    let surface_clause = if fluid.free_surface { " surface on" } else { "" };
+                    let octree_clause = if fluid.octree_grid { " octree on" } else { "" };
                     format!(
-                        "fluid {tower_clause}mode {} slice {} {} {} {} volume {} {} sigma {} steps {}{} streamlines {} {} {} rake {} {} steps {} dt {} colour {} surface {} octree {}{}",
-                        fluid.render_mode.name(),
+                        "fluid {tower_clause}{mode_clause}slice {} {} {} {} volume {} {} sigma {} steps {}{} streamlines {} {} {} rake {} {} steps {} dt {} colour {}{surface_clause}{octree_clause}{}",
                         on_off(fluid.slice.enabled),
                         axis_word(fluid.slice.axis),
                         fluid.slice.fraction,
@@ -644,8 +650,6 @@ pub fn describe(command: &Command, active_pane: usize) -> String {
                         fluid.streamlines.max_steps,
                         fluid.streamlines.dt,
                         fluid.streamlines.colour_by.name(),
-                        on_off(fluid.free_surface),
-                        on_off(fluid.octree_grid),
                         at(pane),
                     )
                 }
