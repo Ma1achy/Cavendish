@@ -619,5 +619,5 @@ fn cs_aerial_transmittance(@builtin(global_invocation_id) gid: vec3<u32>) {
         let ext = params.rayleigh.xyz * dr + params.mie_extinct.xyz * dm + params.ozone.xyz * doz;
         tau = tau + ext * dt;
     }
-    textureStore(out_aerial_transmittance, vec2<i32>(i32(gid.x), i32(gid.y)), vec4<f32>(exp(-tau), 1.0));
+    textureStore(out_aerial_transmittance, vec2<i32>(i32(gid.x), i32(gid.y)), vec4<f32>(tau / d, 0.0));
 }

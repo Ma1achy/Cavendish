@@ -42,7 +42,7 @@ pub const AERIAL_TRANS_HEIGHT: u32 = 64;
 /// Horizon concentration factor for the split-horizon `dir_z` mapping in `aerial_transmittance`.
 pub const AERIAL_TRANS_K: f32 = 1.0;
 /// Minimum distance (metres) of the logarithmic axis of `aerial_transmittance_lut`.
-pub const AERIAL_TRANS_MIN_D: f32 = 32.0;
+pub const AERIAL_TRANS_MIN_D: f32 = 2.0;
 /// Minimum upper distance bound (metres) of `aerial_transmittance_lut`, covering both world
 /// (`32 km`) and cloud (`45 km`) rays.
 pub const AERIAL_TRANS_MAX_D_FLOOR: f32 = 45_000.0;
@@ -576,7 +576,8 @@ pub struct AerialTransmittanceLut {
 }
 
 impl AerialTransmittanceLut {
-    /// Builds the `128 × 64` transmittance LUT identically to `cs_aerial_transmittance`.
+    /// Builds the `128 × 64` effective extinction (`tau_rgb / d`, `m⁻¹`) LUT identically to
+    /// `cs_aerial_transmittance`.
     #[must_use]
     pub fn build(atm: &Atmosphere, observer_height_m: f32, max_distance_m: f32) -> Self {
         let ap = Aerial::new(atm, [1, 1], observer_height_m, 1.0);
@@ -596,13 +597,14 @@ impl AerialTransmittanceLut {
             for x in 0..AERIAL_TRANS_WIDTH {
                 let u = (x as f32) / ((AERIAL_TRANS_WIDTH - 1) as f32);
                 let d = AERIAL_TRANS_MIN_D * (u * log2_span).exp2();
-                texels.push(ap.transmittance(dir_z, d));
+                let t = ap.transmittance(dir_z, d);
+                texels.push(t.map(|v| -v.max(1.0e-38).ln() / d));
             }
         }
         Self { texels, inv_log2_span: 1.0 / log2_span }
     }
 
-    /// Evaluates the 4-tap bilinear lookup matching `aerial.wgsl::aerial_transmittance`.
+    /// Evaluates the 4-tap bilinear lookup + `exp(-ext_eff * d)` matching `aerial.wgsl::aerial_transmittance`.
     #[must_use]
     pub fn sample(&self, dir_z: f32, distance_m: f32) -> [f32; 3] {
         let d = distance_m.max(0.0);
@@ -620,29 +622,27 @@ impl AerialTransmittanceLut {
 
         let at = |x: u32, y: u32| self.texels[(y * AERIAL_TRANS_WIDTH + x) as usize];
         let d_ratio = d / AERIAL_TRANS_MIN_D;
-        if d_ratio <= 1.0 {
+        let ext_eff: [f32; 3] = if d_ratio <= 1.0 {
             let c0 = at(0, j0);
             let c1 = at(0, j0 + 1);
-            let f = d_ratio.clamp(0.0, 1.0);
-            return std::array::from_fn(|ch| {
-                let t_min = c0[ch] * (1.0 - fy) + c1[ch] * fy;
-                1.0 * (1.0 - f) + t_min * f
-            });
-        }
-        let max_ix = (AERIAL_TRANS_WIDTH - 1) as f32;
-        let px = (d_ratio.log2() * self.inv_log2_span * max_ix).clamp(0.0, max_ix);
-        let i0 = (px.floor() as u32).min(AERIAL_TRANS_WIDTH - 2);
-        let fx = (px - (i0 as f32)).clamp(0.0, 1.0);
+            std::array::from_fn(|ch| c0[ch] * (1.0 - fy) + c1[ch] * fy)
+        } else {
+            let max_ix = (AERIAL_TRANS_WIDTH - 1) as f32;
+            let px = (d_ratio.log2() * self.inv_log2_span * max_ix).clamp(0.0, max_ix);
+            let i0 = (px.floor() as u32).min(AERIAL_TRANS_WIDTH - 2);
+            let fx = (px - (i0 as f32)).clamp(0.0, 1.0);
 
-        let c00 = at(i0, j0);
-        let c10 = at(i0 + 1, j0);
-        let c01 = at(i0, j0 + 1);
-        let c11 = at(i0 + 1, j0 + 1);
-        std::array::from_fn(|ch| {
-            let top = c00[ch] * (1.0 - fx) + c10[ch] * fx;
-            let bot = c01[ch] * (1.0 - fx) + c11[ch] * fx;
-            top * (1.0 - fy) + bot * fy
-        })
+            let c00 = at(i0, j0);
+            let c10 = at(i0 + 1, j0);
+            let c01 = at(i0, j0 + 1);
+            let c11 = at(i0 + 1, j0 + 1);
+            std::array::from_fn(|ch| {
+                let top = c00[ch] * (1.0 - fx) + c10[ch] * fx;
+                let bot = c01[ch] * (1.0 - fx) + c11[ch] * fx;
+                top * (1.0 - fy) + bot * fy
+            })
+        };
+        ext_eff.map(|e| (-e * d).exp())
     }
 }
 
@@ -769,7 +769,7 @@ impl AerialDummy {
                 view_formats: &[],
             },
         );
-        let white: [f32; 4] = [1.0, 1.0, 1.0, 1.0];
+        let zero_tau: [f32; 4] = [0.0, 0.0, 0.0, 0.0];
         gpu.queue.write_texture(
             wgpu::TexelCopyTextureInfo {
                 texture: transmittance_texture.raw(),
@@ -777,7 +777,7 @@ impl AerialDummy {
                 origin: wgpu::Origin3d::ZERO,
                 aspect: wgpu::TextureAspect::All,
             },
-            bytemuck::bytes_of(&white),
+            bytemuck::bytes_of(&zero_tau),
             wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(16), rows_per_image: Some(1) },
             wgpu::Extent3d { width: 1, height: 1, depth_or_array_layers: 1 },
         );
@@ -1352,6 +1352,26 @@ mod tests {
             }
         }
 
+        // Heavy-fog short-distance regression check (gpu_ap5: fog_density = 0.15, d = 2..64 m):
+        let heavy_atm = Atmosphere::clear_50km().with_fog_density(0.15);
+        for h0 in [1.75_f32, 18.0] {
+            let ap_heavy = Aerial::new(&heavy_atm, size, h0, UNIT_WHITE_PER_SR);
+            let lut_heavy = AerialTransmittanceLut::build(&heavy_atm, h0, DEFAULT_AERIAL_MAX_DISTANCE_M);
+            for &dir_z in &[-0.95_f32, -0.25, 0.0, 0.25, 0.95] {
+                for &d in &[2.0_f32, 8.0, 16.0, 64.0] {
+                    let ref_t = ap_heavy.transmittance(dir_z, d);
+                    let lut_t = lut_heavy.sample(dir_z, d);
+                    for ch in 0..3 {
+                        let err = (lut_t[ch] - ref_t[ch]).abs();
+                        assert!(
+                            err <= 1.0e-4,
+                            "fog_density=0.15 h0={h0} dir_z={dir_z} d={d} ch={ch}: lut={lut_t:?} ref={ref_t:?} err={err:.3e}"
+                        );
+                    }
+                }
+            }
+        }
+
         // AP-1 400 m horizon check via the precomputed 128x64 LUT.
         let lut50 = AerialTransmittanceLut::build(
             &Atmosphere::clear_50km(),
@@ -1363,14 +1383,14 @@ mod tests {
             assert!((0.02..=0.04).contains(&e), "AP-1 LUT clear 50km ch {c} at 400m = {e}");
         }
 
-        // Verify aerial_transmittance in aerial.wgsl + clouds_dome_composite.wgsl has 0 exp/sqrt/loops.
+        // Verify aerial_transmittance in aerial.wgsl + clouds_dome_composite.wgsl has <= 1 exp, 0 sqrt, 0 loops.
         let aerial_wgsl = fetch_source();
         let fn_start = aerial_wgsl.find("fn aerial_transmittance(").expect("aerial_transmittance");
         let fn_end = aerial_wgsl[fn_start..].find("fn aerial_bilerp_slice(").expect("next fn");
         let fn_body = &aerial_wgsl[fn_start..fn_start + fn_end];
         assert!(
-            !fn_body.contains("exp(") && !fn_body.contains("sqrt(") && !fn_body.contains("for ("),
-            "aerial_transmittance must have 0 exp, 0 sqrt, 0 loops"
+            fn_body.matches("exp(").count() <= 1 && !fn_body.contains("sqrt(") && !fn_body.contains("for ("),
+            "aerial_transmittance must have <= 1 exp, 0 sqrt, 0 loops"
         );
         let dome_wgsl = include_str!("clouds_dome_composite.wgsl");
         assert!(!dome_wgsl.contains("dc_fast_aerial_transmittance"));

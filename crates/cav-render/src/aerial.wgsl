@@ -50,9 +50,11 @@ fn aerial_is_on() -> bool {
     return aerial.viewport.z >= 0.5;
 }
 
-// Per-channel spherical Beer-Lambert transmittance `T_rgb` looked up via manual 4-tap bilinear
-// `textureLoad` from the precomputed `128 x 64` `Rgba32Float` `aerial_transmittance_lut`
-// (`0 exp`, `0 sqrt`, `0 loop`; core WebGPU `Float { filterable: false }`).
+// Per-channel spherical Beer-Lambert transmittance `exp(-ext_eff * d)` where effective extinction
+// `ext_eff` (`tau_rgb / d`, `m^-1`) is looked up via manual 4-tap bilinear `textureLoad` from the
+// precomputed `128 x 64` `Rgba32Float` `aerial_transmittance_lut` (`1 exp`, `0 sqrt`, `0 loop`;
+// core WebGPU `Float { filterable: false }`). Storing `tau / d` guarantees exact exponential
+// attenuation at short distances (`d < AERIAL_TRANS_MIN_D`) even under heavy fog (`fog_density >= 0.15`).
 fn aerial_transmittance(dir_z: f32, distance_m: f32) -> vec3<f32> {
     if !aerial_is_on() {
         return vec3<f32>(1.0);
@@ -76,24 +78,26 @@ fn aerial_transmittance(dir_z: f32, distance_m: f32) -> vec3<f32> {
     let fy = clamp(py - f32(j_off), 0.0, 1.0);
 
     let d_ratio = d * aerial.extra.z;
+    var ext_eff = vec3<f32>(0.0);
     if d_ratio <= 1.0 {
         let c0 = textureLoad(aerial_transmittance_lut, vec2<i32>(0, i32(j0)), 0).xyz;
         let c1 = textureLoad(aerial_transmittance_lut, vec2<i32>(0, i32(j0 + 1u)), 0).xyz;
-        let t_min = c0 * (1.0 - fy) + c1 * fy;
-        return mix(vec3<f32>(1.0), t_min, clamp(d_ratio, 0.0, 1.0));
-    }
-    let max_ix = f32(AERIAL_TRANS_W - 1u);
-    let px = clamp(log2(d_ratio) * aerial.extra.w * max_ix, 0.0, max_ix);
-    let i0 = min(u32(floor(px)), AERIAL_TRANS_W - 2u);
-    let fx = clamp(px - f32(i0), 0.0, 1.0);
+        ext_eff = c0 * (1.0 - fy) + c1 * fy;
+    } else {
+        let max_ix = f32(AERIAL_TRANS_W - 1u);
+        let px = clamp(log2(d_ratio) * aerial.extra.w * max_ix, 0.0, max_ix);
+        let i0 = min(u32(floor(px)), AERIAL_TRANS_W - 2u);
+        let fx = clamp(px - f32(i0), 0.0, 1.0);
 
-    let c00 = textureLoad(aerial_transmittance_lut, vec2<i32>(i32(i0), i32(j0)), 0).xyz;
-    let c10 = textureLoad(aerial_transmittance_lut, vec2<i32>(i32(i0 + 1u), i32(j0)), 0).xyz;
-    let c01 = textureLoad(aerial_transmittance_lut, vec2<i32>(i32(i0), i32(j0 + 1u)), 0).xyz;
-    let c11 = textureLoad(aerial_transmittance_lut, vec2<i32>(i32(i0 + 1u), i32(j0 + 1u)), 0).xyz;
-    let top = c00 * (1.0 - fx) + c10 * fx;
-    let bot = c01 * (1.0 - fx) + c11 * fx;
-    return top * (1.0 - fy) + bot * fy;
+        let c00 = textureLoad(aerial_transmittance_lut, vec2<i32>(i32(i0), i32(j0)), 0).xyz;
+        let c10 = textureLoad(aerial_transmittance_lut, vec2<i32>(i32(i0 + 1u), i32(j0)), 0).xyz;
+        let c01 = textureLoad(aerial_transmittance_lut, vec2<i32>(i32(i0), i32(j0 + 1u)), 0).xyz;
+        let c11 = textureLoad(aerial_transmittance_lut, vec2<i32>(i32(i0 + 1u), i32(j0 + 1u)), 0).xyz;
+        let top = c00 * (1.0 - fx) + c10 * fx;
+        let bot = c01 * (1.0 - fx) + c11 * fx;
+        ext_eff = top * (1.0 - fy) + bot * fy;
+    }
+    return exp(-ext_eff * d);
 }
 
 fn aerial_bilerp_slice(i0: u32, j0: u32, fx: f32, fy: f32, iz: u32) -> vec3<f32> {

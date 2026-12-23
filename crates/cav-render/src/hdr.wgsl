@@ -51,7 +51,6 @@ struct HdrAutoExposureOut {
 @group(0) @binding(2) var hdr_bloom: texture_2d<f32>;
 @group(0) @binding(3) var<uniform> hdr_post: HdrFinalUniform;
 @group(0) @binding(4) var<storage, read> auto_expo: HdrAutoExposureOut;
-@group(0) @binding(5) var hdr_bloom_samp: sampler;
 
 @vertex
 fn vs_hdr(@builtin(vertex_index) vertex: u32) -> @builtin(position) vec4<f32> {
@@ -204,6 +203,10 @@ fn hdr_bloom_load(x: i32, y: i32, dims: vec2<i32>, clamp_edge: bool) -> vec3<f32
     return max(textureLoad(hdr_bloom, vec2<i32>(tx, ty), 0).rgb, vec3<f32>(0.0));
 }
 
+fn hdr_bloom_load_interior(x: i32, y: i32) -> vec3<f32> {
+    return max(textureLoad(hdr_bloom, vec2<i32>(x, y), 0).rgb, vec3<f32>(0.0));
+}
+
 fn hdr_bilerp2x2(
     c00: vec3<f32>,
     c10: vec3<f32>,
@@ -218,9 +221,10 @@ fn hdr_bilerp2x2(
 }
 
 // Final `3x3` tent upsample (`[1, 2, 1; 2, 4, 2; 1, 2, 1] / 16`) from the half-resolution top
-// bloom level `U_1` (`hdr_bloom`) to full pane resolution in `f32`, using 9 hardware bilinear
-// `textureSampleLevel` taps on the interior (`>= 2` texels inside `U_1`) and 16 `textureLoad`s on
-// the 2-texel border / `ClampToEdge` control, saving a `15.8 MiB` 1080p full-res scratch target.
+// bloom level `U_1` (`hdr_bloom`) to full pane resolution in `f32`, using a branchless
+// `textureLoad` fast path on the interior (`>= 2` texels inside `U_1`) and border-guarded
+// `textureLoad` on the 2-texel margin / `ClampToEdge`, preserving bit-exact `f32` parity and
+// saving a `15.8 MiB` 1080p full-res scratch target.
 fn hdr_bloom_tent_up(coord: vec2<i32>, clamp_edge: bool) -> vec3<f32> {
     let dims = vec2<i32>(textureDimensions(hdr_bloom));
     let half_x = coord.x / 2;
@@ -229,77 +233,63 @@ fn hdr_bloom_tent_up(coord: vec2<i32>, clamp_edge: bool) -> vec3<f32> {
     let odd_y = (coord.y - half_y * 2) != 0;
     let bx = half_x - select(2, 1, odd_x);
     let by = half_y - select(2, 1, odd_y);
-    let interior = (bx >= 0) && (by >= 0) && ((bx + 3) < dims.x) && ((by + 3) < dims.y) && !clamp_edge;
+    let fx = select(0.75, 0.25, odd_x);
+    let fy = select(0.75, 0.25, odd_y);
 
-    var s00: vec3<f32>;
-    var sn0: vec3<f32>;
-    var sp0: vec3<f32>;
-    var s0n: vec3<f32>;
-    var s0p: vec3<f32>;
-    var snn: vec3<f32>;
-    var spn: vec3<f32>;
-    var snp: vec3<f32>;
-    var spp: vec3<f32>;
+    let w00 = (1.0 - fx) * (1.0 - fy);
+    let w10 = fx * (1.0 - fy);
+    let w01 = (1.0 - fx) * fy;
+    let w11 = fx * fy;
+
+    let interior = (bx >= 0) && (by >= 0) && ((bx + 3) < dims.x) && ((by + 3) < dims.y) && !clamp_edge;
+    var p00: vec3<f32>; var p10: vec3<f32>; var p20: vec3<f32>; var p30: vec3<f32>;
+    var p01: vec3<f32>; var p11: vec3<f32>; var p21: vec3<f32>; var p31: vec3<f32>;
+    var p02: vec3<f32>; var p12: vec3<f32>; var p22: vec3<f32>; var p32: vec3<f32>;
+    var p03: vec3<f32>; var p13: vec3<f32>; var p23: vec3<f32>; var p33: vec3<f32>;
 
     if interior {
-        let inv_dims = vec2<f32>(1.0) / vec2<f32>(dims);
-        let u_c = (f32(coord.x) + 0.5) * 0.5;
-        let v_c = (f32(coord.y) + 0.5) * 0.5;
-        let um = (u_c - 1.0) * inv_dims.x;
-        let u0 = u_c * inv_dims.x;
-        let up = (u_c + 1.0) * inv_dims.x;
-        let vm = (v_c - 1.0) * inv_dims.y;
-        let v0 = v_c * inv_dims.y;
-        let vp = (v_c + 1.0) * inv_dims.y;
+        p00 = hdr_bloom_load_interior(bx + 0, by + 0); p10 = hdr_bloom_load_interior(bx + 1, by + 0);
+        p20 = hdr_bloom_load_interior(bx + 2, by + 0); p30 = hdr_bloom_load_interior(bx + 3, by + 0);
 
-        s00 = max(textureSampleLevel(hdr_bloom, hdr_bloom_samp, vec2<f32>(u0, v0), 0.0).rgb, vec3<f32>(0.0));
-        sn0 = max(textureSampleLevel(hdr_bloom, hdr_bloom_samp, vec2<f32>(um, v0), 0.0).rgb, vec3<f32>(0.0));
-        sp0 = max(textureSampleLevel(hdr_bloom, hdr_bloom_samp, vec2<f32>(up, v0), 0.0).rgb, vec3<f32>(0.0));
-        s0n = max(textureSampleLevel(hdr_bloom, hdr_bloom_samp, vec2<f32>(u0, vm), 0.0).rgb, vec3<f32>(0.0));
-        s0p = max(textureSampleLevel(hdr_bloom, hdr_bloom_samp, vec2<f32>(u0, vp), 0.0).rgb, vec3<f32>(0.0));
-        snn = max(textureSampleLevel(hdr_bloom, hdr_bloom_samp, vec2<f32>(um, vm), 0.0).rgb, vec3<f32>(0.0));
-        spn = max(textureSampleLevel(hdr_bloom, hdr_bloom_samp, vec2<f32>(up, vm), 0.0).rgb, vec3<f32>(0.0));
-        snp = max(textureSampleLevel(hdr_bloom, hdr_bloom_samp, vec2<f32>(um, vp), 0.0).rgb, vec3<f32>(0.0));
-        spp = max(textureSampleLevel(hdr_bloom, hdr_bloom_samp, vec2<f32>(up, vp), 0.0).rgb, vec3<f32>(0.0));
+        p01 = hdr_bloom_load_interior(bx + 0, by + 1); p11 = hdr_bloom_load_interior(bx + 1, by + 1);
+        p21 = hdr_bloom_load_interior(bx + 2, by + 1); p31 = hdr_bloom_load_interior(bx + 3, by + 1);
+
+        p02 = hdr_bloom_load_interior(bx + 0, by + 2); p12 = hdr_bloom_load_interior(bx + 1, by + 2);
+        p22 = hdr_bloom_load_interior(bx + 2, by + 2); p32 = hdr_bloom_load_interior(bx + 3, by + 2);
+
+        p03 = hdr_bloom_load_interior(bx + 0, by + 3); p13 = hdr_bloom_load_interior(bx + 1, by + 3);
+        p23 = hdr_bloom_load_interior(bx + 2, by + 3); p33 = hdr_bloom_load_interior(bx + 3, by + 3);
     } else {
-        let fx = select(0.75, 0.25, odd_x);
-        let fy = select(0.75, 0.25, odd_y);
+        p00 = hdr_bloom_load(bx + 0, by + 0, dims, clamp_edge);
+        p10 = hdr_bloom_load(bx + 1, by + 0, dims, clamp_edge);
+        p20 = hdr_bloom_load(bx + 2, by + 0, dims, clamp_edge);
+        p30 = hdr_bloom_load(bx + 3, by + 0, dims, clamp_edge);
 
-        let w00 = (1.0 - fx) * (1.0 - fy);
-        let w10 = fx * (1.0 - fy);
-        let w01 = (1.0 - fx) * fy;
-        let w11 = fx * fy;
+        p01 = hdr_bloom_load(bx + 0, by + 1, dims, clamp_edge);
+        p11 = hdr_bloom_load(bx + 1, by + 1, dims, clamp_edge);
+        p21 = hdr_bloom_load(bx + 2, by + 1, dims, clamp_edge);
+        p31 = hdr_bloom_load(bx + 3, by + 1, dims, clamp_edge);
 
-        let p00 = hdr_bloom_load(bx + 0, by + 0, dims, clamp_edge);
-        let p10 = hdr_bloom_load(bx + 1, by + 0, dims, clamp_edge);
-        let p20 = hdr_bloom_load(bx + 2, by + 0, dims, clamp_edge);
-        let p30 = hdr_bloom_load(bx + 3, by + 0, dims, clamp_edge);
+        p02 = hdr_bloom_load(bx + 0, by + 2, dims, clamp_edge);
+        p12 = hdr_bloom_load(bx + 1, by + 2, dims, clamp_edge);
+        p22 = hdr_bloom_load(bx + 2, by + 2, dims, clamp_edge);
+        p32 = hdr_bloom_load(bx + 3, by + 2, dims, clamp_edge);
 
-        let p01 = hdr_bloom_load(bx + 0, by + 1, dims, clamp_edge);
-        let p11 = hdr_bloom_load(bx + 1, by + 1, dims, clamp_edge);
-        let p21 = hdr_bloom_load(bx + 2, by + 1, dims, clamp_edge);
-        let p31 = hdr_bloom_load(bx + 3, by + 1, dims, clamp_edge);
-
-        let p02 = hdr_bloom_load(bx + 0, by + 2, dims, clamp_edge);
-        let p12 = hdr_bloom_load(bx + 1, by + 2, dims, clamp_edge);
-        let p22 = hdr_bloom_load(bx + 2, by + 2, dims, clamp_edge);
-        let p32 = hdr_bloom_load(bx + 3, by + 2, dims, clamp_edge);
-
-        let p03 = hdr_bloom_load(bx + 0, by + 3, dims, clamp_edge);
-        let p13 = hdr_bloom_load(bx + 1, by + 3, dims, clamp_edge);
-        let p23 = hdr_bloom_load(bx + 2, by + 3, dims, clamp_edge);
-        let p33 = hdr_bloom_load(bx + 3, by + 3, dims, clamp_edge);
-
-        s00 = hdr_bilerp2x2(p11, p21, p12, p22, w00, w10, w01, w11);
-        sn0 = hdr_bilerp2x2(p01, p11, p02, p12, w00, w10, w01, w11);
-        sp0 = hdr_bilerp2x2(p21, p31, p22, p32, w00, w10, w01, w11);
-        s0n = hdr_bilerp2x2(p10, p20, p11, p21, w00, w10, w01, w11);
-        s0p = hdr_bilerp2x2(p12, p22, p13, p23, w00, w10, w01, w11);
-        snn = hdr_bilerp2x2(p00, p10, p01, p11, w00, w10, w01, w11);
-        spn = hdr_bilerp2x2(p20, p30, p21, p31, w00, w10, w01, w11);
-        snp = hdr_bilerp2x2(p02, p12, p03, p13, w00, w10, w01, w11);
-        spp = hdr_bilerp2x2(p22, p32, p23, p33, w00, w10, w01, w11);
+        p03 = hdr_bloom_load(bx + 0, by + 3, dims, clamp_edge);
+        p13 = hdr_bloom_load(bx + 1, by + 3, dims, clamp_edge);
+        p23 = hdr_bloom_load(bx + 2, by + 3, dims, clamp_edge);
+        p33 = hdr_bloom_load(bx + 3, by + 3, dims, clamp_edge);
     }
+
+    let s00 = hdr_bilerp2x2(p11, p21, p12, p22, w00, w10, w01, w11);
+    let sn0 = hdr_bilerp2x2(p01, p11, p02, p12, w00, w10, w01, w11);
+    let sp0 = hdr_bilerp2x2(p21, p31, p22, p32, w00, w10, w01, w11);
+    let s0n = hdr_bilerp2x2(p10, p20, p11, p21, w00, w10, w01, w11);
+    let s0p = hdr_bilerp2x2(p12, p22, p13, p23, w00, w10, w01, w11);
+    let snn = hdr_bilerp2x2(p00, p10, p01, p11, w00, w10, w01, w11);
+    let spn = hdr_bilerp2x2(p20, p30, p21, p31, w00, w10, w01, w11);
+    let snp = hdr_bilerp2x2(p02, p12, p03, p13, w00, w10, w01, w11);
+    let spp = hdr_bilerp2x2(p22, p32, p23, p33, w00, w10, w01, w11);
 
     return (s00 * 4.0 + (sn0 + sp0 + s0n + s0p) * 2.0 + (snn + spn + snp + spp)) * (1.0 / 16.0);
 }
