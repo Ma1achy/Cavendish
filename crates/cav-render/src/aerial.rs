@@ -1376,14 +1376,14 @@ mod tests {
         assert!(!dome_wgsl.contains("dc_fast_aerial_transmittance"));
         assert!(!dome_wgsl.contains("exp(") && !dome_wgsl.contains("log("));
 
-        // Verify inverseSqrt rewrite of (1 + g^2 - 2 g mu)^(3/2) matches base * sqrt(base).
+        // Verify inverseSqrt rewrite `(inv_b * inv_b * inv_b)` matches `1 / (base * sqrt(base))`.
         for g in [0.0_f32, 0.35, 0.76, 0.85] {
             for mu in [-1.0_f32, -0.5, 0.0, 0.7, 1.0] {
                 let base = (1.0 + g * g - 2.0 * g * mu).max(1.0e-5);
-                let ref_denom = base * base.sqrt();
-                let inv_s = 1.0 / base.sqrt();
-                let fast_denom = (base * base) * inv_s;
-                assert!((fast_denom - ref_denom).abs() <= 1.0e-5);
+                let ref_inv_pow = 1.0 / (base * base.sqrt());
+                let inv_b = 1.0 / base.sqrt();
+                let fast_inv_pow = inv_b * inv_b * inv_b;
+                assert!((fast_inv_pow - ref_inv_pow).abs() <= 1.0e-4 * ref_inv_pow.max(1.0));
             }
         }
     }

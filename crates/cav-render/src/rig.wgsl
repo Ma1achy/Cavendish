@@ -410,7 +410,7 @@ fn rig_sway_displace(pos_rel: vec3<f32>, sway_byte: u32, eye: vec3<f32>, root_z_
 @vertex
 fn vs_rig(@builtin(vertex_index) vertex_index: u32, @builtin(instance_index) instance_index: u32) -> RigOut {
     let quad_idx = instance_index * 64u + (vertex_index / 4u);
-    let total_quads = bitcast<u32>(rig_wind.look.w);
+    let total_quads = bitcast<u32>(rig_wind.look.w) & 0x007FFFFFu;
     if quad_idx >= total_quads {
         var out: RigOut;
         out.clip = vec4<f32>(2.0, 2.0, 0.5, 1.0);

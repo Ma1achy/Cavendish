@@ -17,11 +17,11 @@
 //!      exceeds `1e-3`;
 //!    - switching scattering off (`rayleigh = 0`, `mie_s = 0`) yields identically `0.0` RGB
 //!      in-scatter on the GPU and differs from the clear-sky twin by `> 1e-3`.
-//! 2. **A7, GPU memory ledger and timestamp cost:** all four `rgba32float` textures
-//!    (`TOTAL_LUT_BYTES = 1 122 816 B`) and the uniform buffer (`176 B`) are accounted in
+//! 2. **A7, GPU memory ledger and timestamp cost:** all five `rgba32float` textures
+//!    (`TOTAL_LUT_BYTES = 1 253 888 B`) and the uniform buffer (`208 B`) are accounted in
 //!    [`Gpu::memory`], temporary read-back buffers drop back to `0` live bytes, `PR-M3`
 //!    cross-check passes, 8 rebuild cycles leave GPU live bytes and counts bit-identical, and the
-//!    median GPU pass time of the four compute dispatches (`gpu.atmosphere.*`) is measured with
+//!    median GPU pass time of the compute dispatches (`gpu.atmosphere.*`) is measured with
 //!    [`GpuTimer`] and reported against Hillaire 2020's `0.3 ms` GTX 1080 figure.
 
 use std::time::Duration;
@@ -158,7 +158,7 @@ fn gpu_atmosphere_lut_rebuild_cost_and_memory_ledger() {
         }
     }
     assert_eq!(ledger_c8.gpu_kind(GpuMemoryKind::Other).live_bytes, TOTAL_LUT_BYTES);
-    assert_eq!(ledger_c8.gpu_kind(GpuMemoryKind::Other).live_count, 4);
+    assert_eq!(ledger_c8.gpu_kind(GpuMemoryKind::Other).live_count, 5);
     assert_eq!(ledger_c8.gpu_kind(GpuMemoryKind::Globals).live_bytes, size_of::<AtmosphereUniform>() as u64);
     assert_eq!(
         ledger_c3.gpu_live_bytes(),

@@ -2341,7 +2341,8 @@ impl RigGpu {
                 view.ao_strength,
                 if view.emitter_light { 1.0 } else { 0.0 },
                 view.pre_exposure,
-                f32::from_bits(total_quads),
+                // Pack into `[1.0, 2.0)` normal `f32` bits so subnormal FTZ cannot zero `look.w`.
+                f32::from_bits(0x3F80_0000 | (total_quads & 0x007F_FFFF)),
             ],
         };
         if bufs.last_wind != Some(rig_wind) {
