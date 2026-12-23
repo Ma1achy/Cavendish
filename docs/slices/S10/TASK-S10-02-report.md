@@ -54,3 +54,33 @@ Let $\Omega = \mathbf{x}_0 + [0, n_x h) \times [0, n_y h) \times [0, n_z h)$ be 
 | WG4 | `plic_liquid_centroid_offset` & smooth rising/falling tank level | `plic_liquid_centroid_offset` recovers clipped polyhedron volume to `<= 1e-13` across all 8 octants (axis-aligned and tilted planes), shifts toward `-normal` as `alpha: 1 -> 0`, and returns `Vec3::ZERO` for `alpha <= 0` or `alpha >= 1`. Rising/falling tank across 3 cell layers (`h = 0.1 m`, `20` sub-cell levels) matches exact analytic slab `forward::Source` through `Reader::phase` to `<= 2e-3` relative with smooth `dPhi/dz_surf` (`max jump < 1%`) and convergence order `p >= 1.8`. | **`MonopoleOnlyControl`** exhibits discontinuous `dPhi/dz_surf` jump `>= 1%` across cell boundaries; **`BoussinesqOnlyControl`** and **`IgnoreFillFractionControl`** fail the slab phase match (`> 10%` error). |
 | WG5 | Standing-wave sloshing through exact `Tower` interferometer phase | Standing wave (`k = pi / L_x`, `eta = A cos(kx) cos(omega t)`) conserves total water mass to `<= 1e-12` relative, satisfies centred-tower odd symmetry to `<= 1e-12`, recovers offset-tower oscillation frequency within `<= 1%` of `sqrt(g k tanh(k H))`, and matches peak phase amplitude within `<= 3%` of the linear-wave integral. | **`BoussinesqOnlyControl`** (`> 90%` amplitude error), **`IgnoreFillFractionControl`** (staircase distortion / amplitude error `> 10%`), and depth-halved control (`> 5%` frequency shift). |
 | WG6 | `WaterResponseWeights` parity & validation suite integration (`cav_validate::case!`) | `WaterResponseWeights::dot_clsvof` and `contribute_clsvof` satisfy exact `sum_c c_i == total_phase_rad` and match `Reader::phase` on bulk / cell-aligned / submerged-body grids to `<= 1e-12` relative (and fractional-fill PLIC dipole vs `WaterGravitySource` to `< 1e-3`, outperforming `MonopoleOnlyControl`). Validation case `"fluid.water_full_density_gravity"` registers and passes `WG1`–`WG5` gates and all paired failing controls in `< 10 s` debug runtime. | All paired failing controls (`OmitDisplacedWaterControl`, `IgnoreFillFractionControl`, `IgnoreSolidVolFracControl`, `BoussinesqOnlyControl`, `MonopoleOnlyControl`, `BodyDensityPlus10PctControl`) fail their respective gates. |
+
+
+## 2. Measured Results
+
+### Implementation summary
+- **`crates/cav-core/src/fluid/free_surface.rs`:**
+  - Updated `ClsvofGrid::liquid_mass_kg` and `ClsvofGrid::cell_masses_kg` to multiply by `self.mask.vol_frac[c]` (`1 - phi_solid`) rather than binary `if self.mask.solid[c] == 0`.
+  - Added stack-only `plic_liquid_centroid_offset` (`[Vec3; 12]`, zero heap allocation) using exact convex-polyhedron clipping of `[0, 1]^3` against `n · x <= s_unit` and divergence-theorem tetrahedra shifted to the cut plane, returning `Vec3::ZERO` immediately for bulk cells (`alpha <= 0.0 || alpha >= 1.0`).
+- **`crates/cav-core/src/fluid/water_gravity.rs` (re-exported from `crates/cav-core/src/fluid/mod.rs`):**
+  - Implemented `WaterEos` (`Constant`, `Linear`, `Tanaka2001` CIPM-2001, `Custom`), `WaterGravityControl`, `WaterGravityParams`, `WaterResponseWeights` (with centred finite-difference `delta = 1e-3 * h` gradients `grad_mass_weights_rad_kg_m` and zero-allocation single-pass `dot_clsvof` / `dot_cell_masses_with_centroids`), `fill_water_cell_masses_into`, factored `fill_submerged_body_water_anomaly_into`, `WaterGravitySource`, and `MovingBallInWaterSource`.
+- **`crates/cav-core/src/fluid/water_gravity_tests.rs`:**
+  - Implemented `wg1`–`wg6` and `cav_validate::case!` `validation_water_full_density_gravity` (`"fluid.water_full_density_gravity"`), verified zero `unsafe` and zero `wasm32` conditional compilation.
+
+### Measured results (`cav-core::fluid::water_gravity_tests`, 7 tests passed in `2.738 s`)
+
+| Gate | Measured value | Criterion | Control / Parity | Status |
+|---|---|---|---|---|
+| WG1 (`wg1_full_density_mass_vol_frac_and_water_eos`, `0.011 s`) | `cut_mass_err = 2.300e-16`, `two_phase_err = 0.000e0` | `<= 1e-12` cut-cell, `<= 1e-13` two-phase, `Tanaka2001` peak & `20 °C` | `IgnoreSolidVolFracControl = 8.129e-2` (`> 1%`), `IgnoreFillFractionControl = 1.000e0` (`> 10%`) | PASS |
+| WG2 (`wg2_neutrally_buoyant_submerged_body_exact_cancellation`, `0.258 s`) | Path 1 `worst = 0.000e0`; Path 2 (`16^3`) `worst = 5.750e-5`, order `4.93` | Path 1 `<= 1e-12`; Path 2 `< 1e-3` (`16^3`), `p >= 1.8` | `OmitDisplacedWaterControl > 0.99`, `BodyDensityPlus10PctControl = 0.1000` (`> 0.08`) | PASS |
+| WG3 (`wg3_archimedes_density_sweep_and_closed_tank_surface_rise`, `0.067 s`) | `sweep_err = 1.414e-16`, `mass_cons = 2.624e-15`, `dz_err = 4.141e-16`, `three_term_err = 2.696e-16` | `<= 1e-12` sweep/mass/grid 3-term, `<= 1%` `Delta z`, `< 1e-3` analytic | `OmitDisplacedWaterControl` & `BoussinesqOnlyControl` fail (`> 10%`) | PASS |
+| WG4 (`wg4_plic_centroid_exactness_and_smooth_tank_level`, `0.105 s`) | `vol_err = 4.441e-16`, `max_slab_err = 1.005e-4`, `max_plic_jump = 1.442e-3`, order `2.99` | `<= 1e-13` volume, `<= 2e-3` slab, `< 1%` jump, `p >= 1.8` | `MonopoleOnlyControl` `mono_jump = 1.666e-2` (`>= 1%`), `BoussinesqOnlyControl` & `IgnoreFillFractionControl` fail (`> 10%`) | PASS |
+| WG5 (`wg5_standing_wave_sloshing_through_tower_phase`, `0.895 s`) | `mass_err = 1.692e-15`, `odd_sym_err = 8.031e-16`, `freq_err = 0.0032` (`0.32%`), `amp_err = 0.0057` (`0.57%`) | `<= 1e-12` mass/odd symmetry, `<= 1%` freq, `<= 3%` amp | `BoussinesqOnlyControl > 90%`, `IgnoreFillFractionControl > 10%`, depth-halved shift `0.2091` (`20.91% > 5%`) | PASS |
+| WG6 (`wg6_water_response_weights_parity_and_controls`, `0.049 s`) | `aligned_err = 3.537e-16`, `sum_ci_err = 0.000e0`, `frac_dipole_vs_source = 1.242e-4` | `<= 1e-12` bulk/aligned/sum `c_i`, `< 1e-3` PLIC dipole vs `WaterGravitySource` | `MonopoleOnlyControl` `> 10x` worse on fractional surface | PASS |
+| Validation (`validation_water_full_density_gravity`, `1.340 s`) | `"fluid.water_full_density_gravity"` passed (`<= 1e-11` tolerance) | All `WG1`–`WG6` gates & failing controls in `< 10 s` | All 6 `WaterGravityControl` arms verified failing | PASS |
+
+### Verification ledger (via `cargo-s25.ps1`)
+- **Formatting:** `cargo fmt --check` — passed (exit `0`).
+- **Clippy:** `cargo clippy -p cav-core --all-targets -- -D warnings` — passed (exit `0`).
+- **Quick fluid suite (`cargo nextest run -p cav-core -E 'test(fluid::) and not test(slow_) and not test(gpu_)'`):** `68 passed; 0 failed` (`545` skipped) in `33.633 s`, including all 5 `TASK-S10-01` `free_surface_tests` and all 7 `TASK-S10-02` `water_gravity_tests` (`2.738 s`).
+- **Test floor (`xtask/floors.txt`):** bumped `quick 2573` -> `quick 2580` (`+7` quick tests).

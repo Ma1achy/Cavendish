@@ -25,6 +25,8 @@
 //! - Goal-oriented adaptive refinement by tower response (`TASK-S9-03`, [`octree_refine`]).
 //! - Coupled Level-Set and Volume-of-Fluid (`CLSVOF`) free-surface liquid solver (`TASK-S10-01`,
 //!   [`free_surface`]).
+//! - Full-density water gravity read, EOS, PLIC-dipole response weights, and Archimedes
+//!   displaced-volume cancellation (`TASK-S10-02`, [`water_gravity`]).
 
 pub mod cavity;
 pub mod free_surface;
@@ -44,6 +46,9 @@ pub mod stamp;
 #[cfg(test)]
 mod tests;
 pub mod vis;
+pub mod water_gravity;
+#[cfg(test)]
+mod water_gravity_tests;
 
 use std::fmt;
 
@@ -54,7 +59,7 @@ pub use cavity::{
 };
 pub use free_surface::{
     ClsvofGrid, FreeSurfaceControl, FreeSurfaceParams, FreeSurfaceStepReport, MassLedger, PlicPlane,
-    plic_alpha_from_volume, plic_subbox_volume, plic_volume_unit,
+    plic_alpha_from_volume, plic_liquid_centroid_offset, plic_subbox_volume, plic_volume_unit,
 };
 pub use gravity::{
     ArchimedesSphereOracle, FluidGravityGrid, FluidGravitySample, MovingBallGridSource,
@@ -83,6 +88,10 @@ pub use response::{
     FluidResponseMap, FluidResponseSpec, TemporalContributionMap, TemporalResponseMap,
 };
 pub use stamp::{BodyShape, StampControl, StampedBody, StampedField, stamp_bodies, stamp_bodies_with_base};
+pub use water_gravity::{
+    MovingBallInWaterSource, WaterEos, WaterGravityControl, WaterGravityParams, WaterGravitySource,
+    WaterResponseWeights, fill_submerged_body_water_anomaly_into, fill_water_cell_masses_into,
+};
 
 use crate::Vec3;
 use crate::voxel::morton::decode;
