@@ -44,3 +44,42 @@ Let $\Omega = \mathbf{x}_0 + [0, n_x h) \times [0, n_y h) \times [0, n_z h)$ be 
 | FS3 | Derived signed-distance level set Eikonal accuracy & smooth-vs-voxel surface parity | On both a tilted plane and a sphere of radius `R`, `phi_ls` recovers the zero-level-set sub-cell interface position within `<= 0.05 * h` (and matches PLIC polygon surface position within `<= 0.05 * h`) and satisfies `| ||grad phi_ls|| - 1 | <= 0.1` in the narrow band. | — |
 | FS4 | Dynamic dam-break / sloshing physics & exact mass conservation | Under gravity (`rho_w = 1000 kg/m^3`, `g = 9.81 m/s^2`) over `>= 40` steps: surge front advances monotonically (consistent with Martin & Moyce scaling), potential energy converts to kinetic energy (`KE > 0`, `PE < PE_0`), `MassLedger` `|remainder_kg| / initial_kg <= 1e-13` (and `|current_kg - initial_kg| / initial_kg <= 1e-13` under `<= 1e-11` divergence), and liquid interior divergence `max |div u| <= 1e-11 1/s`. | **`PureLevelSetControl`** loses mass `> 1e-2` relative; **`ClipVofControl`** breaks `MassLedger` (`|remainder_kg| / initial_kg > 1e-3`). |
 | FS5 | Validation suite integration (`cav_validate::case!`) | `"fluid.free_surface_clsvof_water"` registers and passes `FS1`–`FS4` gates and paired failing controls in `< 5 s` debug runtime. | Paired controls (`PureLevelSetControl`, `ClipVofControl`, `FullPressureControl`) fail their respective gates. |
+
+## 2. Implementation
+
+### Implementation summary
+- **Authoritative PLIC VOF mass state (`crates/cav-core/src/fluid/free_surface.rs`, re-exported from `crates/cav-core/src/fluid/mod.rs`):**
+  - Implemented exact Scardovelli–Zaleski (2000) cuboid-plane forward (`plic_volume_unit`), exact piecewise analytical inverse (`plic_alpha_from_volume` with guarded Newton polish), and affine sub-box flux volume (`plic_subbox_volume`).
+  - Implemented 27-point Parker–Youngs + 3D ELVIRA height-function + tangent-space Gauss–Newton (LVIRA) normal reconstruction on mixed cells (`0 < fill < 1`), preserving exact tilted-plane normals and 90° natural wall angles.
+  - Implemented conservative 3-sweep operator-split advection (`Weymouth & Yue 2010`, eqs. 19–20) with fixed step indicator `c_tilde = (fill > 0.5)`, 6-step rotating sweep permutations, strict directional Courant guard (`< 0.5`), conservative neighbour redistribution in place of silent clipping, and explicit `MassLedger` tracking (`initial_kg`, `redistributed_kg`, `divergence_account_kg`, `current_kg`, `remainder_kg`).
+- **Derived signed-distance level set (`phi_ls`):**
+  - Seeded mixed cells directly from exact PLIC planes (`-(alpha - 0.5) * S_1 * h`), sharp `f=1/0` cell-aligned faces (`+-0.5 * h`), and immediate `3x3x3` neighbours via exact Euclidean distance to clipped PLIC polygon segments (`plic_polygon_distance`), followed by 8-octant Godunov Fast Sweeping (`fast_sweep_eikonal`), central-difference `level_set_grad_norm`, and `smooth_interface_crossings` extraction.
+- **Hydrostatic-subtracted ghost-fluid pressure projection (`Gibou et al. 2002`):**
+  - Decomposed pressure into `p = p_ref(z) + p'` (`p_ref(z) = rho_water * gravity * (z_ref - z)`), enforcing `p'_Gamma = rho_water * gravity * (z_Gamma - z_ref)` at sub-cell interface fraction `theta = max(theta_min, |phi_L| / (|phi_L| + |phi_A|))` with symmetric SPD diagonal scaling `1 / theta` solved by Jacobi-PCG to `<= 1e-12`, plus narrow-band air velocity extrapolation and `FreeSurfaceControl::{None, ClipVofControl, PureLevelSetControl, FullPressureControl}` paired controls.
+- **Verification suite (`crates/cav-core/src/fluid/free_surface_tests.rs`):**
+  - Implemented `fs1`–`fs4` and `cav_validate::case!` `validation_free_surface_clsvof_water` (`"fluid.free_surface_clsvof_water"`), verified zero `unsafe` and zero `wasm32` conditional compilation.
+
+## 3. Verification Results
+
+### Measured results (`cav-core::fluid::free_surface_tests`, 5 tests passed in `1.62 s`)
+- **FS1 (`fs1_plic_geometry_roundtrip_and_conservative_weymouth_yue_advection`):**
+  - Scardovelli–Zaleski PLIC volume-offset round-trip across octants, axis-aligned, 2D, and corner-case normals: `plic_rt = 3.331e-16` (`<= 1e-13`).
+  - 40-step 3D divergence-free vortex shear/rotation: `rel_mass = 2.073e-16` (`<= 1e-13`), `rel_rem = 2.068e-16` (`<= 1e-14`), `fill in [0, 1]`, tilted-plane normal reconstruction error `<= 1e-11`.
+  - Paired failing controls: `PureLevelSetControl` `pure_ls_err = 8.439e-1` (`> 1e-2`); `ClipVofControl` `clip_rem = 7.554e-2` (`> 1e-3`).
+- **FS2 (`fs2_still_water_hydrostatic_rest_aligned_and_fractional`):**
+  - 30-step still-water rest (`rho_w = 1000 kg/m^3`, `g = 9.81 m/s^2`) across `z_surf in {3.0h, 3.37h, 3.73h}`: `max_u = 3.267e-15 m/s` (`<= 1e-12`), `max_div = 3.267e-14 1/s` (`<= 1e-12`), `mass_err = 1.688e-15` (`<= 1e-13`), `phi_drift = 1.110e-16 m` (`<= 1e-12`).
+  - Paired failing control `FullPressureControl` on `z_surf = 3.37h`: `full_p_ctrl_u = 9.810e-2 m/s` (`> 1e-4`).
+- **FS3 (`fs3_derived_level_set_eikonal_and_smooth_vs_voxel_parity`):**
+  - Tilted plane: `plane_pos = 0.0034h` (`<= 0.05h`), `plane_grad = 0.0701` (`<= 0.1`).
+  - Sphere (`R = 6.0h`): `sphere_pos = 0.0321h` (`<= 0.05h`), `sphere_grad = 0.0854` (`<= 0.1`), `smooth`-vs-PLIC zero-distance parity `<= 1e-14 * h`.
+- **FS4 (`fs4_dynamic_dam_break_physics_and_mass_conservation`):**
+  - 48-step gravity dam-break (`24 x 2 x 16`, `h = 0.05 m`): monotonic surge front advance `front_adv = 5.61h` (`> 3.0h`), `KE = 1.244e1 J` (`> 0`), `dPE = 1.327e1 J` (`PE < PE_0`), `rel_mass = 3.553e-16` (`<= 1e-13`), `rel_rem = 3.987e-17` (`<= 1e-13`), `max_div = 9.920e-13 1/s` (`<= 1e-11`).
+  - Paired failing controls: `PureLevelSetControl` and `ClipVofControl` both fail with `min_ctrl_err = 1.653e-2` (`> 1e-2` / `> 1e-3`).
+- **FS5 (`validation_free_surface_clsvof_water` / `"fluid.free_surface_clsvof_water"`):**
+  - Passed (`FS1`–`FS4` gates and paired failing controls verified).
+
+### Verification ledger (via `cargo-s25.ps1`)
+- **Formatting:** `cargo fmt --check` — passed (exit `0`).
+- **Clippy:** `cargo clippy -p cav-core --tests -- -D warnings` — passed (exit `0`).
+- **CLSVOF tests (`cargo test -p cav-core --lib fluid::free_surface -- --nocapture`):** `5 passed; 0 failed` in `1.62 s`.
+- **`cav-core` fluid quick suite (`cargo test -p cav-core --lib fluid -- --skip slow_ --skip gpu_`):** `61 passed; 0 failed; 0 ignored` (`534` filtered out) in `27.14 s`.
