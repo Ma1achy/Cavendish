@@ -561,3 +561,32 @@ fn interactive_probe_starts_at_probe_cells_and_solid_only_keeps_probe_pace() {
     cap.observe(&Measured { rays: 2_048, steps: 10_240, clipped: 0, cells: 4, ms: 0.25 });
     assert!(cap.cells_allowed(64) >= PROBE_CELLS);
 }
+
+#[test]
+fn occ_patch_shader_validates_in_core_web_and_shadow_windows_tracks_touched_boxes() {
+    let module =
+        naga::front::wgsl::parse_str(crate::light_volume::OCC_PATCH_WGSL).expect("parse OCC_PATCH_WGSL");
+    naga::valid::Validator::new(naga::valid::ValidationFlags::all(), naga::valid::Capabilities::empty())
+        .validate(&module)
+        .expect("OCC_PATCH_WGSL must validate in WebGPU core");
+
+    let mut win = ShadowWindows::with_levels([0, 1, 2]);
+    let box0 = Box3 { lo: [-16, -16, -16], hi: [16, 16, 16] };
+    win.sync_box_with(0, box0, |_, _| {});
+    // Initial sync requires full scan; after clean, 1-block X scroll tracks only entering box.
+    assert!(win.touched_boxes(0).is_none());
+    win.clean(0);
+
+    let box1 = Box3 { lo: [-15, -16, -16], hi: [17, 16, 16] };
+    assert!(win.sync_box_with(0, box1, |_, _| {}));
+    let touched = win.touched_boxes(0).expect("incremental scroll must preserve touched_boxes");
+    assert_eq!(touched.len(), 1);
+    assert_eq!(touched[0], Box3 { lo: [16, -16, -16], hi: [17, 16, 16] });
+
+    // Scoped box mutation appends without forcing full scan; clean resets.
+    let edit_box = Box3 { lo: [0, 0, 0], hi: [4, 4, 4] };
+    win.grid_mut_dirty_box(0, edit_box).set([1, 1, 1], true);
+    assert_eq!(win.touched_boxes(0).expect("still scoped").len(), 2);
+    win.clean(0);
+    assert_eq!(win.touched_boxes(0).expect("clean empty").len(), 0);
+}
