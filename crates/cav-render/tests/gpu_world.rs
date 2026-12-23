@@ -2372,16 +2372,17 @@ fn gpu_wl_o1_cluster_compaction_cuts_vs_quad_vertices() {
 
     let ci_bytes = gpu.read_buffer(world.compact_indirect_buffer().expect("compact_indirect")).unwrap();
     let ci_words: &[u32] = bytemuck::cast_slice(&ci_bytes);
-    let vs_quad_verts = ci_words[0];
+    let vs_quad_verts = ci_words[1] * 256;
     let n_chunk_clusters = ci_words[19];
-    let vs_surf_verts = ci_words[8];
+    let vs_surf_verts = ci_words[10];
     let n_surf_clusters = ci_words[21];
     let frustum_vis_slots = ci_words[24];
     assert!(vs_quad_verts > 0 && vs_surf_verts > 0, "expected both QuadArena and SurfaceArena clusters");
+    assert_eq!(ci_words[0], 384, "WL-O1: indexed 64-quad cluster draw must pull 384 indices per cluster");
     assert_eq!(
         vs_quad_verts,
-        384 * n_chunk_clusters,
-        "WL-O1: vs_quad verts must equal 384 * visible_quad_clusters"
+        256 * n_chunk_clusters,
+        "WL-O1: vs_quad verts must equal 256 * visible_quad_clusters"
     );
     assert_eq!(
         vs_surf_verts,

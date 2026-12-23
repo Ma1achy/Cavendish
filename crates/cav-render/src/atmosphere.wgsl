@@ -31,6 +31,13 @@ const AP_SIDE: u32 = 32u;
 const AP_SUBSTEPS: u32 = 2u;
 const AP_MIN_DIST: f32 = 1.0;
 
+const AERIAL_TRANS_W: u32 = 128u;
+const AERIAL_TRANS_H: u32 = 64u;
+const AERIAL_TRANS_STEPS: u32 = 4u;
+const AERIAL_TRANS_K: f32 = 1.0;
+const AERIAL_TRANS_MIN_D: f32 = 32.0;
+const AERIAL_TRANS_MAX_D_FLOOR: f32 = 45000.0;
+
 struct AtmosphereUniform {
     // [ground_r, top_r, h_atm, h_max]
     radii: vec4<f32>,
@@ -74,6 +81,9 @@ struct AtmosphereUniform {
 @group(1) @binding(4) var tex_ms: texture_2d<f32>;
 @group(1) @binding(5) var out_sky_view: texture_storage_2d<rgba32float, write>;
 @group(1) @binding(6) var out_aerial: texture_storage_3d<rgba32float, write>;
+
+// Stage 5: 128 x 64 aerial transmittance LUT T_rgb(log_d, dir_z).
+@group(1) @binding(7) var out_aerial_transmittance: texture_storage_2d<rgba32float, write>;
 
 struct MediumSample {
     sr: vec3<f32>,
@@ -566,4 +576,48 @@ fn cs_aerial(@builtin(global_invocation_id) gid: vec3<u32>) {
         let mean_t = (t_prefix.x + t_prefix.y + t_prefix.z) / 3.0;
         textureStore(out_aerial, vec3<i32>(i32(gid.x), i32(gid.y), i32(iz)), vec4<f32>(inscatter, mean_t));
     }
+}
+
+// ===============================================================================================
+// Pass 5: 128 x 64 Aerial Transmittance LUT T_rgb(log_d, dir_z)
+// ===============================================================================================
+
+@compute @workgroup_size(8, 8, 1)
+fn cs_aerial_transmittance(@builtin(global_invocation_id) gid: vec3<u32>) {
+    if gid.x >= AERIAL_TRANS_W || gid.y >= AERIAL_TRANS_H {
+        return;
+    }
+    let ground_r = params.radii.x;
+    let h_atm = params.radii.z;
+    let h0 = clamp(params.sun_obs.w, 0.5, h_atm - 0.5);
+    let r = ground_r + h0;
+    let dg0 = h0 * (2.0 * ground_r + h0);
+
+    let half_h = AERIAL_TRANS_H / 2u;
+    let half_max = f32(half_h - 1u);
+    var dir_z = 0.0;
+    if gid.y < half_h {
+        let s = 1.0 - f32(gid.y) / half_max;
+        dir_z = -(s * AERIAL_TRANS_K) / (1.0 + AERIAL_TRANS_K - s);
+    } else {
+        let s = f32(gid.y - half_h) / half_max;
+        dir_z = (s * AERIAL_TRANS_K) / (1.0 + AERIAL_TRANS_K - s);
+    }
+
+    let max_d = max(params.cam_forward.w, AERIAL_TRANS_MAX_D_FLOOR);
+    let u = f32(gid.x) / f32(AERIAL_TRANS_W - 1u);
+    let d = AERIAL_TRANS_MIN_D * exp2(u * log2(max_d / AERIAL_TRANS_MIN_D));
+    let dt = d / f32(AERIAL_TRANS_STEPS);
+    var tau = vec3<f32>(0.0);
+    for (var s: u32 = 0u; s < AERIAL_TRANS_STEPS; s = s + 1u) {
+        let t = (f32(s) + 0.5) * dt;
+        let dg = max(0.0, dg0 + t * (2.0 * r * dir_z + t));
+        let h = dg / (sqrt(ground_r * ground_r + dg) + ground_r);
+        let dr = exp(-h * params.rayleigh.w);
+        let dm = exp(-h * params.mie_scatter.w);
+        let doz = max(0.0, 1.0 - abs(h - params.ozone.w) * params.ground.w);
+        let ext = params.rayleigh.xyz * dr + params.mie_extinct.xyz * dm + params.ozone.xyz * doz;
+        tau = tau + ext * dt;
+    }
+    textureStore(out_aerial_transmittance, vec2<i32>(i32(gid.x), i32(gid.y)), vec4<f32>(exp(-tau), 1.0));
 }

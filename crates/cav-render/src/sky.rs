@@ -2076,6 +2076,7 @@ impl SkyGpu {
                     aerial_layout,
                     &aerial_uniform,
                     atmo_gpu.aerial_perspective_view(),
+                    atmo_gpu.aerial_transmittance_view(),
                 );
                 self.atmosphere_state = Some(SkyAtmosphereState {
                     gpu: atmo_gpu,
@@ -2114,7 +2115,7 @@ impl SkyGpu {
                 );
                 atmo.last_key = Some(key);
                 atmo.last_aerial_cam = Some(cam_key);
-                compute_passes = 4;
+                compute_passes = 5;
                 bytes_uploaded += size_of::<crate::atmosphere::AtmosphereUniform>() as u64;
             } else if frame.want_aerial && atmo.last_aerial_cam != Some(cam_key) {
                 atmo.gpu.rebuild_aerial_only_timed_with_lights(

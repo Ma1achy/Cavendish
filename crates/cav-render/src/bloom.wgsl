@@ -3,14 +3,17 @@
 //
 // Entry points:
 //   1. `vs_bloom`: fullscreen clip-space triangle (`ndc_z = 0.0`).
-//   2. `fs_bloom_down`: 13-tap energy-conserving Jimenez downsample (`36` `textureLoad`s forming the
-//      13 overlapping `2x2` bilinear taps at exact `2.0`-texel stride, with zero outside the pane so
-//      border emitters never gain energy and core WebGPU needs no border-colour sampler feature).
-//   3. `fs_bloom_up`: 9-tap `3x3` tent (`[1, 2, 1; 2, 4, 2; 1, 2, 1] / 16`) upsample (`16`
-//      `textureLoad`s forming the 9 overlapping `2x2` bilinear taps at exact `0.5`-texel stride,
-//      zero outside), combined with `a_k * M_k` in `f32` inside the fragment shader and pre-rounded
-//      to IEEE-754 binary16 round-to-nearest-even (`bloom_f16_rne3`) before writing to `Rgba16Float`
-//      with `blend: None` (eliminating hardware ROP round-toward-zero truncation bias on D3D12/Vulkan).
+//   2. `fs_bloom_down`: 13-tap energy-conserving Jimenez downsample. On the >99% strictly interior
+//      region (with zero threshold and non-clamp addressing), uses 13 hardware bilinear
+//      `textureSampleLevel` taps at exact `0.5`-texel centers; on the 2-texel border (and
+//      `ClampToEdge` / `HardThreshold1` test controls), falls back to 36 `textureLoad`s with zero
+//      outside the pane so border emitters never gain energy.
+//   3. `fs_bloom_up`: 9-tap `3x3` tent (`[1, 2, 1; 2, 4, 2; 1, 2, 1] / 16`) upsample (9 hardware
+//      bilinear `textureSampleLevel` taps at exact `{0.25, 0.75}` subtexel weights on the interior;
+//      16 `textureLoad`s on the 2-texel border / `ClampToEdge`), combined with `a_k * M_k` in `f32`
+//      inside the fragment shader and pre-rounded to IEEE-754 binary16 round-to-nearest-even
+//      (`bloom_f16_rne3`) before writing to `Rgba16Float` with `blend: None` (eliminating hardware
+//      ROP round-toward-zero truncation bias on D3D12/Vulkan).
 
 struct BloomPassUniform {
     // x: `src_scale` (`1.0` in `fs_bloom_down`; `a_{L-1}` on coarsest `fs_bloom_up`, `1.0` after),
@@ -29,6 +32,7 @@ struct BloomPassUniform {
 @group(0) @binding(0) var bloom_src: texture_2d<f32>;
 @group(0) @binding(1) var<uniform> bloom_pass: BloomPassUniform;
 @group(0) @binding(2) var bloom_curr: texture_2d<f32>;
+@group(0) @binding(3) var bloom_samp: sampler;
 
 @vertex
 fn vs_bloom(@builtin(vertex_index) vertex: u32) -> @builtin(position) vec4<f32> {
@@ -100,62 +104,108 @@ fn fs_bloom_down(@builtin(position) clip: vec4<f32>) -> @location(0) vec4<f32> {
     // read from the `6 x 6` source block `[2 * coord - 2 ..= 2 * coord + 3]`.
     let bx = coord.x * 2 - 2;
     let by = coord.y * 2 - 2;
+    let interior =
+        (bx >= 0) && (by >= 0) && ((bx + 5) < dims.x) && ((by + 5) < dims.y) && !clamp_edge && (thr == 0.0);
 
-    let p00 = bloom_load(bx + 0, by + 0, dims, clamp_edge, thr);
-    let p10 = bloom_load(bx + 1, by + 0, dims, clamp_edge, thr);
-    let p20 = bloom_load(bx + 2, by + 0, dims, clamp_edge, thr);
-    let p30 = bloom_load(bx + 3, by + 0, dims, clamp_edge, thr);
-    let p40 = bloom_load(bx + 4, by + 0, dims, clamp_edge, thr);
-    let p50 = bloom_load(bx + 5, by + 0, dims, clamp_edge, thr);
+    var a: vec3<f32>;
+    var b: vec3<f32>;
+    var c: vec3<f32>;
+    var d: vec3<f32>;
+    var e: vec3<f32>;
+    var f: vec3<f32>;
+    var g: vec3<f32>;
+    var hh: vec3<f32>;
+    var i: vec3<f32>;
+    var j: vec3<f32>;
+    var k: vec3<f32>;
+    var l: vec3<f32>;
+    var m: vec3<f32>;
 
-    let p01 = bloom_load(bx + 0, by + 1, dims, clamp_edge, thr);
-    let p11 = bloom_load(bx + 1, by + 1, dims, clamp_edge, thr);
-    let p21 = bloom_load(bx + 2, by + 1, dims, clamp_edge, thr);
-    let p31 = bloom_load(bx + 3, by + 1, dims, clamp_edge, thr);
-    let p41 = bloom_load(bx + 4, by + 1, dims, clamp_edge, thr);
-    let p51 = bloom_load(bx + 5, by + 1, dims, clamp_edge, thr);
+    if interior {
+        let inv_dims = vec2<f32>(1.0) / vec2<f32>(dims);
+        let fx0 = f32(bx) + 1.0;
+        let fy0 = f32(by) + 1.0;
+        let u0 = fx0 * inv_dims.x;
+        let u1 = (fx0 + 1.0) * inv_dims.x;
+        let u2 = (fx0 + 2.0) * inv_dims.x;
+        let u3 = (fx0 + 3.0) * inv_dims.x;
+        let u4 = (fx0 + 4.0) * inv_dims.x;
+        let v0 = fy0 * inv_dims.y;
+        let v1 = (fy0 + 1.0) * inv_dims.y;
+        let v2 = (fy0 + 2.0) * inv_dims.y;
+        let v3 = (fy0 + 3.0) * inv_dims.y;
+        let v4 = (fy0 + 4.0) * inv_dims.y;
 
-    let p02 = bloom_load(bx + 0, by + 2, dims, clamp_edge, thr);
-    let p12 = bloom_load(bx + 1, by + 2, dims, clamp_edge, thr);
-    let p22 = bloom_load(bx + 2, by + 2, dims, clamp_edge, thr);
-    let p32 = bloom_load(bx + 3, by + 2, dims, clamp_edge, thr);
-    let p42 = bloom_load(bx + 4, by + 2, dims, clamp_edge, thr);
-    let p52 = bloom_load(bx + 5, by + 2, dims, clamp_edge, thr);
+        a  = max(textureSampleLevel(bloom_src, bloom_samp, vec2<f32>(u0, v0), 0.0).rgb, vec3<f32>(0.0));
+        b  = max(textureSampleLevel(bloom_src, bloom_samp, vec2<f32>(u2, v0), 0.0).rgb, vec3<f32>(0.0));
+        c  = max(textureSampleLevel(bloom_src, bloom_samp, vec2<f32>(u4, v0), 0.0).rgb, vec3<f32>(0.0));
+        d  = max(textureSampleLevel(bloom_src, bloom_samp, vec2<f32>(u0, v2), 0.0).rgb, vec3<f32>(0.0));
+        e  = max(textureSampleLevel(bloom_src, bloom_samp, vec2<f32>(u2, v2), 0.0).rgb, vec3<f32>(0.0));
+        f  = max(textureSampleLevel(bloom_src, bloom_samp, vec2<f32>(u4, v2), 0.0).rgb, vec3<f32>(0.0));
+        g  = max(textureSampleLevel(bloom_src, bloom_samp, vec2<f32>(u0, v4), 0.0).rgb, vec3<f32>(0.0));
+        hh = max(textureSampleLevel(bloom_src, bloom_samp, vec2<f32>(u2, v4), 0.0).rgb, vec3<f32>(0.0));
+        i  = max(textureSampleLevel(bloom_src, bloom_samp, vec2<f32>(u4, v4), 0.0).rgb, vec3<f32>(0.0));
+        j  = max(textureSampleLevel(bloom_src, bloom_samp, vec2<f32>(u1, v1), 0.0).rgb, vec3<f32>(0.0));
+        k  = max(textureSampleLevel(bloom_src, bloom_samp, vec2<f32>(u3, v1), 0.0).rgb, vec3<f32>(0.0));
+        l  = max(textureSampleLevel(bloom_src, bloom_samp, vec2<f32>(u1, v3), 0.0).rgb, vec3<f32>(0.0));
+        m  = max(textureSampleLevel(bloom_src, bloom_samp, vec2<f32>(u3, v3), 0.0).rgb, vec3<f32>(0.0));
+    } else {
+        let p00 = bloom_load(bx + 0, by + 0, dims, clamp_edge, thr);
+        let p10 = bloom_load(bx + 1, by + 0, dims, clamp_edge, thr);
+        let p20 = bloom_load(bx + 2, by + 0, dims, clamp_edge, thr);
+        let p30 = bloom_load(bx + 3, by + 0, dims, clamp_edge, thr);
+        let p40 = bloom_load(bx + 4, by + 0, dims, clamp_edge, thr);
+        let p50 = bloom_load(bx + 5, by + 0, dims, clamp_edge, thr);
 
-    let p03 = bloom_load(bx + 0, by + 3, dims, clamp_edge, thr);
-    let p13 = bloom_load(bx + 1, by + 3, dims, clamp_edge, thr);
-    let p23 = bloom_load(bx + 2, by + 3, dims, clamp_edge, thr);
-    let p33 = bloom_load(bx + 3, by + 3, dims, clamp_edge, thr);
-    let p43 = bloom_load(bx + 4, by + 3, dims, clamp_edge, thr);
-    let p53 = bloom_load(bx + 5, by + 3, dims, clamp_edge, thr);
+        let p01 = bloom_load(bx + 0, by + 1, dims, clamp_edge, thr);
+        let p11 = bloom_load(bx + 1, by + 1, dims, clamp_edge, thr);
+        let p21 = bloom_load(bx + 2, by + 1, dims, clamp_edge, thr);
+        let p31 = bloom_load(bx + 3, by + 1, dims, clamp_edge, thr);
+        let p41 = bloom_load(bx + 4, by + 1, dims, clamp_edge, thr);
+        let p51 = bloom_load(bx + 5, by + 1, dims, clamp_edge, thr);
 
-    let p04 = bloom_load(bx + 0, by + 4, dims, clamp_edge, thr);
-    let p14 = bloom_load(bx + 1, by + 4, dims, clamp_edge, thr);
-    let p24 = bloom_load(bx + 2, by + 4, dims, clamp_edge, thr);
-    let p34 = bloom_load(bx + 3, by + 4, dims, clamp_edge, thr);
-    let p44 = bloom_load(bx + 4, by + 4, dims, clamp_edge, thr);
-    let p54 = bloom_load(bx + 5, by + 4, dims, clamp_edge, thr);
+        let p02 = bloom_load(bx + 0, by + 2, dims, clamp_edge, thr);
+        let p12 = bloom_load(bx + 1, by + 2, dims, clamp_edge, thr);
+        let p22 = bloom_load(bx + 2, by + 2, dims, clamp_edge, thr);
+        let p32 = bloom_load(bx + 3, by + 2, dims, clamp_edge, thr);
+        let p42 = bloom_load(bx + 4, by + 2, dims, clamp_edge, thr);
+        let p52 = bloom_load(bx + 5, by + 2, dims, clamp_edge, thr);
 
-    let p05 = bloom_load(bx + 0, by + 5, dims, clamp_edge, thr);
-    let p15 = bloom_load(bx + 1, by + 5, dims, clamp_edge, thr);
-    let p25 = bloom_load(bx + 2, by + 5, dims, clamp_edge, thr);
-    let p35 = bloom_load(bx + 3, by + 5, dims, clamp_edge, thr);
-    let p45 = bloom_load(bx + 4, by + 5, dims, clamp_edge, thr);
-    let p55 = bloom_load(bx + 5, by + 5, dims, clamp_edge, thr);
+        let p03 = bloom_load(bx + 0, by + 3, dims, clamp_edge, thr);
+        let p13 = bloom_load(bx + 1, by + 3, dims, clamp_edge, thr);
+        let p23 = bloom_load(bx + 2, by + 3, dims, clamp_edge, thr);
+        let p33 = bloom_load(bx + 3, by + 3, dims, clamp_edge, thr);
+        let p43 = bloom_load(bx + 4, by + 3, dims, clamp_edge, thr);
+        let p53 = bloom_load(bx + 5, by + 3, dims, clamp_edge, thr);
 
-    let a = box2x2(p00, p10, p01, p11);
-    let b = box2x2(p20, p30, p21, p31);
-    let c = box2x2(p40, p50, p41, p51);
-    let d = box2x2(p02, p12, p03, p13);
-    let e = box2x2(p22, p32, p23, p33);
-    let f = box2x2(p42, p52, p43, p53);
-    let g = box2x2(p04, p14, p05, p15);
-    let hh = box2x2(p24, p34, p25, p35);
-    let i = box2x2(p44, p54, p45, p55);
-    let j = box2x2(p11, p21, p12, p22);
-    let k = box2x2(p31, p41, p32, p42);
-    let l = box2x2(p13, p23, p14, p24);
-    let m = box2x2(p33, p43, p34, p44);
+        let p04 = bloom_load(bx + 0, by + 4, dims, clamp_edge, thr);
+        let p14 = bloom_load(bx + 1, by + 4, dims, clamp_edge, thr);
+        let p24 = bloom_load(bx + 2, by + 4, dims, clamp_edge, thr);
+        let p34 = bloom_load(bx + 3, by + 4, dims, clamp_edge, thr);
+        let p44 = bloom_load(bx + 4, by + 4, dims, clamp_edge, thr);
+        let p54 = bloom_load(bx + 5, by + 4, dims, clamp_edge, thr);
+
+        let p05 = bloom_load(bx + 0, by + 5, dims, clamp_edge, thr);
+        let p15 = bloom_load(bx + 1, by + 5, dims, clamp_edge, thr);
+        let p25 = bloom_load(bx + 2, by + 5, dims, clamp_edge, thr);
+        let p35 = bloom_load(bx + 3, by + 5, dims, clamp_edge, thr);
+        let p45 = bloom_load(bx + 4, by + 5, dims, clamp_edge, thr);
+        let p55 = bloom_load(bx + 5, by + 5, dims, clamp_edge, thr);
+
+        a  = box2x2(p00, p10, p01, p11);
+        b  = box2x2(p20, p30, p21, p31);
+        c  = box2x2(p40, p50, p41, p51);
+        d  = box2x2(p02, p12, p03, p13);
+        e  = box2x2(p22, p32, p23, p33);
+        f  = box2x2(p42, p52, p43, p53);
+        g  = box2x2(p04, p14, p05, p15);
+        hh = box2x2(p24, p34, p25, p35);
+        i  = box2x2(p44, p54, p45, p55);
+        j  = box2x2(p11, p21, p12, p22);
+        k  = box2x2(p31, p41, p32, p42);
+        l  = box2x2(p13, p23, p14, p24);
+        m  = box2x2(p33, p43, p34, p44);
+    }
 
     if use_karis {
         // Paired failing control (`BloomControl::KarisFirstLevel`): `1 / (1 + luma)` suppresses
@@ -207,43 +257,77 @@ fn fs_bloom_up(@builtin(position) clip: vec4<f32>) -> @location(0) vec4<f32> {
     let odd_y = (coord.y - half_y * 2) != 0;
     let bx = half_x - select(2, 1, odd_x);
     let by = half_y - select(2, 1, odd_y);
-    let fx = select(0.75, 0.25, odd_x);
-    let fy = select(0.75, 0.25, odd_y);
+    let interior = (bx >= 0) && (by >= 0) && ((bx + 3) < dims.x) && ((by + 3) < dims.y) && !clamp_edge;
 
-    let w00 = (1.0 - fx) * (1.0 - fy);
-    let w10 = fx * (1.0 - fy);
-    let w01 = (1.0 - fx) * fy;
-    let w11 = fx * fy;
+    var s00: vec3<f32>;
+    var sn0: vec3<f32>;
+    var sp0: vec3<f32>;
+    var s0n: vec3<f32>;
+    var s0p: vec3<f32>;
+    var snn: vec3<f32>;
+    var spn: vec3<f32>;
+    var snp: vec3<f32>;
+    var spp: vec3<f32>;
 
-    let p00 = bloom_load(bx + 0, by + 0, dims, clamp_edge, 0.0);
-    let p10 = bloom_load(bx + 1, by + 0, dims, clamp_edge, 0.0);
-    let p20 = bloom_load(bx + 2, by + 0, dims, clamp_edge, 0.0);
-    let p30 = bloom_load(bx + 3, by + 0, dims, clamp_edge, 0.0);
+    if interior {
+        let inv_dims = vec2<f32>(1.0) / vec2<f32>(dims);
+        let u_c = (f32(coord.x) + 0.5) * 0.5;
+        let v_c = (f32(coord.y) + 0.5) * 0.5;
+        let um = (u_c - 1.0) * inv_dims.x;
+        let u0 = u_c * inv_dims.x;
+        let up = (u_c + 1.0) * inv_dims.x;
+        let vm = (v_c - 1.0) * inv_dims.y;
+        let v0 = v_c * inv_dims.y;
+        let vp = (v_c + 1.0) * inv_dims.y;
 
-    let p01 = bloom_load(bx + 0, by + 1, dims, clamp_edge, 0.0);
-    let p11 = bloom_load(bx + 1, by + 1, dims, clamp_edge, 0.0);
-    let p21 = bloom_load(bx + 2, by + 1, dims, clamp_edge, 0.0);
-    let p31 = bloom_load(bx + 3, by + 1, dims, clamp_edge, 0.0);
+        s00 = max(textureSampleLevel(bloom_src, bloom_samp, vec2<f32>(u0, v0), 0.0).rgb, vec3<f32>(0.0));
+        sn0 = max(textureSampleLevel(bloom_src, bloom_samp, vec2<f32>(um, v0), 0.0).rgb, vec3<f32>(0.0));
+        sp0 = max(textureSampleLevel(bloom_src, bloom_samp, vec2<f32>(up, v0), 0.0).rgb, vec3<f32>(0.0));
+        s0n = max(textureSampleLevel(bloom_src, bloom_samp, vec2<f32>(u0, vm), 0.0).rgb, vec3<f32>(0.0));
+        s0p = max(textureSampleLevel(bloom_src, bloom_samp, vec2<f32>(u0, vp), 0.0).rgb, vec3<f32>(0.0));
+        snn = max(textureSampleLevel(bloom_src, bloom_samp, vec2<f32>(um, vm), 0.0).rgb, vec3<f32>(0.0));
+        spn = max(textureSampleLevel(bloom_src, bloom_samp, vec2<f32>(up, vm), 0.0).rgb, vec3<f32>(0.0));
+        snp = max(textureSampleLevel(bloom_src, bloom_samp, vec2<f32>(um, vp), 0.0).rgb, vec3<f32>(0.0));
+        spp = max(textureSampleLevel(bloom_src, bloom_samp, vec2<f32>(up, vp), 0.0).rgb, vec3<f32>(0.0));
+    } else {
+        let fx = select(0.75, 0.25, odd_x);
+        let fy = select(0.75, 0.25, odd_y);
 
-    let p02 = bloom_load(bx + 0, by + 2, dims, clamp_edge, 0.0);
-    let p12 = bloom_load(bx + 1, by + 2, dims, clamp_edge, 0.0);
-    let p22 = bloom_load(bx + 2, by + 2, dims, clamp_edge, 0.0);
-    let p32 = bloom_load(bx + 3, by + 2, dims, clamp_edge, 0.0);
+        let w00 = (1.0 - fx) * (1.0 - fy);
+        let w10 = fx * (1.0 - fy);
+        let w01 = (1.0 - fx) * fy;
+        let w11 = fx * fy;
 
-    let p03 = bloom_load(bx + 0, by + 3, dims, clamp_edge, 0.0);
-    let p13 = bloom_load(bx + 1, by + 3, dims, clamp_edge, 0.0);
-    let p23 = bloom_load(bx + 2, by + 3, dims, clamp_edge, 0.0);
-    let p33 = bloom_load(bx + 3, by + 3, dims, clamp_edge, 0.0);
+        let p00 = bloom_load(bx + 0, by + 0, dims, clamp_edge, 0.0);
+        let p10 = bloom_load(bx + 1, by + 0, dims, clamp_edge, 0.0);
+        let p20 = bloom_load(bx + 2, by + 0, dims, clamp_edge, 0.0);
+        let p30 = bloom_load(bx + 3, by + 0, dims, clamp_edge, 0.0);
 
-    let s00 = bilerp2x2(p11, p21, p12, p22, w00, w10, w01, w11);
-    let sn0 = bilerp2x2(p01, p11, p02, p12, w00, w10, w01, w11);
-    let sp0 = bilerp2x2(p21, p31, p22, p32, w00, w10, w01, w11);
-    let s0n = bilerp2x2(p10, p20, p11, p21, w00, w10, w01, w11);
-    let s0p = bilerp2x2(p12, p22, p13, p23, w00, w10, w01, w11);
-    let snn = bilerp2x2(p00, p10, p01, p11, w00, w10, w01, w11);
-    let spn = bilerp2x2(p20, p30, p21, p31, w00, w10, w01, w11);
-    let snp = bilerp2x2(p02, p12, p03, p13, w00, w10, w01, w11);
-    let spp = bilerp2x2(p22, p32, p23, p33, w00, w10, w01, w11);
+        let p01 = bloom_load(bx + 0, by + 1, dims, clamp_edge, 0.0);
+        let p11 = bloom_load(bx + 1, by + 1, dims, clamp_edge, 0.0);
+        let p21 = bloom_load(bx + 2, by + 1, dims, clamp_edge, 0.0);
+        let p31 = bloom_load(bx + 3, by + 1, dims, clamp_edge, 0.0);
+
+        let p02 = bloom_load(bx + 0, by + 2, dims, clamp_edge, 0.0);
+        let p12 = bloom_load(bx + 1, by + 2, dims, clamp_edge, 0.0);
+        let p22 = bloom_load(bx + 2, by + 2, dims, clamp_edge, 0.0);
+        let p32 = bloom_load(bx + 3, by + 2, dims, clamp_edge, 0.0);
+
+        let p03 = bloom_load(bx + 0, by + 3, dims, clamp_edge, 0.0);
+        let p13 = bloom_load(bx + 1, by + 3, dims, clamp_edge, 0.0);
+        let p23 = bloom_load(bx + 2, by + 3, dims, clamp_edge, 0.0);
+        let p33 = bloom_load(bx + 3, by + 3, dims, clamp_edge, 0.0);
+
+        s00 = bilerp2x2(p11, p21, p12, p22, w00, w10, w01, w11);
+        sn0 = bilerp2x2(p01, p11, p02, p12, w00, w10, w01, w11);
+        sp0 = bilerp2x2(p21, p31, p22, p32, w00, w10, w01, w11);
+        s0n = bilerp2x2(p10, p20, p11, p21, w00, w10, w01, w11);
+        s0p = bilerp2x2(p12, p22, p13, p23, w00, w10, w01, w11);
+        snn = bilerp2x2(p00, p10, p01, p11, w00, w10, w01, w11);
+        spn = bilerp2x2(p20, p30, p21, p31, w00, w10, w01, w11);
+        snp = bilerp2x2(p02, p12, p03, p13, w00, w10, w01, w11);
+        spp = bilerp2x2(p22, p32, p23, p33, w00, w10, w01, w11);
+    }
 
     let tent = (s00 * 4.0 + (sn0 + sp0 + s0n + s0p) * 2.0 + (snn + spn + snp + spp)) * (1.0 / 16.0);
     var combined = tent * bloom_pass.params.x;

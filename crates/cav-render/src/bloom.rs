@@ -1877,6 +1877,7 @@ struct BloomUniformCache {
 pub struct BloomPipelines {
     down_layout: wgpu::BindGroupLayout,
     up_layout: wgpu::BindGroupLayout,
+    sampler: wgpu::Sampler,
     binom5_h_pipeline: wgpu::RenderPipeline,
     binom5_v_pipeline: wgpu::RenderPipeline,
     down_pipeline: wgpu::RenderPipeline,
@@ -1899,11 +1900,11 @@ impl BloomPipelines {
             label: Some("bloom"),
             source: wgpu::ShaderSource::Wgsl(BLOOM_WGSL.into()),
         });
-        let tex_entry = |binding: u32| wgpu::BindGroupLayoutEntry {
+        let tex_entry = |binding: u32, filterable: bool| wgpu::BindGroupLayoutEntry {
             binding,
             visibility: wgpu::ShaderStages::FRAGMENT,
             ty: wgpu::BindingType::Texture {
-                sample_type: wgpu::TextureSampleType::Float { filterable: false },
+                sample_type: wgpu::TextureSampleType::Float { filterable },
                 view_dimension: wgpu::TextureViewDimension::D2,
                 multisampled: false,
             },
@@ -1919,13 +1920,29 @@ impl BloomPipelines {
             },
             count: None,
         };
+        let sampler_entry = wgpu::BindGroupLayoutEntry {
+            binding: 3,
+            visibility: wgpu::ShaderStages::FRAGMENT,
+            ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+            count: None,
+        };
         let down_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("bloom down"),
-            entries: &[tex_entry(0), uniform_entry],
+            entries: &[tex_entry(0, true), uniform_entry, sampler_entry],
         });
         let up_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("bloom up"),
-            entries: &[tex_entry(0), uniform_entry, tex_entry(2)],
+            entries: &[tex_entry(0, true), uniform_entry, tex_entry(2, false), sampler_entry],
+        });
+        let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("bloom linear clamp"),
+            address_mode_u: wgpu::AddressMode::ClampToEdge,
+            address_mode_v: wgpu::AddressMode::ClampToEdge,
+            address_mode_w: wgpu::AddressMode::ClampToEdge,
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            mipmap_filter: wgpu::MipmapFilterMode::Nearest,
+            ..Default::default()
         });
         let down_pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("bloom down"),
@@ -2010,6 +2027,7 @@ impl BloomPipelines {
         Self {
             down_layout,
             up_layout,
+            sampler,
             binom5_h_pipeline,
             binom5_v_pipeline,
             down_pipeline,
@@ -2043,6 +2061,7 @@ impl BloomPipelines {
                         size: wgpu::BufferSize::new(size_of::<BloomPassUniform>() as u64),
                     }),
                 },
+                wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::Sampler(&self.sampler) },
             ],
         })
     }
@@ -2068,6 +2087,7 @@ impl BloomPipelines {
                     }),
                 },
                 wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::TextureView(curr_view) },
+                wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::Sampler(&self.sampler) },
             ],
         })
     }
@@ -3519,5 +3539,162 @@ mod tests {
         let b_high = pyramid_with_prefilter_byte_size([1920, 1080], 7, true);
         assert_eq!(b_std, pyramid_byte_size([1920, 1080], 6));
         assert_eq!(b_high - pyramid_byte_size([1920, 1080], 7), 2 * 8 * 1920 * 1080);
+    }
+
+    #[test]
+    fn bloom_interior_bilinear_matches_exact_cod13_and_tent9_and_validates_in_naga() {
+        for (label, src) in [("bloom.wgsl", BLOOM_WGSL), ("hdr.wgsl", crate::hdr::shader_source())] {
+            let module = naga::front::wgsl::parse_str(src)
+                .unwrap_or_else(|e| panic!("{label} parse failed:\n{}", e.emit_to_string(src)));
+            naga::valid::Validator::new(
+                naga::valid::ValidationFlags::all(),
+                naga::valid::Capabilities::empty(),
+            )
+            .validate(&module)
+            .unwrap_or_else(|e| panic!("{label} core WebGPU Naga validate failed: {e:?}"));
+        }
+
+        let bilerp_texel = |img: &[[f32; 3]], [w, h]: [u32; 2], u_px: f32, v_px: f32| -> [f32; 3] {
+            let sx = (u_px - 0.5).clamp(0.0, (w - 1) as f32);
+            let sy = (v_px - 0.5).clamp(0.0, (h - 1) as f32);
+            let x0 = (sx.floor() as usize).min(w as usize - 1);
+            let y0 = (sy.floor() as usize).min(h as usize - 1);
+            let x1 = (x0 + 1).min(w as usize - 1);
+            let y1 = (y0 + 1).min(h as usize - 1);
+            let fx = sx - (x0 as f32);
+            let fy = sy - (y0 as f32);
+            let c00 = img[y0 * (w as usize) + x0];
+            let c10 = img[y0 * (w as usize) + x1];
+            let c01 = img[y1 * (w as usize) + x0];
+            let c11 = img[y1 * (w as usize) + x1];
+            [0, 1, 2].map(|ch| {
+                let top = c00[ch] * (1.0 - fx) + c10[ch] * fx;
+                let bot = c01[ch] * (1.0 - fx) + c11[ch] * fx;
+                (top * (1.0 - fy) + bot * fy).max(0.0)
+            })
+        };
+
+        for [sw, sh] in [[32u32, 24], [33, 25]] {
+            let src: Vec<[f32; 3]> = (0..(sw * sh))
+                .map(|idx| {
+                    let x = (idx % sw) as f32;
+                    let y = (idx / sw) as f32;
+                    [
+                        0.1 + x * 0.03 + y * 0.02 + if idx == 400 { 40.0 } else { 0.0 },
+                        0.2 + ((x * 0.37).sin().abs()) * 2.5,
+                        0.05 + y * 0.04,
+                    ]
+                })
+                .collect();
+            let dst_size = [sw.div_ceil(2), sh.div_ceil(2)];
+            for karis in [false, true] {
+                let ref_down = down_cod13_f32(&src, [sw, sh], dst_size, false, karis, 0.0);
+                let mut interior_count = 0usize;
+                let mut border_count = 0usize;
+                for yd in 0..(dst_size[1] as i32) {
+                    for xd in 0..(dst_size[0] as i32) {
+                        let bx = xd * 2 - 2;
+                        let by = yd * 2 - 2;
+                        let interior = bx >= 0 && by >= 0 && (bx + 5) < sw as i32 && (by + 5) < sh as i32;
+                        if !interior {
+                            border_count += 1;
+                            continue;
+                        }
+                        interior_count += 1;
+                        let fx0 = bx as f32 + 1.0;
+                        let fy0 = by as f32 + 1.0;
+                        let s = |ox: f32, oy: f32| bilerp_texel(&src, [sw, sh], fx0 + ox, fy0 + oy);
+                        let (a, b, c) = (s(0.0, 0.0), s(2.0, 0.0), s(4.0, 0.0));
+                        let (d, e, f) = (s(0.0, 2.0), s(2.0, 2.0), s(4.0, 2.0));
+                        let (g, hh, i) = (s(0.0, 4.0), s(2.0, 4.0), s(4.0, 4.0));
+                        let (j, k, l, m) = (s(1.0, 1.0), s(3.0, 1.0), s(1.0, 3.0), s(3.0, 3.0));
+                        let got = if karis {
+                            let groups = [
+                                scale3(add3(add3(j, k), add3(l, m)), 0.25),
+                                scale3(add3(add3(a, b), add3(d, e)), 0.25),
+                                scale3(add3(add3(b, c), add3(e, f)), 0.25),
+                                scale3(add3(add3(d, e), add3(g, hh)), 0.25),
+                                scale3(add3(add3(e, f), add3(hh, i)), 0.25),
+                            ];
+                            let base = [0.5_f32, 0.125, 0.125, 0.125, 0.125];
+                            let mut sum = [0.0_f32; 3];
+                            let mut w_sum = 0.0_f32;
+                            for (grp, bw) in groups.into_iter().zip(base) {
+                                let w = bw / (1.0 + luminance(grp));
+                                sum = add3(sum, scale3(grp, w));
+                                w_sum += w;
+                            }
+                            scale3(sum, 1.0 / w_sum.max(1.0e-20))
+                        } else {
+                            let corners = add3(add3(a, c), add3(g, i));
+                            let edges = add3(add3(b, d), add3(f, hh));
+                            let inner = add3(add3(j, k), add3(l, m));
+                            add3(
+                                add3(scale3(e, 0.125), scale3(corners, 0.031_25)),
+                                add3(scale3(edges, 0.0625), scale3(inner, 0.125)),
+                            )
+                        };
+                        let want = ref_down[(yd as usize) * (dst_size[0] as usize) + (xd as usize)];
+                        for ch in 0..3 {
+                            assert!(
+                                (got[ch] - want[ch]).abs() <= 1.0e-5,
+                                "down [{sw}x{sh}] karis={karis} ({xd},{yd}) ch={ch}: got={} want={}",
+                                got[ch],
+                                want[ch]
+                            );
+                        }
+                    }
+                }
+                assert!(interior_count > 0 && border_count > 0);
+            }
+
+            // Upsample tent 9-tap interior equivalence (`fs_bloom_up` & `hdr_bloom_tent_up`).
+            let half_size = dst_size;
+            let half_src = down_cod13_f32(&src, [sw, sh], half_size, false, false, 0.0);
+            let mut up_interior = 0usize;
+            let mut up_border = 0usize;
+            for yd in 0..(sh as i32) {
+                for xd in 0..(sw as i32) {
+                    let half_x = xd / 2;
+                    let half_y = yd / 2;
+                    let odd_x = (xd - half_x * 2) != 0;
+                    let odd_y = (yd - half_y * 2) != 0;
+                    let bx = half_x - if odd_x { 1 } else { 2 };
+                    let by = half_y - if odd_y { 1 } else { 2 };
+                    let interior = bx >= 0
+                        && by >= 0
+                        && (bx + 3) < half_size[0] as i32
+                        && (by + 3) < half_size[1] as i32;
+                    if !interior {
+                        up_border += 1;
+                        continue;
+                    }
+                    up_interior += 1;
+                    let uc = (xd as f32 + 0.5) * 0.5;
+                    let vc = (yd as f32 + 0.5) * 0.5;
+                    let s = |dx: f32, dy: f32| bilerp_texel(&half_src, half_size, uc + dx, vc + dy);
+                    let (s00, sn0, sp0) = (s(0.0, 0.0), s(-1.0, 0.0), s(1.0, 0.0));
+                    let (s0n, s0p) = (s(0.0, -1.0), s(0.0, 1.0));
+                    let (snn, spn, snp, spp) = (s(-1.0, -1.0), s(1.0, -1.0), s(-1.0, 1.0), s(1.0, 1.0));
+                    let got = scale3(
+                        add3(
+                            add3(scale3(s00, 4.0), scale3(add3(add3(sn0, sp0), add3(s0n, s0p)), 2.0)),
+                            add3(add3(snn, spn), add3(snp, spp)),
+                        ),
+                        1.0 / 16.0,
+                    );
+                    let want = tent_upsample_pixel_f32(&half_src, half_size, [xd, yd], false);
+                    for ch in 0..3 {
+                        assert!(
+                            (got[ch] - want[ch]).abs() <= 1.0e-5,
+                            "up [{sw}x{sh}] ({xd},{yd}) ch={ch}: got={} want={}",
+                            got[ch],
+                            want[ch]
+                        );
+                    }
+                }
+            }
+            assert!(up_interior > 0 && up_border > 0);
+        }
     }
 }

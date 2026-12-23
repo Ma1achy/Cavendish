@@ -12,13 +12,15 @@
 // to the pre-`TASK-S21-29` path bit for bit.
 
 const AERIAL_LUT_SIDE: u32 = 32u;
-const AERIAL_TRANS_STEPS: u32 = 4u;
+const AERIAL_TRANS_W: u32 = 128u;
+const AERIAL_TRANS_H: u32 = 64u;
+const AERIAL_TRANS_K: f32 = 1.0;
 const AERIAL_HF_PI: f32 = 3.14159265358979323846;
 
 struct AerialUniform {
     // [inv_width, inv_height, on (1 = active, 0 = off), lut_radiance_scale (pi * exposure_scale)]
     viewport: vec4<f32>,
-    // [min_distance_m, inv_log_max_over_min, observer_height_m, ground_radius_m]
+    // [min_distance_m, inv_log2_max_over_min, observer_height_m, ground_radius_m]
     depth: vec4<f32>,
     // [rayleigh_s.r, rayleigh_s.g, rayleigh_s.b, inv_h_rayleigh]
     rayleigh: vec4<f32>,
@@ -26,7 +28,7 @@ struct AerialUniform {
     mie_ext: vec4<f32>,
     // [ozone_a.r, ozone_a.g, ozone_a.b, ozone_centre_m]
     ozone: vec4<f32>,
-    // [inv_ozone_half_width_m, fault (1 = mirror horizontal froxel u), 0.0, 0.0]
+    // [inv_ozone_half_width_m, fault (1 = mirror horizontal froxel u), inv_trans_min_d, inv_trans_log2_span]
     extra: vec4<f32>,
     // [sigma0 (1/m), base_altitude_m, inv_scale_height (1/m), max_opacity]
     height_fog0: vec4<f32>,
@@ -42,38 +44,56 @@ struct AerialUniform {
 
 @group(2) @binding(0) var<uniform> aerial: AerialUniform;
 @group(2) @binding(1) var aerial_lut: texture_3d<f32>;
+@group(2) @binding(2) var aerial_transmittance_lut: texture_2d<f32>;
 
 fn aerial_is_on() -> bool {
     return aerial.viewport.z >= 0.5;
 }
 
-// Per-channel spherical Beer-Lambert transmittance `T_rgb = exp(-int_0^d sigma_ext(h(t)) dt)` from
-// observer altitude `h0` along zenith cosine `dir_z` over `distance_m` (`f32`, cancellation-free
-// altitude offset `h (2 R_g + h)`). Preserves true Rayleigh wavelength-dependent warm extinction
-// (`2.8 %, 3.1 %, 3.8 %` at 400 m in 50 km clear air) while matching `AerialPerspectiveLut`'s mean
-// alpha transmittance `(T_r + T_g + T_b) / 3`.
+// Per-channel spherical Beer-Lambert transmittance `T_rgb` looked up via manual 4-tap bilinear
+// `textureLoad` from the precomputed `128 x 64` `Rgba32Float` `aerial_transmittance_lut`
+// (`0 exp`, `0 sqrt`, `0 loop`; core WebGPU `Float { filterable: false }`).
 fn aerial_transmittance(dir_z: f32, distance_m: f32) -> vec3<f32> {
+    if !aerial_is_on() {
+        return vec3<f32>(1.0);
+    }
     let d = max(distance_m, 0.0);
     if d <= 0.0 {
         return vec3<f32>(1.0);
     }
-    let dt = d / f32(AERIAL_TRANS_STEPS);
-    let ground_r = aerial.depth.w;
-    let h0 = max(aerial.depth.z, 0.0);
-    let r = ground_r + h0;
-    let dg0 = h0 * (2.0 * ground_r + h0);
-    var tau = vec3<f32>(0.0);
-    for (var s: u32 = 0u; s < AERIAL_TRANS_STEPS; s = s + 1u) {
-        let t = (f32(s) + 0.5) * dt;
-        let dg = max(0.0, dg0 + t * (2.0 * r * dir_z + t));
-        let h = dg / (sqrt(ground_r * ground_r + dg) + ground_r);
-        let dr = exp(-h * aerial.rayleigh.w);
-        let dm = exp(-h * aerial.mie_ext.w);
-        let doz = max(0.0, 1.0 - abs(h - aerial.ozone.w) * aerial.extra.x);
-        let ext = aerial.rayleigh.xyz * dr + aerial.mie_ext.xyz * dm + aerial.ozone.xyz * doz;
-        tau = tau + ext * dt;
+    let ad = min(abs(dir_z), 1.0);
+    let s = (ad * (1.0 + AERIAL_TRANS_K)) / (ad + AERIAL_TRANS_K);
+    let half_h = AERIAL_TRANS_H / 2u;
+    let half_max = f32(half_h - 1u);
+    var py = s * half_max;
+    var j_base = half_h;
+    if dir_z < 0.0 {
+        py = (1.0 - s) * half_max;
+        j_base = 0u;
     }
-    return exp(-tau);
+    let j_off = min(u32(floor(py)), half_h - 2u);
+    let j0 = j_base + j_off;
+    let fy = clamp(py - f32(j_off), 0.0, 1.0);
+
+    let d_ratio = d * aerial.extra.z;
+    if d_ratio <= 1.0 {
+        let c0 = textureLoad(aerial_transmittance_lut, vec2<i32>(0, i32(j0)), 0).xyz;
+        let c1 = textureLoad(aerial_transmittance_lut, vec2<i32>(0, i32(j0 + 1u)), 0).xyz;
+        let t_min = c0 * (1.0 - fy) + c1 * fy;
+        return mix(vec3<f32>(1.0), t_min, clamp(d_ratio, 0.0, 1.0));
+    }
+    let max_ix = f32(AERIAL_TRANS_W - 1u);
+    let px = clamp(log2(d_ratio) * aerial.extra.w * max_ix, 0.0, max_ix);
+    let i0 = min(u32(floor(px)), AERIAL_TRANS_W - 2u);
+    let fx = clamp(px - f32(i0), 0.0, 1.0);
+
+    let c00 = textureLoad(aerial_transmittance_lut, vec2<i32>(i32(i0), i32(j0)), 0).xyz;
+    let c10 = textureLoad(aerial_transmittance_lut, vec2<i32>(i32(i0 + 1u), i32(j0)), 0).xyz;
+    let c01 = textureLoad(aerial_transmittance_lut, vec2<i32>(i32(i0), i32(j0 + 1u)), 0).xyz;
+    let c11 = textureLoad(aerial_transmittance_lut, vec2<i32>(i32(i0 + 1u), i32(j0 + 1u)), 0).xyz;
+    let top = c00 * (1.0 - fx) + c10 * fx;
+    let bot = c01 * (1.0 - fx) + c11 * fx;
+    return top * (1.0 - fy) + bot * fy;
 }
 
 fn aerial_bilerp_slice(i0: u32, j0: u32, fx: f32, fy: f32, iz: u32) -> vec3<f32> {
@@ -104,12 +124,13 @@ fn aerial_inscatter(u: f32, v: f32, distance_m: f32) -> vec3<f32> {
     let fy = clamp(py - f32(j0), 0.0, 1.0);
 
     let min_d = max(aerial.depth.x, 1.0e-6);
+    let inv_min_d = 1.0 / min_d;
     var raw = vec3<f32>(0.0);
     if d <= min_d {
-        let fz = clamp(d / min_d, 0.0, 1.0);
+        let fz = clamp(d * inv_min_d, 0.0, 1.0);
         raw = aerial_bilerp_slice(i0, j0, fx, fy, 0u) * fz;
     } else {
-        let pz = clamp(log(d / min_d) * aerial.depth.y * max_idx, 0.0, max_idx);
+        let pz = clamp(log2(d * inv_min_d) * aerial.depth.y * max_idx, 0.0, max_idx);
         let k0 = min(u32(floor(pz)), AERIAL_LUT_SIDE - 2u);
         let fz = clamp(pz - f32(k0), 0.0, 1.0);
         let a = aerial_bilerp_slice(i0, j0, fx, fy, k0);
@@ -174,8 +195,9 @@ fn height_fog_transmittance(z0: f32, dir_z: f32, distance_m: f32) -> f32 {
 fn height_fog_phase_cs(cos_theta: f32, g: f32) -> f32 {
     let g2 = g * g;
     let base = max(1.0 + g2 - 2.0 * g * cos_theta, 1.0e-6);
+    let inv_b = inverseSqrt(base);
     return (3.0 / (8.0 * AERIAL_HF_PI)) * ((1.0 - g2) * (1.0 + cos_theta * cos_theta))
-        / ((2.0 + g2) * base * sqrt(base));
+        * (inv_b * inv_b * inv_b) / (2.0 + g2);
 }
 
 fn height_fog_colour(dir: vec3<f32>) -> vec3<f32> {

@@ -1071,6 +1071,7 @@ pub struct HdrPipelines {
     resolve_pipeline: wgpu::RenderPipeline,
     final_layout: wgpu::BindGroupLayout,
     final_pipeline: wgpu::RenderPipeline,
+    bloom_sampler: wgpu::Sampler,
     bloom: BloomPipelines,
     uniform: TrackedBuffer,
     last_uniform: Mutex<Option<HdrFinalUniform>>,
@@ -1146,7 +1147,7 @@ impl HdrPipelines {
                     binding: 2,
                     visibility: wgpu::ShaderStages::FRAGMENT,
                     ty: wgpu::BindingType::Texture {
-                        sample_type: wgpu::TextureSampleType::Float { filterable: false },
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
                         view_dimension: wgpu::TextureViewDimension::D2,
                         multisampled: false,
                     },
@@ -1170,6 +1171,12 @@ impl HdrPipelines {
                         has_dynamic_offset: false,
                         min_binding_size: wgpu::BufferSize::new(size_of::<AutoExposureOutput>() as u64),
                     },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 5,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
                     count: None,
                 },
             ],
@@ -1236,6 +1243,16 @@ impl HdrPipelines {
         );
         let zero_bloom_view = zero_bloom.create_view(&wgpu::TextureViewDescriptor::default());
 
+        let bloom_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("hdr bloom linear clamp"),
+            address_mode_u: wgpu::AddressMode::ClampToEdge,
+            address_mode_v: wgpu::AddressMode::ClampToEdge,
+            address_mode_w: wgpu::AddressMode::ClampToEdge,
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            mipmap_filter: wgpu::MipmapFilterMode::Nearest,
+            ..Default::default()
+        });
         let bloom = BloomPipelines::new(gpu);
 
         Self {
@@ -1244,6 +1261,7 @@ impl HdrPipelines {
             resolve_pipeline,
             final_layout,
             final_pipeline,
+            bloom_sampler,
             bloom,
             uniform,
             last_uniform: Mutex::new(None),
@@ -1722,6 +1740,10 @@ impl HdrPaneTargets {
                     binding: 4,
                     resource: pipelines.auto_exposure_out.as_entire_binding(),
                 },
+                wgpu::BindGroupEntry {
+                    binding: 5,
+                    resource: wgpu::BindingResource::Sampler(&pipelines.bloom_sampler),
+                },
             ],
         });
         Self {
@@ -1759,6 +1781,10 @@ impl HdrPaneTargets {
                 wgpu::BindGroupEntry {
                     binding: 4,
                     resource: pipelines.auto_exposure_out.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 5,
+                    resource: wgpu::BindingResource::Sampler(&pipelines.bloom_sampler),
                 },
             ],
         });
