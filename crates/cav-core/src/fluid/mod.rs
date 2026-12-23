@@ -113,10 +113,11 @@ pub use water_gravity::{
 };
 pub use water_scenarios::{
     BoatScenarioReport, DamBreakReport, MARTIN_MOYCE_N2_TABLE2, OpenBoundaryMassLedger,
-    RiverLevelChangeReport, SteadyRiverReport, TankFillReport, TankSloshReport, WaterScenarioControl,
-    WaterfallReport, WaterfallStandIn, run_boat_floating_and_passing, run_dam_break_martin_moyce,
-    run_river_level_change, run_steady_river, run_steady_river_pressure_outlet, run_tank_fill,
-    run_tank_slosh, run_waterfall_stand_in,
+    PressureChannelReport, RiverLevelChangeReport, SteadyRiverReport, TankFillReport, TankSloshReport,
+    WaterScenarioControl, WaterfallReport, WaterfallStandIn, run_boat_floating_and_passing,
+    run_dam_break_martin_moyce, run_pressure_driven_channel, run_river_level_change, run_steady_river,
+    run_steady_river_at_stage, run_steady_river_pressure_outlet, run_steady_river_pressure_outlet_at_stage,
+    run_tank_fill, run_tank_slosh, run_waterfall_stand_in,
 };
 
 use crate::Vec3;

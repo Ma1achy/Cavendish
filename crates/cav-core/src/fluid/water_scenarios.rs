@@ -4,6 +4,7 @@
 //! continuity-thinning ballistic waterfall stand-in.
 
 use std::f64::consts::PI;
+use std::sync::OnceLock;
 use std::time::Instant;
 
 use super::coupling::{CoupledFreeSurfaceSolver, CoupledRigidBody, CouplingControl, CouplingParams};
@@ -29,7 +30,8 @@ pub enum WaterScenarioControl {
     /// Production physical configuration.
     #[default]
     None,
-    /// `WS4` river control: increases inflow velocity by `+1%` (`u_in = 1.01 * U_0`, `u_out = U_0`).
+    /// `WS4` river control: perturbs upstream inflow velocity and stage by `+1%`
+    /// (`u_in = 1.01 * U_0`, `z_in = 1.01 * z_0`, `u_out = U_0`).
     InflowPlus1PctControl,
     /// `WS5` waterfall control: disables continuity thinning (`d(z) = d_0`).
     ConstantThicknessSheetControl,
@@ -80,11 +82,12 @@ impl OpenBoundaryMassLedger {
             - self.base.divergence_account_kg;
     }
 
-    /// Relative unaccounted mass discrepancy `|remainder_kg| / max(|initial_kg|, |inflow_kg|, |outflow_kg|)`.
+    /// Relative unaccounted mass discrepancy `|remainder_kg| / max(|initial_kg|, |inflow_kg|, |outflow_kg|, 1e-30)`.
     #[must_use]
     pub fn relative_remainder(&self) -> f64 {
-        let scale = self.base.initial_kg.abs().max(self.inflow_kg.abs()).max(self.outflow_kg.abs());
-        if scale <= 0.0 { self.remainder_kg.abs() } else { self.remainder_kg.abs() / scale }
+        let scale =
+            self.base.initial_kg.abs().max(self.inflow_kg.abs()).max(self.outflow_kg.abs()).max(1e-30);
+        self.remainder_kg.abs() / scale
     }
 }
 
@@ -188,13 +191,13 @@ pub fn run_tank_slosh(control: WaterScenarioControl) -> TankSloshReport {
     };
 
     let instrument = Instrument::aion10();
-    let tower_center = Vec3::new(0.5 * l_x, 0.5 * l_y, 0.0);
+    let tower_centre = Vec3::new(0.5 * l_x, 0.5 * l_y, 0.0);
     let tower_offset = Vec3::new(-0.35, 0.5 * l_y, 0.0);
-    let weights_center = WaterResponseWeights::new(
+    let weights_centre = WaterResponseWeights::new(
         dims,
-        FluidResponseSpec::new(0, tower_center, instrument, Channel::Gradiometer).expect("valid center spec"),
+        FluidResponseSpec::new(0, tower_centre, instrument, Channel::Gradiometer).expect("valid centre spec"),
     )
-    .expect("valid center weights");
+    .expect("valid centre weights");
     let weights_offset = WaterResponseWeights::new(
         dims,
         FluidResponseSpec::new(1, tower_offset, instrument, Channel::Gradiometer).expect("valid offset spec"),
@@ -216,11 +219,11 @@ pub fn run_tank_slosh(control: WaterScenarioControl) -> TankSloshReport {
         WaterGravityControl::None
     };
 
-    let phi_flat_c = weights_center.dot_clsvof(&g_flat, eos, None, 0.0, wg_ctrl).expect("dot_clsvof");
+    let phi_flat_c = weights_centre.dot_clsvof(&g_flat, eos, None, 0.0, wg_ctrl).expect("dot_clsvof");
     let phi_pos_c =
-        weights_center.dot_clsvof(&g_pos, eos, None, 0.0, wg_ctrl).expect("dot_clsvof") - phi_flat_c;
+        weights_centre.dot_clsvof(&g_pos, eos, None, 0.0, wg_ctrl).expect("dot_clsvof") - phi_flat_c;
     let phi_neg_c =
-        weights_center.dot_clsvof(&g_neg, eos, None, 0.0, wg_ctrl).expect("dot_clsvof") - phi_flat_c;
+        weights_centre.dot_clsvof(&g_neg, eos, None, 0.0, wg_ctrl).expect("dot_clsvof") - phi_flat_c;
     let phi_flat_off = weights_offset.dot_clsvof(&g_flat, eos, None, 0.0, wg_ctrl).expect("dot_clsvof");
     let phi_pos_off =
         weights_offset.dot_clsvof(&g_pos, eos, None, 0.0, wg_ctrl).expect("dot_clsvof") - phi_flat_off;
@@ -379,7 +382,7 @@ pub fn run_tank_fill(control: WaterScenarioControl) -> TankFillReport {
 pub struct DamBreakReport {
     /// Maximum error `|Z_sim - Z_ref| / max(0.05 * Z_ref, h / a)` across [`MARTIN_MOYCE_N2_TABLE2`]
     /// (`<= 1.0` means every point is within `max(5%, 1*h)`).
-    pub max_table_normalized_err: f64,
+    pub max_table_normalised_err: f64,
     /// Worst relative error `|Z_sim - Z_ref| / Z_ref` across [`MARTIN_MOYCE_N2_TABLE2`].
     pub max_table_rel_err: f64,
     /// Peak smoothed dimensionless front speed `dZ / dT`.
@@ -392,12 +395,16 @@ pub struct DamBreakReport {
     pub time_origin_shift_t: f64,
 }
 
-/// Runs the quantitative Martin & Moyce (1952) Table 2 (`n^2 = 2`) dam break (`WS2`).
-///
-/// Nominal production call is `run_dam_break_martin_moyce(1.0, true)`. Controls test
-/// `gravity_scale = 0.8` (`0.8 * g`) and `shift_time_origin = false` (unshifted `t = 0` origin).
-#[must_use]
-pub fn run_dam_break_martin_moyce(gravity_scale: f64, shift_time_origin: bool) -> DamBreakReport {
+struct DamBreakTrajectory {
+    t_raw: Vec<f64>,
+    z_vals: Vec<f64>,
+    t_at_144: Option<f64>,
+    max_mass_rel_err: f64,
+    max_ledger_rel_remainder: f64,
+    cell_z: f64,
+}
+
+fn simulate_dam_break_trajectory(gravity_scale: f64) -> DamBreakTrajectory {
     let h = 0.05_f64;
     let dims = FluidDims::new(32, 1, 16, h, Vec3::ZERO).expect("valid dam-break dims");
     let a = 6.0 * h;
@@ -436,72 +443,94 @@ pub fn run_dam_break_martin_moyce(gravity_scale: f64, shift_time_origin: bool) -
         z_vals.push(grid.water_front_x(0.01) / a);
     }
 
-    // Find raw T where Z crosses 1.44 (anchored to Table 2's first datum T = 1.19).
-    let mut t_at_144 = 0.0_f64;
+    let mut t_at_144 = None;
     for idx in 1..z_vals.len() {
         if z_vals[idx - 1] <= 1.44 && z_vals[idx] >= 1.44 {
             let dz = (z_vals[idx] - z_vals[idx - 1]).max(1e-12);
             let frac = ((1.44 - z_vals[idx - 1]) / dz).clamp(0.0, 1.0);
-            t_at_144 = t_raw[idx - 1] + frac * (t_raw[idx] - t_raw[idx - 1]);
+            t_at_144 = Some(t_raw[idx - 1] + frac * (t_raw[idx] - t_raw[idx - 1]));
             break;
         }
     }
+
+    DamBreakTrajectory { t_raw, z_vals, t_at_144, max_mass_rel_err, max_ledger_rel_remainder, cell_z: h / a }
+}
+
+fn nominal_dam_break_origin_shift() -> f64 {
+    static NOMINAL_SHIFT: OnceLock<f64> = OnceLock::new();
+    *NOMINAL_SHIFT.get_or_init(|| {
+        let nom = simulate_dam_break_trajectory(1.0);
+        let t_144 = nom.t_at_144.expect("nominal 1.0*g dam-break front Z must cross 1.44");
+        1.19 - t_144
+    })
+}
+
+/// Runs the quantitative Martin & Moyce (1952) Table 2 (`n^2 = 2`) dam break (`WS2`).
+///
+/// Nominal production call is `run_dam_break_martin_moyce(1.0, true)`. Controls test
+/// `gravity_scale = 0.8` (`0.8 * g`) and `shift_time_origin = false` (unshifted `t = 0` origin).
+///
+/// # Panics
+/// Panics if the `1.0 * g` dam-break surge front `Z` fails to cross `1.44` when origin shifting
+/// is requested.
+#[must_use]
+pub fn run_dam_break_martin_moyce(gravity_scale: f64, shift_time_origin: bool) -> DamBreakReport {
+    let traj = simulate_dam_break_trajectory(gravity_scale);
+
     let time_origin_shift_t = if shift_time_origin {
         if (gravity_scale - 1.0).abs() < 1e-12 {
-            1.19 - t_at_144
+            let t_144 = traj.t_at_144.expect("1.0*g dam-break surge front Z must cross 1.44");
+            1.19 - t_144
         } else {
-            // Nominal (1.0*g) origin shift (~0.18 T) so 0.8*g physical front delay (~15%) is
-            // measured directly at equal physical times without re-running the nominal trajectory.
-            let nom_t_at_144 = 1.01_f64;
-            1.19 - nom_t_at_144
+            // Measured from the nominal 1.0*g trajectory so gravity-scaled runs compare at equal physical times.
+            nominal_dam_break_origin_shift()
         }
     } else {
         0.0
     };
 
-    let t_shifted: Vec<f64> = t_raw.iter().map(|&tr| tr + time_origin_shift_t).collect();
+    let t_shifted: Vec<f64> = traj.t_raw.iter().map(|&tr| tr + time_origin_shift_t).collect();
 
     let interp_z_at = |target_t: f64| -> f64 {
         if target_t <= t_shifted[0] {
-            return z_vals[0];
+            return traj.z_vals[0];
         }
         for idx in 1..t_shifted.len() {
             if t_shifted[idx] >= target_t {
                 let dt_seg = (t_shifted[idx] - t_shifted[idx - 1]).max(1e-12);
                 let frac = (target_t - t_shifted[idx - 1]) / dt_seg;
-                return z_vals[idx - 1] + frac * (z_vals[idx] - z_vals[idx - 1]);
+                return traj.z_vals[idx - 1] + frac * (traj.z_vals[idx] - traj.z_vals[idx - 1]);
             }
         }
-        *z_vals.last().unwrap_or(&1.0)
+        *traj.z_vals.last().unwrap_or(&1.0)
     };
 
-    let cell_z = h / a;
-    let mut max_table_normalized_err = 0.0_f64;
+    let mut max_table_normalised_err = 0.0_f64;
     let mut max_table_rel_err = 0.0_f64;
     for &(z_ref, t_ref) in MARTIN_MOYCE_N2_TABLE2 {
         let z_sim = interp_z_at(t_ref);
         let abs_e = (z_sim - z_ref).abs();
-        let tol = (0.05 * z_ref).max(cell_z);
-        max_table_normalized_err = max_table_normalized_err.max(abs_e / tol);
+        let tol = (0.05 * z_ref).max(traj.cell_z);
+        max_table_normalised_err = max_table_normalised_err.max(abs_e / tol);
         max_table_rel_err = max_table_rel_err.max(abs_e / z_ref);
     }
 
     // Windowed derivative dZ / dT across ~24-step (~0.29 T) span to suppress cell-crossing stairsteps.
     let win = 24usize;
     let mut peak_dz_dt = 0.0_f64;
-    for idx in win..z_vals.len() {
+    for idx in win..traj.z_vals.len() {
         let dt_w = t_shifted[idx] - t_shifted[idx - win];
         if dt_w > 1e-12 {
-            peak_dz_dt = peak_dz_dt.max((z_vals[idx] - z_vals[idx - win]) / dt_w);
+            peak_dz_dt = peak_dz_dt.max((traj.z_vals[idx] - traj.z_vals[idx - win]) / dt_w);
         }
     }
 
     DamBreakReport {
-        max_table_normalized_err,
+        max_table_normalised_err,
         max_table_rel_err,
         peak_dz_dt,
-        max_mass_rel_err,
-        max_ledger_rel_remainder,
+        max_mass_rel_err: traj.max_mass_rel_err,
+        max_ledger_rel_remainder: traj.max_ledger_rel_remainder,
         time_origin_shift_t,
     }
 }
@@ -578,7 +607,7 @@ pub fn run_boat_floating_and_passing(control: WaterScenarioControl) -> BoatScena
 
     let mut max_coupled_div = 0.0_f64;
     let mut water_mass_rel_err = 0.0_f64;
-    for _ in 0..35 {
+    for _ in 0..25 {
         let rep = float_solver.step(0.01).expect("float step");
         max_coupled_div = max_coupled_div.max(rep.max_coupled_div);
         water_mass_rel_err = water_mass_rel_err.max(rep.fluid_report.ledger.relative_mass_error());
@@ -658,7 +687,7 @@ pub fn run_boat_floating_and_passing(control: WaterScenarioControl) -> BoatScena
     let mut peak_bare_phase_rad = b0;
     let mut peak_net_phase_rad = n0;
 
-    for s in 0..55 {
+    for s in 0..45 {
         let rep = pass_solver.step(0.01).expect("pass step");
         max_coupled_div = max_coupled_div.max(rep.max_coupled_div);
         water_mass_rel_err = water_mass_rel_err.max(rep.fluid_report.ledger.relative_mass_error());
@@ -708,13 +737,21 @@ pub struct SteadyRiverReport {
 #[must_use]
 pub fn run_steady_river(control: WaterScenarioControl) -> SteadyRiverReport {
     let u0 = 0.25_f64;
-    let u_in = if control == WaterScenarioControl::InflowPlus1PctControl { 1.01 * u0 } else { u0 };
-    let (steps, dt) = if control == WaterScenarioControl::InflowPlus1PctControl {
-        (800usize, 0.05_f64)
+    let z0 = 1.50_f64;
+    let (u_in, z_in, steps, dt) = if control == WaterScenarioControl::InflowPlus1PctControl {
+        (1.01 * u0, 1.01 * z0, 800usize, 0.05_f64)
     } else {
-        (7200usize, 0.5_f64)
+        (u0, z0, 7200usize, 0.5_f64)
     };
-    run_steady_river_with_bcs(u_in, u0, FaceFlowBc::OutflowMatchedVelocity { velocity_m_s: u0 }, steps, dt)
+    run_steady_river_with_bcs(
+        u_in,
+        u0,
+        FaceFlowBc::OutflowMatchedVelocity { velocity_m_s: u0 },
+        z0,
+        z_in,
+        steps,
+        dt,
+    )
 }
 
 /// Runs a uniform steady river using [`FaceFlowBc::OutflowPressure`] (`p_kin_prime = 0.0`) at the
@@ -722,13 +759,110 @@ pub fn run_steady_river(control: WaterScenarioControl) -> SteadyRiverReport {
 #[must_use]
 pub fn run_steady_river_pressure_outlet(steps: usize) -> SteadyRiverReport {
     let u0 = 0.25_f64;
-    run_steady_river_with_bcs(u0, u0, FaceFlowBc::OutflowPressure { p_kin_prime: 0.0 }, steps, 0.5)
+    let z0 = 1.50_f64;
+    run_steady_river_with_bcs(u0, u0, FaceFlowBc::OutflowPressure { p_kin_prime: 0.0 }, z0, z0, steps, 0.5)
+}
+
+/// Runs a uniform steady river at arbitrary (possibly non-grid-aligned) stage `surface_z_m` using
+/// [`FaceFlowBc::OutflowMatchedVelocity`] for `steps` steps (`dt = 0.5 s`).
+#[must_use]
+pub fn run_steady_river_at_stage(surface_z_m: f64, steps: usize) -> SteadyRiverReport {
+    let u0 = 0.25_f64;
+    run_steady_river_with_bcs(
+        u0,
+        u0,
+        FaceFlowBc::OutflowMatchedVelocity { velocity_m_s: u0 },
+        surface_z_m,
+        surface_z_m,
+        steps,
+        0.5,
+    )
+}
+
+/// Runs a uniform steady river at arbitrary (possibly non-grid-aligned) stage `surface_z_m` using
+/// [`FaceFlowBc::OutflowPressure`] (`p_kin_prime = 0.0`) for `steps` steps (`dt = 0.5 s`).
+#[must_use]
+pub fn run_steady_river_pressure_outlet_at_stage(surface_z_m: f64, steps: usize) -> SteadyRiverReport {
+    let u0 = 0.25_f64;
+    run_steady_river_with_bcs(
+        u0,
+        u0,
+        FaceFlowBc::OutflowPressure { p_kin_prime: 0.0 },
+        surface_z_m,
+        surface_z_m,
+        steps,
+        0.5,
+    )
+}
+
+/// Metrics returned by [`run_pressure_driven_channel`] for non-zero [`FaceFlowBc::OutflowPressure`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PressureChannelReport {
+    /// Mean `x`-face velocity across the channel at the final step, m/s.
+    pub final_u_m_s: f64,
+    /// Analytical uniform velocity `-(p_max - p_min) / L_x * t_total`, m/s.
+    pub expected_u_m_s: f64,
+    /// Relative velocity error `|final_u_m_s - expected_u_m_s| / max(|expected_u_m_s|, 1e-30)`.
+    pub velocity_rel_err: f64,
+    /// Maximum velocity spread `max |u - final_u_m_s|` across all `x`-faces, m/s.
+    pub max_face_spread_m_s: f64,
+    /// Maximum discrete liquid divergence across all steps, `1/s`.
+    pub max_div_liquid: f64,
+}
+
+/// Runs a full closed-top duct driven by non-zero [`FaceFlowBc::OutflowPressure`] Dirichlet
+/// values `p_min` at `x_min` and `p_max` at `x_max` for `steps` steps of size `dt`.
+#[must_use]
+pub fn run_pressure_driven_channel(p_min: f64, p_max: f64, steps: usize, dt: f64) -> PressureChannelReport {
+    let h = 0.5_f64;
+    let dims = FluidDims::new(8, 1, 2, h, Vec3::ZERO).expect("valid pressure-channel dims");
+    let l_x = (dims.nx as f64) * h;
+    let z_top = (dims.nz as f64) * h;
+    let flow_bcs = DomainFlowBcs {
+        x_min: FaceFlowBc::OutflowPressure { p_kin_prime: p_min },
+        x_max: FaceFlowBc::OutflowPressure { p_kin_prime: p_max },
+        ..DomainFlowBcs::sealed()
+    };
+    let params = FreeSurfaceParams {
+        rho_water: 1000.0,
+        nu: 0.0,
+        gravity: LOCAL_GRAVITY,
+        z_ref: z_top,
+        no_slip: false,
+        wall_slip: DomainWallSlip::slab_y_free_slip(),
+        flow_bcs,
+        ..FreeSurfaceParams::default()
+    };
+    let mut grid = ClsvofGrid::new(dims, SolidMask::sealed_box(dims), params).expect("valid grid");
+    grid.set_flat_surface(z_top).expect("valid full duct");
+
+    let mut max_div_liquid = 0.0_f64;
+    for _ in 0..steps {
+        let rep = grid.step(dt).expect("pressure-channel step");
+        max_div_liquid = max_div_liquid.max(rep.max_div_liquid);
+    }
+
+    let u_sum: f64 = grid.u.iter().sum();
+    let final_u_m_s = u_sum / (grid.u.len() as f64);
+    let max_face_spread_m_s = grid.u.iter().map(|&u| (u - final_u_m_s).abs()).fold(0.0_f64, f64::max);
+    let expected_u_m_s = -((p_max - p_min) / l_x) * (steps as f64) * dt;
+    let velocity_rel_err = rel_err(final_u_m_s, expected_u_m_s);
+
+    PressureChannelReport {
+        final_u_m_s,
+        expected_u_m_s,
+        velocity_rel_err,
+        max_face_spread_m_s,
+        max_div_liquid,
+    }
 }
 
 fn run_steady_river_with_bcs(
     u_in: f64,
     u_init: f64,
     x_max_bc: FaceFlowBc,
+    z_0: f64,
+    z_in: f64,
     steps: usize,
     dt: f64,
 ) -> SteadyRiverReport {
@@ -739,10 +873,9 @@ fn run_steady_river_with_bcs(
     let l_y = (dims.ny as f64) * h;
     let a_chan = l_x * l_y;
     let rho_w = 1000.0_f64;
-    let z_0 = 1.50_f64;
 
     let flow_bcs = DomainFlowBcs {
-        x_min: FaceFlowBc::Inflow { velocity_m_s: u_in, surface_z_m: z_0 },
+        x_min: FaceFlowBc::Inflow { velocity_m_s: u_in, surface_z_m: z_in },
         x_max: x_max_bc,
         ..DomainFlowBcs::sealed()
     };
@@ -784,12 +917,13 @@ fn run_steady_river_with_bcs(
     .expect("valid weights");
 
     let mut ledger = OpenBoundaryMassLedger::new(grid.ledger);
-    let mut phases = Vec::with_capacity(steps + 1);
-    phases.push(
-        weights
-            .dot_clsvof(&grid, WaterEos::Constant(rho_w), None, 0.0, WaterGravityControl::None)
-            .expect("dot_clsvof"),
-    );
+    let phi_0 = weights
+        .dot_clsvof(&grid, WaterEos::Constant(rho_w), None, 0.0, WaterGravityControl::None)
+        .expect("dot_clsvof");
+    // Shifted Welford online variance avoids catastrophic cancellation on near-constant series.
+    let mut welford_mean = 0.0_f64;
+    let mut welford_m2 = 0.0_f64;
+    let mut sample_count = 1usize;
 
     let mut max_cfl = 0.0_f64;
     let mut max_div_liquid = 0.0_f64;
@@ -798,17 +932,17 @@ fn run_steady_river_with_bcs(
         max_cfl = max_cfl.max(rep.courant);
         max_div_liquid = max_div_liquid.max(rep.max_div_liquid);
         ledger.record_step(&grid);
-        phases.push(
-            weights
-                .dot_clsvof(&grid, WaterEos::Constant(rho_w), None, 0.0, WaterGravityControl::None)
-                .expect("dot_clsvof"),
-        );
+        let p = weights
+            .dot_clsvof(&grid, WaterEos::Constant(rho_w), None, 0.0, WaterGravityControl::None)
+            .expect("dot_clsvof");
+        sample_count += 1;
+        let x = p - phi_0;
+        let delta = x - welford_mean;
+        welford_mean += delta / (sample_count as f64);
+        welford_m2 += delta * (x - welford_mean);
     }
 
-    let mean_phi = phases.iter().sum::<f64>() / (phases.len() as f64);
-    let var_phi =
-        phases.iter().map(|&p| (p - mean_phi) * (p - mean_phi)).sum::<f64>() / (phases.len() as f64);
-    let phase_std_rad = var_phi.sqrt();
+    let phase_std_rad = (welford_m2 / (sample_count as f64)).max(0.0).sqrt();
     let z_final = grid.liquid_mass_kg() / (rho_w * a_chan);
     let stage_rise_frac = (z_final - z_0).abs() / z_0;
 

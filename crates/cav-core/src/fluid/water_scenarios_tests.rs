@@ -7,7 +7,8 @@ use std::time::Instant;
 use super::water_scenarios::{
     BoatScenarioReport, DamBreakReport, RiverLevelChangeReport, SteadyRiverReport, TankFillReport,
     TankSloshReport, WaterScenarioControl, WaterfallReport, run_boat_floating_and_passing,
-    run_dam_break_martin_moyce, run_river_level_change, run_steady_river, run_steady_river_pressure_outlet,
+    run_dam_break_martin_moyce, run_pressure_driven_channel, run_river_level_change, run_steady_river,
+    run_steady_river_at_stage, run_steady_river_pressure_outlet, run_steady_river_pressure_outlet_at_stage,
     run_tank_fill, run_tank_slosh, run_waterfall_stand_in,
 };
 
@@ -64,9 +65,9 @@ fn ws1_tank_slosh_and_open_patch_fill() {
 fn check_ws2() -> (DamBreakReport, f64, f64) {
     let db = run_dam_break_martin_moyce(1.0, true);
     assert!(
-        db.max_table_normalized_err <= 1.0,
+        db.max_table_normalised_err <= 1.0,
         "WS2 Martin & Moyce Table 2 norm err {:.4} > 1.0 (rel {:.4})",
-        db.max_table_normalized_err,
+        db.max_table_normalised_err,
         db.max_table_rel_err
     );
     assert!((1.5..=1.8).contains(&db.peak_dz_dt), "WS2 peak dZ/dT = {:.4} outside [1.5, 1.8]", db.peak_dz_dt);
@@ -99,7 +100,7 @@ fn ws2_dam_break_martin_moyce_table2() {
     let (db, err_08g, err_unshift) = check_ws2();
     eprintln!(
         "WS2: table_norm_err={:.4}, table_rel_err={:.4}, peak_dZ_dT={:.4}, mass_err={:.3e}, rem={:.3e}, ctrl_08g={err_08g:.4}, ctrl_unshift={err_unshift:.4}",
-        db.max_table_normalized_err,
+        db.max_table_normalised_err,
         db.max_table_rel_err,
         db.peak_dz_dt,
         db.max_mass_rel_err,
@@ -167,6 +168,52 @@ fn check_ws4() -> (SteadyRiverReport, SteadyRiverReport, RiverLevelChangeReport)
         "WS4 OutflowPressure max div {:.3e} > 1e-12",
         p_out.max_div_liquid
     );
+
+    // Non-grid-aligned fractional stage verification for both 0 < f < 0.5 (2.25*h = 1.125 m)
+    // and 0.5 < f < 1.0 (2.75*h = 1.375 m) under OutflowMatchedVelocity and OutflowPressure.
+    for &frac_z_m in &[1.125_f64, 1.375_f64] {
+        for (label, r_frac) in [
+            ("OutflowMatchedVelocity", run_steady_river_at_stage(frac_z_m, 40)),
+            ("OutflowPressure", run_steady_river_pressure_outlet_at_stage(frac_z_m, 40)),
+        ] {
+            assert!(
+                r_frac.phase_std_rad < 1.2e-6,
+                "WS4 fractional stage {frac_z_m} m ({label}) phase std {:.3e} >= 1.2e-6 rad",
+                r_frac.phase_std_rad
+            );
+            assert!(
+                r_frac.ledger.relative_remainder() <= 1e-12,
+                "WS4 fractional stage {frac_z_m} m ({label}) ledger rem {:.3e} > 1e-12",
+                r_frac.ledger.relative_remainder()
+            );
+            assert!(
+                r_frac.max_div_liquid <= 1e-12,
+                "WS4 fractional stage {frac_z_m} m ({label}) max div {:.3e} > 1e-12",
+                r_frac.max_div_liquid
+            );
+        }
+    }
+
+    // Non-zero OutflowPressure Dirichlet sign & exact acceleration verification in +x and -x.
+    let p_fwd = run_pressure_driven_channel(1.0, -1.0, 4, 0.05);
+    assert!(p_fwd.final_u_m_s > 0.0, "WS4 (+1 -> -1) pressure gradient must accelerate in +x");
+    assert!(
+        p_fwd.velocity_rel_err <= 1e-12 && p_fwd.max_face_spread_m_s <= 1e-12,
+        "WS4 (+1 -> -1) vel rel err {:.3e}, spread {:.3e}",
+        p_fwd.velocity_rel_err,
+        p_fwd.max_face_spread_m_s
+    );
+    assert!(p_fwd.max_div_liquid <= 1e-12, "WS4 (+1 -> -1) max div {:.3e} > 1e-12", p_fwd.max_div_liquid);
+
+    let p_rev = run_pressure_driven_channel(-1.0, 1.0, 4, 0.05);
+    assert!(p_rev.final_u_m_s < 0.0, "WS4 (-1 -> +1) pressure gradient must accelerate in -x");
+    assert!(
+        p_rev.velocity_rel_err <= 1e-12 && p_rev.max_face_spread_m_s <= 1e-12,
+        "WS4 (-1 -> +1) vel rel err {:.3e}, spread {:.3e}",
+        p_rev.velocity_rel_err,
+        p_rev.max_face_spread_m_s
+    );
+    assert!(p_rev.max_div_liquid <= 1e-12, "WS4 (-1 -> +1) max div {:.3e} > 1e-12", p_rev.max_div_liquid);
 
     let river_ctrl = run_steady_river(WaterScenarioControl::InflowPlus1PctControl);
     assert!(

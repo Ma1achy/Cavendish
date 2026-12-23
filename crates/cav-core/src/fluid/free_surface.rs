@@ -41,8 +41,9 @@ pub enum FaceFlowBc {
         /// Free-surface elevation at the inflow boundary, metres.
         surface_z_m: f64,
     },
-    /// Matched outward normal velocity `velocity_m_s >= 0` on liquid faces, zero-gradient ghost
-    /// fill (`f_ghost = f_adj`), and homogeneous Neumann for `p'`.
+    /// Matched outward normal velocity `velocity_m_s >= 0` on wet boundary faces
+    /// (`fill > 0.0`, matching [`FaceFlowBc::Inflow`] fractional wet-cell gating), zero-gradient
+    /// ghost fill (`f_ghost = f_adj`), and homogeneous Neumann for `p'`.
     OutflowMatchedVelocity {
         /// Outward normal flow speed, `m/s` (`>= 0`).
         velocity_m_s: f64,
@@ -50,6 +51,10 @@ pub enum FaceFlowBc {
     /// Pressure-outlet boundary with Dirichlet perturbation kinematic pressure `p_kin_prime`
     /// (`p' / rho_w`), zero-gradient ghost fill (`f_ghost = f_adj`), and boundary pressure-gradient
     /// velocity projection `u_f -= dt * (p_kin_prime - p'_adj) / (0.5 * h)`.
+    ///
+    /// Boundary-face momentum advection uses a 1D inviscid upwind convective-outlet
+    /// approximation (`du_n/dt + u_n ∂u_n/∂n = 0`, neglecting transverse advection and
+    /// boundary viscous diffusion at the outlet face).
     OutflowPressure {
         /// Dirichlet kinematic perturbation pressure `p' / rho_w` at the boundary face, `m^2/s^2`.
         p_kin_prime: f64,
@@ -242,7 +247,9 @@ pub struct FreeSurfaceParams {
     /// Per-face open-boundary flow conditions (`Wall` on all six faces by default).
     pub flow_bcs: DomainFlowBcs,
     /// Optional 2nd-order TVD van Leer momentum advection (`false` by default to preserve
-    /// bit-identical `TASK-S10-01..03` behaviour).
+    /// bit-identical `TASK-S10-01..03` behaviour; scoped to the 2D `x`/`z` slab components and
+    /// derivatives used by the Martin & Moyce dam-break configuration, while `y`-advection and
+    /// `v`-component remain first-order upwind).
     pub(crate) tvd_momentum: bool,
     /// Control-arm selector (`FreeSurfaceControl::None` in production).
     pub control: FreeSurfaceControl,
@@ -2404,7 +2411,7 @@ impl ClsvofGrid {
                 if f_in > 0.0 { if is_max_face { -velocity_m_s } else { velocity_m_s } } else { 0.0 }
             }
             FaceFlowBc::OutflowMatchedVelocity { velocity_m_s } => {
-                if self.is_liquid(c_adj) {
+                if self.fill[c_adj] > 0.0 {
                     if is_max_face { velocity_m_s } else { -velocity_m_s }
                 } else {
                     0.0
@@ -2815,13 +2822,7 @@ impl ClsvofGrid {
                                 let uc = self.u[idx];
                                 let u_xm = if i == 0 { uc } else { self.u[self.dims.u_idx(i - 1, j, k)] };
                                 let u_xp = if i == nx { uc } else { self.u[self.dims.u_idx(i + 1, j, k)] };
-                                let dux = if !tvd_momentum {
-                                    if uc >= 0.0 { uc - u_xm } else { u_xp - uc }
-                                } else if uc >= 0.0 {
-                                    uc - u_xm
-                                } else {
-                                    u_xp - uc
-                                };
+                                let dux = if uc >= 0.0 { uc - u_xm } else { u_xp - uc };
                                 let adv = uc * dux * inv_h;
                                 self.u_tmp[idx] = uc - dt * adv;
                             }
@@ -3143,13 +3144,7 @@ impl ClsvofGrid {
                                 let wc = self.w[idx];
                                 let w_zm = if k == 0 { wc } else { self.w[self.dims.w_idx(i, j, k - 1)] };
                                 let w_zp = if k == nz { wc } else { self.w[self.dims.w_idx(i, j, k + 1)] };
-                                let dwz = if !tvd_momentum {
-                                    if wc >= 0.0 { wc - w_zm } else { w_zp - wc }
-                                } else if wc >= 0.0 {
-                                    wc - w_zm
-                                } else {
-                                    w_zp - wc
-                                };
+                                let dwz = if wc >= 0.0 { wc - w_zm } else { w_zp - wc };
                                 let adv = wc * dwz * inv_h;
                                 self.w_tmp[idx] = wc - dt * adv;
                             }
