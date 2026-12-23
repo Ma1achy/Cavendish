@@ -27,6 +27,8 @@
 pub mod cavity;
 pub mod gravity;
 pub mod octree;
+#[cfg(test)]
+mod octree_parity_tests;
 pub mod octree_projection;
 pub mod octree_refine;
 mod pressure;
@@ -2989,7 +2991,7 @@ impl<T: FluidScalar> MacGrid<T> {
 }
 
 #[inline]
-fn boundary_thermal_flux<T: FluidScalar>(
+pub(crate) fn boundary_thermal_flux<T: FluidScalar>(
     bc: ThermalBoundary,
     theta_cell: T,
     kappa: T,
@@ -3008,7 +3010,7 @@ fn boundary_thermal_flux<T: FluidScalar>(
 
 #[inline]
 #[allow(clippy::too_many_arguments)]
-fn tvd_face_value<T: FluidScalar>(
+pub(crate) fn tvd_face_value<T: FluidScalar>(
     q_ll: T,
     q_l: T,
     q_r: T,
